@@ -11,10 +11,24 @@ from sqlalchemy import Engine
 
 from services.api.dependencies import (Caller, get_engine, get_provider,
                                        get_settings, require_admin)
-from services.api.schemas.admin import (AdminJob, AdminJobDetail, AdminJobPage,
-                                        AdminOverview, AdminWork, AdminWorkPage,
+from services.api.schemas.admin import (AdminAction, AdminAuditPage, AdminBudget,
+                                         AdminBudgetPage, AdminBudgetSet,
+                                         AdminCataloguePage, AdminCharactersPage,
+                                        AdminDialogueCorrectionPage, AdminDuplicatePage,
+                                        AdminJob, AdminJobDetail, AdminJobPage,
+                                        AdminJobId, AdminOverview, AdminWork,
+                                        AdminWorkPage, ChapterRetitle,
+                                        ChapterRetitleResult, CatalogueImportPayload,
+                                        ConnectorEnabledPayload, ConnectorStatus,
+                                        CreateCharacterPayload, DialogueCorrectionPayload,
                                         FeatureFlag, FlagValue, JobAction,
-                                        ProviderInfo, WorkUpdate)
+                                        LLMConfigPage, LLMModelsPage, LLMProbeResult,
+                                        LLMProviderCreate, LLMProviderInfo,
+                                        LLMProviderUpdate, LLMRouteInfo, LLMRouteSet,
+                                        ProviderInfo, WorkUpdate,
+                                        TTSConfigPage, TTSProviderCreate, TTSProviderInfo,
+                                        TTSProviderUpdate, TTSRouteInfo, TTSRouteSet,
+                                        VoiceRecastPayload, VoiceRecastResult)
 from services.api.services import admin as admin_service
 
 router = APIRouter(tags=["admin"], dependencies=[Depends(require_admin)])
@@ -120,6 +134,51 @@ def delete_flag(
     return None
 
 
+# ---------------------------------------------------------------- audit (Phase 6) + budgets
+
+
+@router.get("/audit", response_model=AdminAuditPage)
+def audit(
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    actor: str | None = None,
+    action: str | None = None,
+    target_type: str | None = None,
+    target_id: str | None = None,
+    engine: Engine = Depends(get_engine),
+) -> dict:
+    return admin_service.list_audit(engine, limit=limit, offset=offset, actor=actor,
+                                    action=action, target_type=target_type,
+                                    target_id=target_id)
+
+
+@router.get("/budgets", response_model=AdminBudgetPage)
+def list_budgets(engine: Engine = Depends(get_engine)) -> dict:
+    return admin_service.list_budgets(engine)
+
+
+@router.put("/budgets", response_model=AdminBudget)
+def set_budget(
+    payload: AdminBudgetSet,
+    caller: Caller = Depends(require_admin),
+    engine: Engine = Depends(get_engine),
+) -> dict:
+    return admin_service.set_budget(engine, caller=caller, scope=payload.scope,
+                                    entity_id=payload.entity_id,
+                                    limit_ms=payload.limit_ms)
+
+
+@router.delete("/budgets", status_code=204)
+def delete_budget(
+    caller: Caller = Depends(require_admin),
+    engine: Engine = Depends(get_engine),
+    scope: str = Query(...),
+    entity_id: str = Query(...),
+) -> None:
+    admin_service.delete_budget(engine, caller=caller, scope=scope, entity_id=entity_id)
+    return None
+
+
 # ---------------------------------------------------------------- providers (read-only)
 
 @router.get("/providers", response_model=list[ProviderInfo])
@@ -128,3 +187,203 @@ def providers(
     provider=Depends(get_provider),
 ) -> list[dict]:
     return admin_service.provider_registry(settings, provider)
+
+
+# ---------------------------------------------------------------- catalogue
+
+@router.get("/catalogue", response_model=AdminCataloguePage)
+def list_catalogue(engine: Engine = Depends(get_engine)) -> dict:
+    return admin_service.catalogue(engine)
+
+
+@router.post("/catalogue/import", response_model=AdminJobId)
+def import_catalogue(payload: CatalogueImportPayload,
+                     caller: Caller = Depends(require_admin),
+                     engine: Engine = Depends(get_engine)) -> dict:
+    return admin_service.catalogue_import(engine, caller, adapter_id=payload.adapter_id,
+                                          identifier=payload.identifier)
+
+
+@router.put("/catalogue/{adapter_id}/enabled", response_model=ConnectorStatus)
+def set_connector_enabled(adapter_id: str, payload: ConnectorEnabledPayload,
+                          caller: Caller = Depends(require_admin),
+                          engine: Engine = Depends(get_engine)) -> dict:
+    return admin_service.set_connector_enabled(engine, caller, adapter_id,
+                                                enabled=payload.enabled,
+                                                reason=payload.reason)
+
+
+@router.get("/duplicates", response_model=AdminDuplicatePage)
+def list_duplicates(engine: Engine = Depends(get_engine)) -> dict:
+    return admin_service.duplicates(engine)
+
+
+# ---------------------------------------------------------------- chapters
+
+@router.put("/chapters/{chapter_id}", response_model=ChapterRetitleResult)
+def retitle_chapter(chapter_id: str, payload: ChapterRetitle,
+                    caller: Caller = Depends(require_admin),
+                    engine: Engine = Depends(get_engine)) -> dict:
+    return admin_service.retitle_chapter(engine, chapter_id, caller,
+                                         title=payload.title,
+                                         confidence=payload.confidence,
+                                         reason=payload.reason)
+
+
+# ---------------------------------------------------------------- characters
+
+@router.get("/characters", response_model=AdminCharactersPage)
+def list_characters(engine: Engine = Depends(get_engine)) -> dict:
+    return admin_service.characters(engine)
+
+
+@router.post("/characters", response_model=AdminCharactersPage, status_code=201)
+def create_character(payload: CreateCharacterPayload,
+                     caller: Caller = Depends(require_admin),
+                     engine: Engine = Depends(get_engine),
+                     provider=Depends(get_provider),
+                     settings=Depends(get_settings)) -> dict:
+    admin_service.create_character(engine, caller, work_id=payload.work_id,
+                                   name=payload.name, role=payload.role,
+                                   description=payload.description,
+                                   reason=payload.reason,
+                                   provider=provider, settings=settings)
+    return admin_service.characters(engine)
+
+
+@router.post("/works/{work_id}/voices/recast", response_model=VoiceRecastResult)
+def recast_work_voices(work_id: str, payload: VoiceRecastPayload | None = None,
+                       caller: Caller = Depends(require_admin),
+                       engine: Engine = Depends(get_engine),
+                       provider=Depends(get_provider),
+                       settings=Depends(get_settings)) -> dict:
+    """Re-cast one book's voices for the active engine. Never automatic; per-book."""
+    return admin_service.recast_work_voices(
+        engine, work_id, caller, provider=provider, settings=settings,
+        reason=payload.reason if payload else None)
+
+
+# ---------------------------------------------------------------- dialogue corrections
+
+@router.post("/chapters/{chapter_id}/corrections", status_code=201)
+def create_dialogue_correction(chapter_id: str, payload: DialogueCorrectionPayload,
+                               caller: Caller = Depends(require_admin),
+                               engine: Engine = Depends(get_engine)) -> dict:
+    return admin_service.create_correction(
+        engine, caller, chapter_id=chapter_id,
+        segment_text_hash=payload.segment_text_hash,
+        speaker_name=payload.speaker_name, reason=payload.reason)
+
+
+@router.get("/dialogue-corrections", response_model=AdminDialogueCorrectionPage)
+def list_dialogue_corrections(engine: Engine = Depends(get_engine)) -> dict:
+    return admin_service.dialogue_corrections(engine)
+
+
+# ---------------------------------------------------------------- LLM providers / routes
+
+@router.get("/llm/config", response_model=LLMConfigPage)
+def llm_config(engine: Engine = Depends(get_engine),
+               settings=Depends(get_settings)) -> dict:
+    return admin_service.llm_config(engine, settings)
+
+
+@router.post("/llm/providers", response_model=LLMProviderInfo, status_code=201)
+def create_llm_provider(payload: LLMProviderCreate,
+                        caller: Caller = Depends(require_admin),
+                        engine: Engine = Depends(get_engine),
+                        settings=Depends(get_settings)) -> dict:
+    return admin_service.create_llm_provider(
+        engine, caller, settings, name=payload.name, kind=payload.kind,
+        base_url=payload.base_url, default_model=payload.default_model,
+        api_key=payload.api_key, capabilities=payload.capabilities,
+        timeout_s=payload.timeout_s, max_tokens=payload.max_tokens,
+        context_window=payload.context_window, enabled=payload.enabled)
+
+
+@router.patch("/llm/providers/{provider_id}", response_model=LLMProviderInfo)
+def update_llm_provider(provider_id: str, payload: LLMProviderUpdate,
+                        caller: Caller = Depends(require_admin),
+                        engine: Engine = Depends(get_engine),
+                        settings=Depends(get_settings)) -> dict:
+    return admin_service.update_llm_provider(
+        engine, caller, settings, provider_id, changes=payload.model_dump())
+
+
+@router.delete("/llm/providers/{provider_id}", status_code=204)
+def delete_llm_provider(provider_id: str,
+                        caller: Caller = Depends(require_admin),
+                        engine: Engine = Depends(get_engine)) -> None:
+    admin_service.delete_llm_provider(engine, caller, provider_id)
+    return None
+
+
+@router.post("/llm/providers/{provider_id}/probe", response_model=LLMProbeResult)
+def probe_llm_provider(provider_id: str,
+                       caller: Caller = Depends(require_admin),
+                       engine: Engine = Depends(get_engine),
+                       settings=Depends(get_settings)) -> dict:
+    return admin_service.probe_llm_provider(engine, caller, settings, provider_id)
+
+
+@router.get("/llm/providers/{provider_id}/models", response_model=LLMModelsPage)
+def list_llm_models(provider_id: str,
+                    engine: Engine = Depends(get_engine),
+                    settings=Depends(get_settings)) -> dict:
+    return admin_service.list_llm_models(engine, settings, provider_id)
+
+
+@router.put("/llm/routes/{task}", response_model=LLMRouteInfo)
+def set_llm_route(task: str, payload: LLMRouteSet,
+                  caller: Caller = Depends(require_admin),
+                  engine: Engine = Depends(get_engine)) -> dict:
+    return admin_service.set_llm_route(
+        engine, caller, task, provider_id=payload.provider_id,
+        model=payload.model, fallback_provider_id=payload.fallback_provider_id)
+
+
+@router.get("/tts/config", response_model=TTSConfigPage)
+def tts_config(engine: Engine = Depends(get_engine)) -> dict:
+    return admin_service.tts_config(engine)
+
+
+@router.post("/tts/providers", response_model=TTSProviderInfo, status_code=201)
+def create_tts_provider(payload: TTSProviderCreate,
+                        caller: Caller = Depends(require_admin),
+                        engine: Engine = Depends(get_engine)) -> dict:
+    return admin_service.create_tts_provider(
+        engine, caller, name=payload.name, kind=payload.kind,
+        model_dir=payload.model_dir, device=payload.device,
+        total_steps=payload.total_steps, enabled=payload.enabled)
+
+
+@router.patch("/tts/providers/{provider_id}", response_model=TTSProviderInfo)
+def update_tts_provider(provider_id: str, payload: TTSProviderUpdate,
+                        caller: Caller = Depends(require_admin),
+                        engine: Engine = Depends(get_engine)) -> dict:
+    return admin_service.update_tts_provider(
+        engine, caller, provider_id, changes=payload.model_dump(exclude_unset=True))
+
+
+@router.delete("/tts/providers/{provider_id}", status_code=204)
+def delete_tts_provider(provider_id: str,
+                        caller: Caller = Depends(require_admin),
+                        engine: Engine = Depends(get_engine)) -> None:
+    admin_service.delete_tts_provider(engine, caller, provider_id)
+    return None
+
+
+@router.put("/tts/routes/{task}", response_model=TTSRouteInfo)
+def set_tts_route(task: str, payload: TTSRouteSet,
+                  caller: Caller = Depends(require_admin),
+                  engine: Engine = Depends(get_engine)) -> dict:
+    return admin_service.set_tts_route(
+        engine, caller, task, provider_id=payload.provider_id,
+        fallback_provider_id=payload.fallback_provider_id)
+
+
+@router.post("/llm/routes/{task}/probe", response_model=LLMProbeResult)
+def probe_llm_route(task: str,
+                    engine: Engine = Depends(get_engine),
+                    settings=Depends(get_settings)) -> dict:
+    return admin_service.probe_llm_route(engine, settings, task)

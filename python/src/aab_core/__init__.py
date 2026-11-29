@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import secrets
 import time
 import unicodedata
@@ -39,7 +40,9 @@ def sha256_hex(data: str | bytes) -> str:
 
 
 def normalise_text(text: str) -> str:
-    text = unicodedata.normalize("NFC", text)
+    # NFKC folds compatibility characters that TTS models mispronounce: ligatures
+    # ("ﬁrst" → "first"), full-width letters and ellipsis characters.
+    text = unicodedata.normalize("NFKC", text)
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     text = text.replace("\u00ad", "")  # soft hyphen
     return text
@@ -85,6 +88,60 @@ class Conflict(AabError):
     status = 409
 
 
+class TooManyRequests(AabError):
+    code = "too_many_requests"
+    status = 429
+
+
+class BudgetExceeded(AabError):
+    """A spend budget cap was reached (Phase 6; job-level hard stop)."""
+
+    code = "budget_exceeded"
+    status = 403
+
+
+# ---------------------------------------------------------------- settings
+
+_RATE_LIMIT_RE = re.compile(r"^(\d+)/(\d+)$")
+
+
+def _parse_rate_limit(raw: str | None, default: tuple[int, int]) -> tuple[int, int]:
+    """Parse ``AAB_RATE_LIMIT_*`` values shaped ``<capacity>/<window_seconds>``."""
+    match = _RATE_LIMIT_RE.fullmatch((raw or "").strip())
+    if not match:
+        return default
+    capacity, window = int(match.group(1)), int(match.group(2))
+    if window <= 0:
+        return default
+    return capacity, window
+
+
+def _int_env(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+def _float_env(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
+def _choice_env(name: str, default: str, choices: tuple[str, ...]) -> str:
+    """Read a lower-cased enum from the environment, falling back on bad values."""
+    value = os.environ.get(name, "").strip().lower()
+    return value if value in choices else default
+
+
 @dataclass(frozen=True)
 class Settings:
     home: Path
@@ -92,10 +149,64 @@ class Settings:
     media_dir: Path
     models_dir: Path
     tts_provider: str = "auto"
+    # ONNX execution device for local TTS: auto (prefer GPU when usable), gpu, cpu.
+    tts_device: str = "auto"                # AAB_TTS_DEVICE
+    # Kokoro ONNX execution device: auto (GPU when usable), gpu (require CUDA), cpu.
+    kokoro_device: str = "auto"             # AAB_KOKORO_DEVICE
     admin_token: str = ""
     public_base_url: str = "http://localhost:8000"
     jwt_secret: str = ""
+    # Optional master key for secrets stored in the database. When empty a 0600 key file is
+    # generated under ``home`` and shared by every process mounting that directory.
+    secrets_key: str = ""                    # AAB_SECRETS_KEY
     worker_id: str = field(default_factory=lambda: f"w_{secrets.token_hex(3)}")
+    # Production hardening (Step 0): sliding-window limits for expensive endpoints.
+    rate_limit_default: tuple[int, int] = (600, 60)      # every other request
+    rate_limit_search: tuple[int, int] = (60, 60)        # catalogue listing
+    rate_limit_upload: tuple[int, int] = (12, 60)        # POST /books
+    rate_limit_generate: tuple[int, int] = (4, 60)       # render requests
+    rate_limit_auth: tuple[int, int] = (10, 60)          # login/register/refresh
+    worker_metrics_port: int = 9100
+    # Account security: password policy + login lockout.
+    min_password_length: int = 12
+    login_max_attempts: int = 5
+    login_lockout_seconds: float = 900.0
+    # Phase 4 QC: ASR round-trip transcribes every render when faster-whisper is installed.
+    qc_asr: bool = False
+    # LLM-driven chapter detection + character discovery (aab_llm, replaces rule-only fallback).
+    llm_provider: str = "ollama"              # AAB_LLM_PROVIDER: ollama | llama_server | auto | none
+    llm_model: str = "lfm3-omni:2b"           # AAB_LLM_MODEL (text model for llama_server/OpenAI-compatible)
+    llm_base_url: str = ""                    # AAB_LLM_BASE_URL (http://host:port/v1)
+    llm_api_key: str = ""                     # AAB_LLM_API_KEY (optional Bearer token)
+    ollama_base_url: str = "http://127.0.0.1:11434"  # AAB_OLLAMA_BASE_URL
+    ollama_timeout: float = 600.0             # AAB_OLLAMA_TIMEOUT (vision OCR is slow)
+    ocr_provider: str = "auto"                # AAB_OCR_PROVIDER: auto | ollama | tesseract
+    ocr_dpi: int = 300                        # AAB_OCR_DPI (render resolution for OCR)
+    ocr_workers: int = 0                      # AAB_OCR_WORKERS (0 = min(8, cpu_count))
+    ocr_front_pages: int = 20                 # AAB_OCR_FRONT_PAGES (structure detection window)
+    ocr_batch_pages: int = 16                 # AAB_OCR_BATCH_PAGES (streaming batch size)
+    search_url: str = ""                      # AAB_SEARCH_URL (SearxNG JSON endpoint)
+    search_limit: int = 5                     # AAB_SEARCH_LIMIT
+    llm_scan_window: int = 5                  # AAB_LLM_SCAN_WINDOW (pages per LLM call)
+    llm_scan_full: bool = False               # AAB_LLM_SCAN_FULL (scan to end after chapters found)
+    llm_scan_max_empty: int = 2               # AAB_LLM_SCAN_MAX_EMPTY (consecutive empty windows → stop)
+    llm_scan_timeout_min: float = 10.0        # AAB_LLM_SCAN_TIMEOUT_MIN (per-book wall clock)
+    character_search_limit: int = 10          # AAB_CHARACTER_SEARCH_LIMIT (pages for character prompts)
+    # Final cast verification: one strict LLM call decides which heuristic candidates are
+    # real characters and supplies voice persona hints. auto skips it with no provider,
+    # required fails ingest instead, off keeps the legacy heuristic cast.
+    llm_verify_cast: str = "auto"             # AAB_LLM_VERIFY_CAST: auto | required | off
+    cast_verify_limit: int = 24               # AAB_CAST_VERIFY_LIMIT
+    cast_context_snippets: int = 2            # AAB_CAST_CONTEXT_SNIPPETS
+    persona_voices: bool = True               # AAB_PERSONA_VOICES (disable → rotation)
+    # Chapter-level speaker attribution: one bounded pass over dialogue + narration at
+    # render time. auto uses the LLM when a route is available and falls back to the
+    # deterministic rules; required fails the render; off keeps rules only.
+    llm_attribution: str = "auto"             # AAB_LLM_ATTRIBUTION: auto | required | off
+    # Last-resort input budget when a provider declares no context window and the model
+    # registry has no hint. Kept conservative so an unknown local model is not overfilled.
+    attribution_context_tokens: int = 4096    # AAB_ATTRIBUTION_CONTEXT_TOKENS
+    attribution_max_windows: int = 40         # AAB_ATTRIBUTION_MAX_WINDOWS
 
     @classmethod
     def load(cls) -> "Settings":
@@ -111,9 +222,60 @@ class Settings:
             media_dir=media,
             models_dir=models,
             tts_provider=os.environ.get("AAB_TTS_PROVIDER", "auto"),
+            # AAB_TTS_DEVICE is the generic name; AAB_KOKORO_DEVICE remains an alias.
+            tts_device=_choice_env("AAB_TTS_DEVICE",
+                                   _choice_env("AAB_KOKORO_DEVICE", "auto",
+                                               ("auto", "gpu", "cpu")),
+                                   ("auto", "gpu", "cpu")),
+            kokoro_device=_choice_env("AAB_KOKORO_DEVICE", "auto",
+                                      ("auto", "gpu", "cpu")),
             admin_token=os.environ.get("AAB_ADMIN_TOKEN", ""),
             public_base_url=os.environ.get("AAB_PUBLIC_BASE_URL", "http://localhost:8000"),
             jwt_secret=os.environ.get("AAB_JWT_SECRET", ""),
+            secrets_key=os.environ.get("AAB_SECRETS_KEY", ""),
+            rate_limit_default=_parse_rate_limit(
+                os.environ.get("AAB_RATE_LIMIT_DEFAULT"), (600, 60)),
+            rate_limit_search=_parse_rate_limit(
+                os.environ.get("AAB_RATE_LIMIT_SEARCH"), (60, 60)),
+            rate_limit_upload=_parse_rate_limit(
+                os.environ.get("AAB_RATE_LIMIT_UPLOAD"), (12, 60)),
+            rate_limit_generate=_parse_rate_limit(
+                os.environ.get("AAB_RATE_LIMIT_GENERATE"), (4, 60)),
+            rate_limit_auth=_parse_rate_limit(
+                os.environ.get("AAB_RATE_LIMIT_AUTH"), (10, 60)),
+            worker_metrics_port=_int_env("AAB_WORKER_METRICS_PORT", 9100),
+            min_password_length=_int_env("AAB_MIN_PASSWORD_LENGTH", 12),
+            login_max_attempts=_int_env("AAB_LOGIN_MAX_ATTEMPTS", 5),
+            login_lockout_seconds=_float_env("AAB_LOGIN_LOCKOUT_SECONDS", 900.0),
+            qc_asr=os.environ.get("AAB_QC_ASR", "").lower() in {"1", "true", "yes"},
+            llm_provider=os.environ.get("AAB_LLM_PROVIDER", "ollama"),
+            llm_model=os.environ.get("AAB_LLM_MODEL", "lfm3-omni:2b"),
+            llm_base_url=os.environ.get("AAB_LLM_BASE_URL", ""),
+            llm_api_key=os.environ.get("AAB_LLM_API_KEY", ""),
+            ollama_base_url=os.environ.get("AAB_OLLAMA_BASE_URL", "http://127.0.0.1:11434"),
+            ollama_timeout=_float_env("AAB_OLLAMA_TIMEOUT", 600.0),
+            ocr_provider=os.environ.get("AAB_OCR_PROVIDER", "auto"),
+            ocr_dpi=_int_env("AAB_OCR_DPI", 300),
+            ocr_workers=_int_env("AAB_OCR_WORKERS", 0),
+            ocr_front_pages=_int_env("AAB_OCR_FRONT_PAGES", 20),
+            ocr_batch_pages=_int_env("AAB_OCR_BATCH_PAGES", 16),
+            search_url=os.environ.get("AAB_SEARCH_URL", ""),
+            search_limit=_int_env("AAB_SEARCH_LIMIT", 5),
+            llm_scan_window=_int_env("AAB_LLM_SCAN_WINDOW", 5),
+            llm_scan_full=os.environ.get("AAB_LLM_SCAN_FULL", "").lower() in {"1", "true", "yes"},
+            llm_scan_max_empty=_int_env("AAB_LLM_SCAN_MAX_EMPTY", 2),
+            llm_scan_timeout_min=_float_env("AAB_LLM_SCAN_TIMEOUT_MIN", 10.0),
+            character_search_limit=_int_env("AAB_CHARACTER_SEARCH_LIMIT", 10),
+            llm_verify_cast=_choice_env("AAB_LLM_VERIFY_CAST", "auto",
+                                        ("auto", "required", "off")),
+            cast_verify_limit=_int_env("AAB_CAST_VERIFY_LIMIT", 24),
+            cast_context_snippets=_int_env("AAB_CAST_CONTEXT_SNIPPETS", 2),
+            persona_voices=os.environ.get("AAB_PERSONA_VOICES", "on").lower()
+            not in {"0", "false", "no", "off"},
+            llm_attribution=_choice_env("AAB_LLM_ATTRIBUTION", "auto",
+                                        ("auto", "required", "off")),
+            attribution_context_tokens=_int_env("AAB_ATTRIBUTION_CONTEXT_TOKENS", 4096),
+            attribution_max_windows=_int_env("AAB_ATTRIBUTION_MAX_WINDOWS", 40),
         )
 
     @property

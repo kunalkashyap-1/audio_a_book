@@ -13,7 +13,7 @@ import re
 import unicodedata
 
 KEY_VERSION = "rk1"
-POLICY_VERSION = "tts-0.1"
+POLICY_VERSION = "tts-0.2"
 PAYLOAD_FIELDS = ("v", "text", "phon", "lang", "spk", "voice", "model", "params",
                   "perf", "policy", "pre")
 

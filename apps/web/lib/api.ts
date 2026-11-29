@@ -6,6 +6,7 @@
  * which also keeps the HttpOnly refresh cookie on its `/api/v1/auth` path.
  */
 import type {
+  AdminCharacter,
   AdminJob,
   AdminJobDetail,
   AdminJobPage,
@@ -15,6 +16,9 @@ import type {
   BookDetail,
   BookPage,
   BookProgress,
+  BookmarkCreate,
+  BookmarkList,
+  BookmarkOut,
   ChapterManifest,
   Credentials,
   FeatureFlag,
@@ -34,6 +38,22 @@ import type {
   UploadResult,
   UserOut,
   WorkUpdate,
+  LLMConfigPage,
+  LLMModelsPage,
+  LLMProbeResult,
+  LLMProviderCreate,
+  LLMProviderInfo,
+  LLMProviderUpdate,
+  LLMRouteInfo,
+  LLMRouteSet,
+  TTSConfigPage,
+  TTSProviderCreate,
+  TTSProviderInfo,
+  TTSProviderUpdate,
+  TTSRouteInfo,
+  TTSRouteSet,
+  VoiceRecastPayload,
+  VoiceRecastResult,
 } from "@aab/contracts";
 
 export class ApiError extends Error {
@@ -55,11 +75,15 @@ export const setAccessToken = (token: string | null): void => {
 };
 export const getAccessToken = (): string | null => accessToken;
 
-/** Operator token is the legacy single-operator gate; kept for the zero-config launch. */
-export const getAdminToken = (): string =>
-  typeof window === "undefined" ? "" : localStorage.getItem("aab_token") ?? "";
+/**
+ * Operator token is the legacy single-operator gate; kept for the zero-config launch.
+ * Held in module memory only — never localStorage — so a script on the page cannot
+ * lift it and it is gone on reload. Admins re-enter it each session.
+ */
+let adminToken = "";
+export const getAdminToken = (): string => adminToken;
 export const setAdminToken = (token: string): void => {
-  if (typeof window !== "undefined") localStorage.setItem("aab_token", token);
+  adminToken = token;
 };
 
 async function parseBody(res: Response): Promise<unknown> {
@@ -88,7 +112,31 @@ function errorInfo(body: unknown, fallback: string): { code: string; message: st
   return { code: "http_error", message: fallback };
 }
 
-async function raw<T>(
+/** Session expired / invalid: clear the token and tell listeners to sign out. */
+const authExpiredListeners = new Set<() => void>();
+export function onAuthExpired(cb: () => void): () => void {
+  authExpiredListeners.add(cb);
+  return () => { authExpiredListeners.delete(cb); };
+}
+function emitAuthExpired(): void {
+  accessToken = null;
+  for (const listener of authExpiredListeners) { try { listener(); } catch { /* noop */ } }
+}
+
+const isAuthPath = (path: string): boolean => path.startsWith("/api/v1/auth/");
+
+/** Try a single silent refresh; on success install the new access token. */
+async function tryRefresh(): Promise<boolean> {
+  try {
+    const pair = await refreshOnce();
+    setAccessToken(pair.access_token);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function rawOnce<T>(
   path: string,
   init: RequestInit = {},
 ): Promise<{ status: number; data: T }> {
@@ -112,12 +160,34 @@ async function raw<T>(
   return { status: res.status, data: body as T };
 }
 
+/**
+ * Any 401 on a protected route triggers one silent refresh + retry. If the refresh
+ * fails (expired/rotated/revoked token), the session is signed out. Auth routes are
+ * never retried so a failed refresh cannot recurse.
+ */
+async function raw<T>(
+  path: string,
+  init: RequestInit = {},
+): Promise<{ status: number; data: T }> {
+  try {
+    return await rawOnce<T>(path, init);
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 401 && !isAuthPath(path)) {
+      const refreshed = await tryRefresh();
+      if (refreshed) return rawOnce<T>(path, init);
+      emitAuthExpired();
+    }
+    throw err;
+  }
+}
+
 async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
   return (await raw<T>(path, init)).data;
 }
 
-const jsonPost = (body: unknown): RequestInit => ({
-  method: "POST",
+// JSON body only: the caller owns the HTTP method. Setting a method here silently
+// overrode PUT/PATCH when callers spread this helper after their own `method`.
+const jsonBody = (body: unknown): RequestInit => ({
   headers: { "Content-Type": "application/json" },
   body: JSON.stringify(body),
 });
@@ -146,18 +216,19 @@ export const api = {
       `/api/v1/chapters/${encodeURIComponent(chapterId)}/audio`,
     ),
 
-  render: (chapterId: string) =>
+  render: (chapterId: string, options?: { force?: boolean; reason?: string }) =>
     call<RenderRequest>(`/api/v1/chapters/${encodeURIComponent(chapterId)}/audio`, {
       method: "POST",
+      ...(options ? jsonBody(options) : {}),
     }),
 
   job: (jobId: string) => call<JobStatus>(`/api/v1/jobs/${encodeURIComponent(jobId)}`),
 
   register: (credentials: Credentials) =>
-    call<TokenPair>("/api/v1/auth/register", jsonPost(credentials)),
+    call<TokenPair>("/api/v1/auth/register", { method: "POST", ...jsonBody(credentials) }),
 
   login: (credentials: Credentials) =>
-    call<TokenPair>("/api/v1/auth/login", jsonPost(credentials)),
+    call<TokenPair>("/api/v1/auth/login", { method: "POST", ...jsonBody(credentials) }),
 
   /** Relies on the HttpOnly cookie; no Authorization header is needed. */
   refresh: () => call<TokenPair>("/api/v1/auth/refresh", { method: "POST" }),
@@ -166,7 +237,7 @@ export const api = {
 
   me: () => call<UserOut>("/api/v1/auth/me"),
 
-  library: () => call<LibraryPage>("/api/v1/library/"),
+  library: () => call<LibraryPage>("/api/v1/library"),
 
   libraryAdd: (workId: string) =>
     call<LibraryEntry>(`/api/v1/library/works/${encodeURIComponent(workId)}`, {
@@ -182,11 +253,24 @@ export const api = {
   saveProgress: (chapterId: string, update: ProgressUpdate) =>
     call<ProgressState>(`/api/v1/library/progress/${encodeURIComponent(chapterId)}`, {
       method: "PUT",
-      ...jsonPost(update),
+      ...jsonBody(update),
     }),
 
   bookProgress: (workId: string) =>
     call<BookProgress>(`/api/v1/library/works/${encodeURIComponent(workId)}/progress`),
+
+  bookmarks: () => call<BookmarkList>("/api/v1/library/bookmarks"),
+
+  saveBookmark: (chapterId: string, update: BookmarkCreate) =>
+    call<BookmarkOut>(`/api/v1/library/bookmarks/${encodeURIComponent(chapterId)}`, {
+      method: "POST",
+      ...jsonBody(update),
+    }),
+
+  deleteBookmark: (chapterId: string) =>
+    call<void>(`/api/v1/library/bookmarks/${encodeURIComponent(chapterId)}`, {
+      method: "DELETE",
+    }),
 
   // ---- Phase D admin plane (canonical v1 only; gated by operator/admin credentials) ----
 
@@ -210,21 +294,24 @@ export const api = {
   adminRetryJob: (jobId: string, action: JobAction = {}) =>
     call<AdminJob>(
       `/api/v1/admin/jobs/${encodeURIComponent(jobId)}/retry`,
-      jsonPost(action),
+      { method: "POST", ...jsonBody(action) },
     ),
 
   adminCancelJob: (jobId: string, action: JobAction = {}) =>
     call<AdminJob>(
       `/api/v1/admin/jobs/${encodeURIComponent(jobId)}/cancel`,
-      jsonPost(action),
+      { method: "POST", ...jsonBody(action) },
     ),
 
   adminWorks: () => call<AdminWorkPage>("/api/v1/admin/works"),
 
+  adminCharacters: () =>
+    call<{ characters: AdminCharacter[] }>("/api/v1/admin/characters"),
+
   adminUpdateWork: (workId: string, update: WorkUpdate) =>
     call<AdminWork>(`/api/v1/admin/works/${encodeURIComponent(workId)}`, {
       method: "PATCH",
-      ...jsonPost(update),
+      ...jsonBody(update),
     }),
 
   adminFlags: () => call<FeatureFlag[]>("/api/v1/admin/flags"),
@@ -232,7 +319,7 @@ export const api = {
   adminSetFlag: (key: string, value: FlagValue) =>
     call<FeatureFlag>(`/api/v1/admin/flags/${encodeURIComponent(key)}`, {
       method: "PUT",
-      ...jsonPost(value),
+      ...jsonBody(value),
     }),
 
   adminDeleteFlag: (key: string, reason?: string) => {
@@ -243,6 +330,81 @@ export const api = {
   },
 
   adminProviders: () => call<ProviderInfo[]>("/api/v1/admin/providers"),
+
+  adminLlmConfig: () => call<LLMConfigPage>("/api/v1/admin/llm/config"),
+
+  adminCreateLlmProvider: (payload: LLMProviderCreate) =>
+    call<LLMProviderInfo>("/api/v1/admin/llm/providers", {
+      method: "POST",
+      ...jsonBody(payload),
+    }),
+
+  adminUpdateLlmProvider: (providerId: string, payload: LLMProviderUpdate) =>
+    call<LLMProviderInfo>(
+      `/api/v1/admin/llm/providers/${encodeURIComponent(providerId)}`,
+      { method: "PATCH", ...jsonBody(payload) },
+    ),
+
+  adminDeleteLlmProvider: (providerId: string) =>
+    call<void>(`/api/v1/admin/llm/providers/${encodeURIComponent(providerId)}`, {
+      method: "DELETE",
+    }),
+
+  adminProbeLlmProvider: (providerId: string) =>
+    call<LLMProbeResult>(
+      `/api/v1/admin/llm/providers/${encodeURIComponent(providerId)}/probe`,
+      { method: "POST" },
+    ),
+
+  adminLlmModels: (providerId: string) =>
+    call<LLMModelsPage>(
+      `/api/v1/admin/llm/providers/${encodeURIComponent(providerId)}/models`,
+    ),
+
+  adminSetLlmRoute: (task: string, payload: LLMRouteSet) =>
+    call<LLMRouteInfo>(`/api/v1/admin/llm/routes/${encodeURIComponent(task)}`, {
+      method: "PUT",
+      ...jsonBody(payload),
+    }),
+
+  adminProbeLlmRoute: (task: string) =>
+    call<LLMProbeResult>(
+      `/api/v1/admin/llm/routes/${encodeURIComponent(task)}/probe`,
+      { method: "POST" },
+    ),
+
+  // ---------------- speech synthesis (TTS), mirrors the LLM registry ---------------
+  adminTtsConfig: () => call<TTSConfigPage>("/api/v1/admin/tts/config"),
+
+  adminCreateTtsProvider: (payload: TTSProviderCreate) =>
+    call<TTSProviderInfo>("/api/v1/admin/tts/providers", {
+      method: "POST",
+      ...jsonBody(payload),
+    }),
+
+  adminUpdateTtsProvider: (providerId: string, payload: TTSProviderUpdate) =>
+    call<TTSProviderInfo>(`/api/v1/admin/tts/providers/${encodeURIComponent(providerId)}`, {
+      method: "PATCH",
+      ...jsonBody(payload),
+    }),
+
+  adminDeleteTtsProvider: (providerId: string) =>
+    call<void>(`/api/v1/admin/tts/providers/${encodeURIComponent(providerId)}`, {
+      method: "DELETE",
+    }),
+
+  adminSetTtsRoute: (task: string, payload: TTSRouteSet) =>
+    call<TTSRouteInfo>(`/api/v1/admin/tts/routes/${encodeURIComponent(task)}`, {
+      method: "PUT",
+      ...jsonBody(payload),
+    }),
+
+  /** Re-cast one book's voices for the active engine. Operator-triggered, per book. */
+  adminRecastWorkVoices: (workId: string, payload: VoiceRecastPayload = {}) =>
+    call<VoiceRecastResult>(`/api/v1/admin/works/${encodeURIComponent(workId)}/voices/recast`, {
+      method: "POST",
+      ...jsonBody(payload),
+    }),
 };
 
 /**

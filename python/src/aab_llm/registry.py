@@ -1,0 +1,166 @@
+"""Runtime LLM routing: which provider/model serves each task.
+
+Providers and task routes live in the database so an operator can add, disable or replace
+them from the admin plane without a redeploy. Stored API keys are Fernet ciphertext and are
+decrypted only when a client is built for a job.
+
+A task never silently falls back to a different provider unless the admin configured one:
+that is what turned a capable router into a 2 B local model and produced a bad cast.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from dataclasses import dataclass
+
+import sqlalchemy as sa
+
+import aab_db as db
+from aab_core import Settings, secretbox
+
+from .client import ChatClient
+from .llama_server import LlamaServerProvider
+from .ollama import OllamaProvider
+from .provider import LLMProvider
+
+log = logging.getLogger("aab.llm.registry")
+
+# Availability probes are cheap but not free; a job resolves each task at most once.
+_PROBE_TTL = 30.0
+_PROBE_CACHE: dict[tuple[str, str], tuple[float, bool, str]] = {}
+
+
+@dataclass
+class RoutedClient:
+    """A live client plus the provider row that built it (needed for context limits)."""
+    client: ChatClient
+    task: str
+    provider_id: str
+    model: str
+    row: dict
+
+
+@dataclass
+class LLMConfig:
+    settings: Settings
+    providers: dict[str, dict]
+    routes: dict[str, dict]
+    stamp: str = ""
+
+    def route(self, task: str) -> dict | None:
+        return self.routes.get(task)
+
+    def chain(self, task: str) -> list[tuple[dict, str]]:
+        """Primary, then an explicitly configured fallback. Empty when unconfigured."""
+        route = self.routes.get(task)
+        if not route:
+            return []
+        out: list[tuple[dict, str]] = []
+        for provider_id, model in (
+                (route.get("provider_id"), route.get("model")),
+                (route.get("fallback_provider_id"), None)):
+            if not provider_id:
+                continue
+            row = self.providers.get(provider_id)
+            if not row or not row.get("enabled"):
+                continue
+            out.append((row, model or row.get("default_model") or ""))
+        return out
+
+    def client(self, task: str) -> ChatClient | None:
+        for row, model in self.chain(task):
+            provider = build_provider(row, self.settings, model)
+            if provider is None:
+                continue
+            ok, error = probe(provider)
+            if ok:
+                log.info("llm.route task=%s provider=%s model=%s",
+                         task, row.get("name"), model)
+                return ChatClient(provider)
+            log.warning("llm.route task=%s provider=%s unavailable (%s)",
+                        task, row.get("name"), error or "unreachable")
+        if not self.chain(task):
+            log.warning("llm.route task=%s has no usable provider", task)
+        return None
+
+
+def probe(provider: LLMProvider) -> tuple[bool, str]:
+    key = (getattr(provider, "base_url", ""), getattr(provider, "model", ""))
+    now = time.monotonic()
+    cached = _PROBE_CACHE.get(key)
+    if cached and now - cached[0] < _PROBE_TTL:
+        return cached[1], cached[2]
+    if hasattr(provider, "probe"):
+        ok, error = provider.probe()
+    else:
+        ok = provider.is_available()
+        error = "" if ok else "unreachable"
+    _PROBE_CACHE[key] = (now, ok, error)
+    return ok, error
+
+
+def build_provider(row: dict, settings: Settings, model: str) -> LLMProvider | None:
+    """Instantiate the adapter for one provider row, decrypting its key only here."""
+    try:
+        api_key = secretbox.decrypt(row.get("api_key_enc") or "", home=settings.home,
+                                    configured=settings.secrets_key)
+    except secretbox.SecretError as exc:
+        log.error("llm.provider %s: %s", row.get("name"), exc)
+        return None
+    timeout = float(row.get("timeout_s") or 90.0)
+    max_tokens = int(row.get("max_tokens") or 1200)
+    kind = str(row.get("kind") or "openai_compatible").lower()
+    if kind == "ollama":
+        return OllamaProvider(settings, base_url=row.get("base_url"),
+                              model=model, timeout=timeout)
+    if kind in {"openai_compatible", "llama_server", "openai", "router"}:
+        capabilities = row.get("capabilities") or {}
+        return LlamaServerProvider(settings, base_url=row.get("base_url"), model=model,
+                                   api_key=api_key, timeout=timeout,
+                                   max_tokens=max_tokens,
+                                   reasoning_off=capabilities.get("reasoning_off"))
+    log.error("llm.provider %s: unsupported kind %r", row.get("name"), kind)
+    return None
+
+
+def load(engine: sa.Engine, settings: Settings) -> LLMConfig:
+    """Read the route table, seeding the built-in local provider on first use."""
+    with engine.connect() as conn:
+        exists = db.llm_providers_exist(conn)
+    if not exists:
+        try:
+            with engine.begin() as conn:
+                db.seed_llm_config(conn, ollama_base_url=settings.ollama_base_url,
+                                   default_model=settings.llm_model)
+        except Exception:  # a concurrent process may have seeded it first
+            log.debug("LLM provider seed skipped", exc_info=True)
+    with engine.connect() as conn:
+        providers = {row["id"]: row for row in db.list_llm_providers(conn)}
+        routes = db.list_llm_routes(conn)
+        stamp = db.llm_config_stamp(conn)
+    return LLMConfig(settings=settings, providers=providers, routes=routes, stamp=stamp)
+
+
+def open_task(engine: sa.Engine, settings: Settings, task: str) -> RoutedClient | None:
+    """Resolve a task to a live client and the provider row/model that will serve it."""
+    config = load(engine, settings)
+    for row, model in config.chain(task):
+        provider = build_provider(row, settings, model)
+        if provider is None:
+            continue
+        ok, error = probe(provider)
+        if ok:
+            log.info("llm.route task=%s provider=%s model=%s",
+                     task, row.get("name"), model)
+            return RoutedClient(ChatClient(provider), task, row["id"], model, row)
+        log.warning("llm.route task=%s provider=%s unavailable (%s)",
+                    task, row.get("name"), error or "unreachable")
+    if not config.chain(task):
+        log.warning("llm.route task=%s has no usable provider", task)
+    return None
+
+
+def client_for(engine: sa.Engine, settings: Settings, task: str) -> ChatClient | None:
+    routed = open_task(engine, settings, task)
+    return routed.client if routed else None

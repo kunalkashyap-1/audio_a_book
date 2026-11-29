@@ -63,6 +63,14 @@ class TTSProvider(ABC):
     def synthesize(self, lines: list[TTSLine], voice: Voice) -> list[AudioPart]:
         """One call, many lines. Batching is part of the contract, not an optimisation."""
 
+    def voice_traits(self) -> dict[str, dict]:
+        """Optional preset metadata for persona-based voice casting.
+
+        Keys are preset ids; values may contain ``gender`` (f/m), ``accent`` (us/gb),
+        ``age`` and ``tags``. Providers without metadata get the deterministic rotation.
+        """
+        return {}
+
     def capabilities(self) -> dict:
         return {
             "kind": "tts",
@@ -77,19 +85,17 @@ class TTSProvider(ABC):
         }
 
 
-def build_provider(settings: Settings) -> TTSProvider:
+def build_provider(settings: Settings, selection=None) -> TTSProvider:
     """Resolve the provider from configuration, degrading rather than failing.
 
     ``auto`` prefers real speech, then the deterministic fake. The pipeline must always
-    run, even on a machine with no models downloaded.
+    run, even on a machine with no models downloaded. ``selection`` carries a
+    runtime-resolved (admin-managed) choice; when given it overrides the environment.
     """
-    choice = settings.tts_provider.lower()
-    if choice in {"auto", "kokoro"}:
-        try:
-            from .kokoro import KokoroProvider
-            return KokoroProvider(settings)
-        except Exception:
-            if choice == "kokoro":
-                raise
-    from .fake import FakeProvider
-    return FakeProvider()
+    from .router import ProviderRouter, build_provider_chain
+    chain = build_provider_chain(settings, selection)
+    if not chain:
+        raise ProviderError("no usable TTS provider")
+    if len(chain) == 1:
+        return chain[0]
+    return ProviderRouter(chain)

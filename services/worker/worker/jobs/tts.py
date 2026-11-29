@@ -4,51 +4,288 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from pathlib import Path
 
 import sqlalchemy as sa
 
 import aab_db as db
 from aab_audio import build_master, duration_ms, write_wav
+from aab_llm import attribution
+from aab_llm import context as llm_context
+from aab_llm import registry as llm_registry
+from aab_llm.narration import detect_narration_mode, resolve_narration_speaker
 from aab_tts import (model_block, params_block, perf_block, render_key, speakable,
                      speaker_identity, voice_block)
-from aab_core import sha256_hex
+from aab_tts.qc import QCResult, qc_part, qc_roundtrip
+from aab_core import BudgetExceeded, sha256_hex
 
 from .common import get_provider
 
 log = logging.getLogger("aab.tts")
 
 BATCH_LINES = 16
-POLICY_VERSION = "tts-0.1"
+POLICY_VERSION = "tts-0.2"
+
+
+def _cast_client(engine: sa.Engine, settings):
+    """The cast route doubles as the narration-attribution route."""
+    if (settings.llm_provider or "").strip().lower() in {"none", "off"}:
+        return None
+    return llm_registry.client_for(engine, settings, "cast")
+
+
+def _character_id_for(conn, work_id: str, name: str) -> str | None:
+    key = name.casefold()
+    for row in db.list_characters(conn, work_id):
+        if row["canonical_name"].casefold() == key or any(
+                alias.casefold() == key for alias in row.get("aliases") or []):
+            return row["id"]
+    return None
+
+
+def _attribute_narration(engine: sa.Engine, settings, chapter: dict, work: dict, *,
+                         allow_llm: bool = True,
+                         only_unattributed: bool = True) -> None:
+    """Bind this chapter's first-person narration to its speaker, once, at render time.
+
+    Third-person and dialogue-only chapters keep the base voice. A model answer is accepted
+    only when it names a cast member and quotes verbatim first-person evidence; otherwise
+    nothing is written and the base voice is used. Re-renders reuse an existing decision.
+
+    This is the deterministic fallback for the chapter attribution pass: it only fills
+    narration the LLM pass left unresolved.
+    """
+    with engine.connect() as conn:
+        segments = db.chapter_segments(conn, chapter["id"])
+        if not any(segment["kind"] == "narration" and not segment["character_id"]
+                   for segment in segments):
+            return
+        blocks = db.chapter_blocks(conn, chapter["id"])
+        characters = db.list_characters(conn, work["id"])
+    names = []
+    for row in characters:
+        for name in [row["canonical_name"], *(row.get("aliases") or [])]:
+            if name and name not in names:
+                names.append(name)
+    if not names:
+        return
+    text = "\n\n".join(block["text"] for block in blocks
+                       if block["kind"] in (None, "narration"))
+    if not text.strip():
+        return
+
+    mode = detect_narration_mode(text, None)
+    if mode.narration in {"third_person", "dialogue_only"}:
+        return
+    client = _cast_client(engine, settings) if allow_llm else None
+    speaker = resolve_narration_speaker(
+        text, names, client, pov_label=chapter.get("pov_label"))
+    if speaker.character_name:
+        with engine.begin() as conn:
+            character_id = _character_id_for(conn, work["id"], speaker.character_name)
+            if character_id:
+                db.assign_narration_speaker(conn, chapter["id"], character_id,
+                                            source="heuristic",
+                                            only_unattributed=only_unattributed)
+                log.info("narration %s: first-person voice %s (%s)", chapter["id"],
+                         speaker.character_name, speaker.verified_by)
+                return
+    if (mode.narration == "first_person"
+            and getattr(settings, "llm_verify_cast", "auto") == "required"):
+        raise RuntimeError(
+            "narration speaker detection failed; AAB_LLM_VERIFY_CAST=required")
+
+
+def _attribution_route(engine: sa.Engine, settings) -> tuple[str, dict | None]:
+    """Routing stamp plus the primary provider row, without probing the endpoint."""
+    config = llm_registry.load(engine, settings)
+    chain = config.chain("attribution")
+    if not chain:
+        return "", None
+    row, model = chain[0]
+    return f"{row.get('id')}|{model}|{row.get('updated_at')}", row
+
+
+def _attribute_chapter(engine: sa.Engine, settings, chapter: dict, work: dict) -> None:
+    """Attribute dialogue and narration for one chapter, lazily, before rendering.
+
+    A complete cached pass is reused. Accepted LLM assignments are written in one
+    transaction; every line the model leaves unresolved keeps its deterministic ingest
+    guess (dialogue) or goes through the first-person fallback (narration).
+    """
+    mode = getattr(settings, "llm_attribution", "auto")
+    if mode == "off":
+        _attribute_narration(engine, settings, chapter, work, allow_llm=False)
+        return
+    if (settings.llm_provider or "").strip().lower() in {"none", "off"}:
+        if mode == "required":
+            raise RuntimeError("chapter attribution required but the LLM provider is disabled")
+        _attribute_narration(engine, settings, chapter, work, allow_llm=False)
+        return
+
+    with engine.connect() as conn:
+        segments = db.chapter_segments(conn, chapter["id"])
+        if not segments:
+            return
+        characters = db.list_characters(conn, work["id"])
+        corrections = {row["segment_text_hash"]: row["speaker_name"]
+                       for row in db.list_dialogue_corrections(conn, work["id"])}
+        content_hash = db.chapter_content_hash(conn, chapter["id"])
+        cast_digest = db.cast_hash(characters)
+        cached = db.get_chapter_attribution(conn, chapter["id"])
+
+    # Apply operator corrections before anything else: a correction made after ingest
+    # must win over both the stored guess and the LLM pass.
+    manual: dict[str, str] = {}
+    with engine.begin() as conn:
+        for segment in segments:
+            if segment["kind"] != "dialogue":
+                continue
+            name = corrections.get(segment["text_hash"])
+            if not name:
+                continue
+            character_id = _character_id_for(conn, work["id"], name)
+            if character_id:
+                manual[segment["id"]] = character_id
+        if manual:
+            db.apply_attribution(conn, chapter["id"], manual, source="manual")
+
+    stamp, primary = _attribution_route(engine, settings)
+    # ``partial`` and ``skipped`` are final too: unresolved lines already went through the
+    # deterministic fallback, and "skipped" means there was nothing the model could change
+    # for this content and cast. ``failed`` is retried, because it may be transient.
+    if (cached and cached["status"] in {"complete", "partial", "skipped"}
+            and cached["content_hash"] == content_hash
+            and cached["cast_hash"] == cast_digest
+            and cached["prompt_version"] == attribution.PROMPT_VERSION
+            and cached["route_stamp"] == stamp):
+        log.info("attribution %s: cached", chapter["id"])
+        return
+
+    if primary is None:
+        if mode == "required":
+            raise RuntimeError("chapter attribution required but no attribution route")
+        log.warning("attribution %s: no route; using deterministic fallback", chapter["id"])
+        _attribute_narration(engine, settings, chapter, work, allow_llm=False)
+        return
+
+    # Operator corrections are immutable, including ones saved before this feature.
+    protected = {row["id"] for row in segments
+                 if row.get("attribution_source") == "manual"
+                 or (row["kind"] == "dialogue" and row["text_hash"] in corrections)}
+
+    routed = llm_registry.open_task(engine, settings, "attribution")
+    if routed is None:
+        if mode == "required":
+            raise RuntimeError("chapter attribution required but the route is unavailable")
+        log.warning("attribution %s: route unavailable; using fallback", chapter["id"])
+        _attribute_narration(engine, settings, chapter, work, allow_llm=True)
+        return
+
+    context_tokens, context_source = llm_context.resolve_context_window(
+        routed.row, routed.client.provider, settings, routed.model)
+    output_tokens = int(routed.row.get("max_tokens") or 1200)
+    log.info("attribution %s: context %d tokens (%s)", chapter["id"],
+             context_tokens, context_source)
+
+    try:
+        outcome = attribution.attribute_chapter(
+            client=routed.client, context_tokens=context_tokens,
+            output_tokens=output_tokens, chapter=chapter, segments=segments,
+            characters=characters,
+            max_calls=int(getattr(settings, "attribution_max_windows", 40)),
+            protected=protected)
+    except Exception as exc:  # pragma: no cover - defensive: never strand a render
+        log.warning("attribution %s failed: %s", chapter["id"], exc)
+        with engine.begin() as conn:
+            db.save_chapter_attribution(
+                conn, chapter["id"], content_hash=content_hash, cast_hash=cast_digest,
+                prompt_version=attribution.PROMPT_VERSION, route_stamp=stamp,
+                status="failed", provider_id=routed.provider_id, model=routed.model,
+                context_window=context_tokens, segments_total=len(segments),
+                error=str(exc)[:400])
+        if mode == "required":
+            raise
+        _attribute_narration(engine, settings, chapter, work, allow_llm=True)
+        return
+
+    with engine.begin() as conn:
+        db.apply_attribution(conn, chapter["id"], outcome.assignments, source="llm")
+        db.save_chapter_attribution(
+            conn, chapter["id"], content_hash=content_hash, cast_hash=cast_digest,
+            prompt_version=attribution.PROMPT_VERSION, route_stamp=stamp,
+            status=outcome.status, provider_id=routed.provider_id, model=routed.model,
+            context_window=context_tokens, segments_total=len(segments),
+            segments_attributed=outcome.answered, windows=outcome.windows,
+            error=outcome.error or None)
+
+    if outcome.status == "failed" and mode == "required":
+        raise RuntimeError(f"chapter attribution failed: {outcome.error}")
+
+    # Narration the pass could not confidently assign still gets the first-person rule.
+    _attribute_narration(engine, settings, chapter, work, allow_llm=True)
 
 
 def handle(engine: sa.Engine, job: dict, settings) -> None:
-    provider = get_provider(settings)
+    provider = get_provider(settings, engine)
     render_set_id = job["target_id"]
 
     with engine.connect() as conn:
         render_set = db.get_render_set(conn, render_set_id)
         chapter = db.get_chapter(conn, render_set["chapter_id"])
         work = db.work_for_chapter(conn, chapter["id"])
-        segments = db.chapter_segments(conn, chapter["id"])
         profiles = db.list_voice_profiles(conn, work["id"])
 
+        # Phase 6: hard stop when the book (or the global) generation budget is spent.
+        if db.exceeds_budget(conn, scope="book", entity_id=work["id"]):
+            raise BudgetExceeded(f"book generation budget exceeded: {work['id']}")
+        if db.exceeds_budget(conn, scope="global", entity_id=""):
+            raise BudgetExceeded("global generation budget exceeded")
+        # Phase 7 flags: cloning off by default; multilingual voice pick is a stub.
+        cloning_enabled = bool(db.get_flag_value(conn, "cloning_enabled"))
+        multilingual = bool(db.get_flag_value(conn, "multilingual_enabled"))
+
+    _attribute_chapter(engine, settings, chapter, work)
+    with engine.connect() as conn:
+        segments = db.chapter_segments(conn, chapter["id"])
     if not segments:
         raise RuntimeError("chapter has no narration segments")
 
-    narrator = next((p for p in profiles if p["character_id"] is None), None)
+    base = next((p for p in profiles if p["character_id"] is None), None)
     by_character = {p["character_id"]: p for p in profiles if p["character_id"]}
-    if narrator is None:
-        raise RuntimeError("work has no narrator voice profile")
+    if base is None:
+        raise RuntimeError("work has no base voice profile")
 
     model = model_block(model_id=provider.model_id, version=provider.model_version,
                         weights_sha256=provider.weights_sha256)
 
     plan = []
     for segment in segments:
-        profile = by_character.get(segment["character_id"], narrator)
+        profile = by_character.get(segment["character_id"], base)
+        if cloning_enabled or profile.get("source_type") != "clone":
+            preset_id = profile["preset_id"] or base["preset_id"]
+        else:
+            # Phase 7: voice cloning is off by default — fall back to the base voice.
+            preset_id = base["preset_id"]
+        if multilingual:
+            # Language is already part of the render key. Only pick a different preset
+            # when the provider exposes trait metadata; otherwise keep the persona voice
+            # chosen at ingest instead of a random rotation voice.
+            traits = provider.voice_traits() if hasattr(provider, "voice_traits") else {}
+            if traits:
+                persona = dict(profile["persona"])
+                persona["language"] = segment["language"]
+                presets = provider.presets
+                if profile is not base and base.get("preset_id"):
+                    # Never lend the base voice to a character on another language.
+                    presets = [preset for preset in presets
+                               if preset != base["preset_id"]] or presets
+                preset_id, _ = db.pick_voice_preset(
+                    persona, presets, profile.get("character_id") or "base",
+                    traits)
         voice = voice_block(source="preset", revision=int(profile["revision"]),
-                            preset_id=profile["preset_id"] or narrator["preset_id"])
+                            preset_id=preset_id)
         speed = float((profile["params"] or {}).get("speed", 1.0))
         # The seed is derived from the text, not from the segment id: two books that share a
         # line must produce the same key, otherwise the shared cache is a per-book cache.
@@ -142,6 +379,7 @@ def _render_batch(engine, job, settings, provider, render_set, chapter, work, ba
     parts = provider.synthesize(lines, voice)
     by_line = {part.line_id: part for part in parts}
 
+    qc_failures: list[str] = []
     with engine.begin() as conn:
         for item in batch:
             part = by_line.get(item["segment"]["id"])
@@ -151,6 +389,14 @@ def _render_batch(engine, job, settings, provider, render_set, chapter, work, ba
             path = settings.media_dir / "segments" / safe[:2] / f"{safe}.wav"
             write_wav(path, part.pcm, part.sample_rate)
             relative = str(path.relative_to(settings.media_dir))
+            qc = qc_part(part)
+            if settings.qc_asr:
+                asr = qc_roundtrip(part, item["segment"]["text"])
+                qc = QCResult(qc.passed and asr.passed, qc.notes + asr.notes)
+            if not qc.passed:
+                # Per-segment status still lands in the DB/manifest; logs get one
+                # summary per batch instead of dozens of near-identical lines.
+                qc_failures.append(f"{item['key']} ({'; '.join(qc.notes)})")
             asset_id = db.insert_asset(
                 conn, kind="audio_segment", path=relative,
                 sha256=sha256_hex(part.pcm), size=len(part.pcm),
@@ -168,7 +414,17 @@ def _render_batch(engine, job, settings, provider, render_set, chapter, work, ba
                 render_set_id=render_set["id"],
                 duration_ms=part.duration_ms,
                 shareable=bool(work["shareable"]),
+                qc_status="passed" if qc.passed else "failed",
             )
+            db.record_spend(conn, scope="book", entity_id=work["id"],
+                            quantity_ms=part.duration_ms, cache_read=False)
+
+    if qc_failures:
+        preview = "; ".join(qc_failures[:3])
+        if len(qc_failures) > 3:
+            preview += f"; +{len(qc_failures) - 3} more"
+        log.warning("qc.fail %d/%d segments in batch: %s",
+                    len(qc_failures), len(batch), preview)
 
 
 def _finalise(engine, settings, render_set, chapter, work, plan) -> None:
@@ -178,6 +434,13 @@ def _finalise(engine, settings, render_set, chapter, work, plan) -> None:
 
     available = [(item, renders[item["key"]]) for item in plan if item["key"] in renders]
     complete = len(available) == len(plan)
+    generation = int(render_set.get("render_generation") or 1)
+    voice_digest = db.voice_hash([{
+        "segment_id": item["segment"]["id"],
+        "profile_id": item["profile"]["id"],
+        "revision": item["profile"]["revision"],
+        "preset_id": item["voice"]["preset_id"],
+    } for item in plan])
 
     chapter_dir = (settings.media_dir / "books" / work["id"] / "chapters"
                    / f"{chapter['ordinal']:03d}")
@@ -188,7 +451,10 @@ def _finalise(engine, settings, render_set, chapter, work, plan) -> None:
     if available:
         paths = [settings.media_dir / row["path"] for _, row in available]
         gaps = [int(item["segment"]["gap_after_ms"]) for item, _ in available]
-        master = build_master(paths, gaps, chapter_dir / "master")
+        # A generation-specific master means the old URL keeps serving the old audio
+        # until this render publishes a new manifest, and no client cache can confuse
+        # the replacement with the file it replaced.
+        master = build_master(paths, gaps, chapter_dir / f"master-g{generation}")
         total_ms = duration_ms(master)
         master_rel = str(master.relative_to(settings.media_dir))
 
@@ -198,6 +464,8 @@ def _finalise(engine, settings, render_set, chapter, work, plan) -> None:
         "chapter_ordinal": chapter["ordinal"],
         "work_id": work["id"],
         "render_set_id": render_set["id"],
+        "render_generation": generation,
+        "voice_hash": voice_digest,
         "policy_version": render_set["policy_version"],
         "model_family": render_set["model_family"],
         "duration_ms": total_ms,
@@ -211,16 +479,21 @@ def _finalise(engine, settings, render_set, chapter, work, plan) -> None:
                 "segment_id": item["segment"]["id"],
                 "render_key": item["key"],
                 "kind": item["segment"]["kind"],
-                "speaker": (item["segment"]["canonical_name"]
-                            if item["segment"]["canonical_name"] else "Narrator"),
+                "speaker": item["segment"]["canonical_name"] or "base",
                 "text": item["segment"]["text"],
                 "duration_ms": row["duration_ms"],
+                "qc_status": row["qc_status"],
             }
             for item, row in available
         ],
     }
     manifest_path = chapter_dir / "manifest.json"
-    manifest_path.write_text(json.dumps(manifest, indent=2))
+    temporary = chapter_dir / f".manifest-g{generation}.tmp"
+    temporary.write_text(json.dumps(manifest, indent=2))
+    # Publish the new manifest in one filesystem operation. Until this line the old
+    # manifest and old master are still served, so a failed re-render never breaks
+    # playback.
+    os.replace(temporary, manifest_path)
 
     with engine.begin() as conn:
         db.set_render_outputs(
@@ -229,6 +502,7 @@ def _finalise(engine, settings, render_set, chapter, work, plan) -> None:
             manifest_path=str(manifest_path.relative_to(settings.media_dir)),
             status="ready" if complete else "ready_with_gaps",
             progress=len(available), total=len(plan),
+            voice_hash=voice_digest,
         )
     log.info("ready %s: %d/%d segments, master %s", render_set["id"],
              len(available), len(plan), master_rel)

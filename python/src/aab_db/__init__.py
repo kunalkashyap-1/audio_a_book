@@ -5,22 +5,32 @@ Application code calls these functions; nothing else writes SQL.
 
 from __future__ import annotations
 
+import json
+import logging
 import re
+from collections.abc import Mapping
 from typing import Any, Sequence
 
 import sqlalchemy as sa
 from sqlalchemy import delete, func, insert, select, update
 
-from aab_core import Conflict, NotFound, new_id, sha256_hex, utcnow
+from aab_core import (Conflict, InvalidInput, NotFound, new_id, sha256_hex,
+                      utcnow)
+from aab_core.minhash import signature_similarity
 
 from .models import (
-    admin_audit, assets, audio_renders, blocks, chapters, characters, editions,
-    feature_flags, jobs, job_events, library_entries, metadata, narration_segments,
-    performance_directives, playback_progress, render_claims, render_sets,
-    revisions, sessions, uploads, users, voice_profiles, works,
+    admin_audit, assets, audio_renders, blocks, bookmarks, budgets,
+    chapter_attributions, chapter_summaries, catalogue_connectors, chapters, characters,
+    dialogue_corrections,
+    duplicate_candidates, editions, feature_flags, jobs, job_events, library_entries,
+    llm_providers, llm_routes, metadata, narration_segments, performance_directives,
+    playback_progress, render_claims, render_sets, revisions, scenes, sessions,
+    spend_records, tts_providers, tts_routes, uploads, users, voice_profiles, works,
 )
 
 __all__ = ["make_engine", "init_db", "metadata"]
+
+log = logging.getLogger("aab.db")
 
 
 def make_engine(url: str) -> sa.Engine:
@@ -34,7 +44,11 @@ def make_engine(url: str) -> sa.Engine:
             cur = dbapi_conn.cursor()
             cur.execute("PRAGMA journal_mode=WAL")
             cur.execute("PRAGMA foreign_keys=ON")
-            cur.execute("PRAGMA busy_timeout=5000")
+            # API and worker write the same file. Wait rather than failing fast when the
+            # other process holds the write lock (large ingests can take a few seconds).
+            cur.execute("PRAGMA busy_timeout=30000")
+            # WAL + NORMAL is durable across process crashes and much cheaper per commit.
+            cur.execute("PRAGMA synchronous=NORMAL")
             cur.close()
     return engine
 
@@ -44,7 +58,10 @@ _SIMPLE_DEFAULT_RE = re.compile(r"^-?\d+(\.\d+)?$|^'.*'$|^(true|false|null)$", r
 
 def init_db(engine: sa.Engine) -> None:
     metadata.create_all(engine)
+    _migrate_voice_hash(engine)
     _migrate_additive(engine)
+    _migrate_legacy_voice_state(engine)
+    _migrate_attribution(engine)
 
 
 def _migrate_additive(engine: sa.Engine) -> None:
@@ -76,6 +93,75 @@ def _migrate_additive(engine: sa.Engine) -> None:
                 conn.execute(sa.text(
                     f"ALTER TABLE {preparer.quote(table.name)} ADD COLUMN "
                     + " ".join(parts)))
+
+
+def _migrate_voice_hash(engine: sa.Engine) -> None:
+    """Rename the legacy voice hash column before additive migration sees it."""
+    inspector = sa.inspect(engine)
+    if "render_sets" not in set(inspector.get_table_names()):
+        return
+    columns = {column["name"] for column in inspector.get_columns("render_sets")}
+    preparer = engine.dialect.identifier_preparer
+    table = preparer.quote("render_sets")
+    with engine.begin() as conn:
+        if "voice_hash" not in columns and "narrator_hash" in columns:
+            conn.execute(sa.text(
+                f"ALTER TABLE {table} RENAME COLUMN "
+                f"{preparer.quote('narrator_hash')} TO {preparer.quote('voice_hash')}"))
+            # Old hashes describe a deleted decision layer; no chapter is stale.
+            conn.execute(sa.text(f"UPDATE {table} SET voice_hash = NULL"))
+        elif "voice_hash" in columns and "narrator_hash" in columns:
+            try:
+                conn.execute(sa.text(
+                    f"ALTER TABLE {table} DROP COLUMN {preparer.quote('narrator_hash')}"))
+            except sa.exc.SQLAlchemyError:  # pragma: no cover - older SQLite
+                log.debug("could not drop narrator_hash column", exc_info=True)
+
+
+def _migrate_legacy_voice_state(engine: sa.Engine) -> None:
+    """Drop the legacy decision table and normalise segment attribution values."""
+    inspector = sa.inspect(engine)
+    tables = set(inspector.get_table_names())
+    with engine.begin() as conn:
+        if "chapter_narrators" in tables:
+            conn.execute(sa.text("DROP TABLE chapter_narrators"))
+        if "narration_segments" in tables:
+            conn.execute(sa.text(
+                "UPDATE narration_segments SET speaker_kind = 'unattributed' "
+                "WHERE speaker_kind = 'narrator'"))
+        if "llm_routes" in tables:
+            conn.execute(sa.text("DELETE FROM llm_routes WHERE task = 'narrator'"))
+
+
+def _migrate_attribution(engine: sa.Engine) -> None:
+    """Backfill attribution provenance and give existing installs an attribution route.
+
+    ``seed_llm_config`` only runs on an empty provider table, so without this an upgraded
+    deployment would have no ``attribution`` route and the pass would silently skip.
+    """
+    inspector = sa.inspect(engine)
+    tables = set(inspector.get_table_names())
+    with engine.begin() as conn:
+        if "narration_segments" in tables:
+            columns = {c["name"] for c in inspector.get_columns("narration_segments")}
+            if "attribution_source" in columns:
+                conn.execute(sa.text(
+                    "UPDATE narration_segments SET attribution_source = "
+                    "CASE WHEN character_id IS NULL THEN 'none' ELSE 'heuristic' END "
+                    "WHERE attribution_source IS NULL"))
+        if "llm_routes" not in tables:
+            return
+        exists = conn.execute(select(llm_routes.c.task).where(
+            llm_routes.c.task == "attribution")).first()
+        if exists:
+            return
+        cast = conn.execute(select(llm_routes).where(
+            llm_routes.c.task == "cast")).mappings().first()
+        if cast:
+            conn.execute(insert(llm_routes).values(
+                task="attribution", provider_id=cast["provider_id"],
+                model=cast["model"], fallback_provider_id=cast["fallback_provider_id"],
+                updated_at=utcnow()))
 
 
 # ---------------------------------------------------------------- works / revisions
@@ -127,11 +213,13 @@ def list_works(conn, *, shareable_only: bool = False,
     return [dict(r) for r in rows]
 
 
-def create_revision(conn, *, work_id: str, source_path: str, language: str) -> dict:
+def create_revision(conn, *, work_id: str, source_path: str, language: str,
+                    rights_basis: str = "unknown", territories=None) -> dict:
     rid = new_id("rev")
     eid = new_id("ed")
     conn.execute(insert(editions).values(
-        id=eid, work_id=work_id, source="upload", language=language))
+        id=eid, work_id=work_id, source="upload", language=language,
+        rights_basis=rights_basis, territories=territories))
     conn.execute(insert(revisions).values(
         id=rid, work_id=work_id, edition_id=eid, source_path=source_path,
         language=language, status="pending", created_at=utcnow(),
@@ -167,6 +255,23 @@ def active_revision(conn, work_id: str) -> dict | None:
     return dict(row) if row else None
 
 
+def get_revision_by_work(conn, work_id: str, status: str = "pending") -> dict | None:
+    """The latest revision of a work in the given state (the presign-upload revision)."""
+    row = conn.execute(
+        select(revisions).where(revisions.c.work_id == work_id,
+                               revisions.c.status == status)
+        .order_by(revisions.c.created_at.desc()).limit(1)).mappings().first()
+    return dict(row) if row else None
+
+
+def latest_revision(conn, work_id: str) -> dict | None:
+    """Newest revision regardless of status (used to surface ingest failures)."""
+    row = conn.execute(
+        select(revisions).where(revisions.c.work_id == work_id)
+        .order_by(revisions.c.created_at.desc()).limit(1)).mappings().first()
+    return dict(row) if row else None
+
+
 # ---------------------------------------------------------------- structure
 
 def insert_chapters(conn, revision_id: str, items: Sequence[dict]) -> list[dict]:
@@ -177,6 +282,10 @@ def insert_chapters(conn, revision_id: str, items: Sequence[dict]) -> list[dict]
             id=cid, revision_id=revision_id, ordinal=ordinal, title=item["title"],
             char_start=item.get("char_start", 0), char_end=item.get("char_end", 0),
             word_count=len(item["text"].split()),
+            confidence=item.get("confidence", 0.5),
+            pov_label=item.get("pov_label"),
+            part=item.get("part"),
+            structure_source=item.get("structure_source"),
         ))
         out.append({**item, "id": cid, "ordinal": ordinal})
     return out
@@ -194,21 +303,112 @@ def insert_blocks(conn, chapter_id: str, items: Sequence[dict]) -> list[dict]:
     return out
 
 
+def _character_persona(item: dict) -> dict:
+    """Normalise persona metadata for both verified cast rows and manual additions."""
+    persona = {
+        "role": item.get("role") or "character",
+        "gender_presentation": "unknown",
+        "gender_confidence": 0.0,
+        "age_band": "adult",
+        "accent_hint": "unknown",
+        "notes": [],
+        "verified_by": item.get("verified_by", "heuristic"),
+        "origin": item.get("origin", "cast"),
+    }
+    persona.update(item.get("persona") or {})
+    return persona
+
+
 def insert_characters(conn, work_id: str, items: Sequence[dict]) -> list[dict]:
-    out = []
+    """Insert or refresh cast rows, reactivating a previously pruned stale row.
+
+    Auto-discovered rows are refreshed when the verified persona/evidence changes, so a
+    re-ingest can upgrade old heuristic voices. Manual rows are never touched.
+    """
+    names = list(dict.fromkeys(item["name"] for item in items if item.get("name")))
+    existing: dict[str, dict] = {}
+    if names:
+        rows = conn.execute(
+            select(characters).where(
+                characters.c.work_id == work_id,
+                characters.c.canonical_name.in_(names),
+            )
+        ).mappings().all()
+        existing = {row["canonical_name"]: dict(row) for row in rows}
+
+    out: list[dict] = []
     for item in items:
+        name = item["name"]
+        persona = _character_persona(item)
+        values = {
+            "role": item.get("role"),
+            "description": item.get("description"),
+            "confidence": item.get("confidence", 0.0),
+            "aliases": item.get("aliases"),
+            "evidence": item.get("evidence"),
+            "persona": persona,
+        }
+        row = existing.get(name)
+        if row is not None:
+            origin = (row["persona"] or {}).get("origin", "cast")
+            changed = origin == "cast" and (
+                row["status"] == "stale"
+                or row["persona"] != persona
+                or row["role"] != values["role"]
+                or row["description"] != values["description"]
+                or row["confidence"] != values["confidence"]
+                or row["aliases"] != values["aliases"]
+                or row["evidence"] != values["evidence"]
+            )
+            if changed:
+                with conn.begin_nested():
+                    conn.execute(update(characters).where(characters.c.id == row["id"])
+                                 .values(**values, status="auto"))
+            out.append({**item, **values, "id": row["id"]})
+            continue
         cid = new_id("chr")
         try:
             with conn.begin_nested():
                 conn.execute(insert(characters).values(
-                    id=cid, work_id=work_id, canonical_name=item["name"],
-                    role=item.get("role"), description=item.get("description"),
-                    confidence=item.get("confidence", 0.0), status="auto",
-                ))
+                    id=cid, work_id=work_id, canonical_name=name, status="auto", **values))
         except sa.exc.IntegrityError:
+            # Another writer inserted the same name first; return the existing row.
+            row = conn.execute(
+                select(characters).where(
+                    characters.c.work_id == work_id,
+                    characters.c.canonical_name == name,
+                )
+            ).mappings().first()
+            if row is not None:
+                out.append({**item, **values, "id": row["id"]})
             continue
-        out.append({**item, "id": cid})
+        out.append({**item, **values, "id": cid})
     return out
+
+
+def prune_stale_cast(conn, work_id: str, keep_names: Sequence[str]) -> int:
+    """Drop voice profiles for auto-discovered characters no longer in the final cast.
+
+    Manual characters (``persona.origin == 'manual'``) are never pruned. Character rows are
+    kept but marked ``stale`` so old revision segments keep a valid foreign key; a later
+    ingest that rediscovers the name reactivates the same row.
+    """
+    keep = {name.casefold() for name in keep_names if name}
+    rows = conn.execute(
+        select(characters).where(characters.c.work_id == work_id)
+    ).mappings().all()
+    stale: list[str] = []
+    for row in rows:
+        persona = row["persona"] or {}
+        if (persona.get("origin", "cast") == "cast"
+                and row["canonical_name"].casefold() not in keep):
+            stale.append(row["id"])
+    if not stale:
+        return 0
+    conn.execute(update(characters).where(characters.c.id.in_(stale))
+                 .values(status="stale"))
+    conn.execute(delete(voice_profiles).where(voice_profiles.c.character_id.in_(stale)))
+    return len(stale)
 
 
 def insert_segments(conn, revision_id: str, chapter_id: str,
@@ -223,6 +423,8 @@ def insert_segments(conn, revision_id: str, chapter_id: str,
             language=item.get("language", "en"), speaker_kind=item["speaker_kind"],
             character_id=item.get("character_id"), char_count=len(item["text"]),
             gap_after_ms=item.get("gap_after_ms", 120),
+            attribution_state=item.get("attribution_state"),
+            attribution_source=item.get("attribution_source"),
         ))
         conn.execute(insert(performance_directives).values(
             segment_id=sid, emotion=item.get("emotion", "neutral"),
@@ -232,6 +434,30 @@ def insert_segments(conn, revision_id: str, chapter_id: str,
         ))
         out.append({**item, "id": sid, "ordinal": ordinal})
     return out
+
+
+def delete_revision_content(conn, revision_id: str) -> None:
+    """Delete everything an ingest derives for a revision.
+
+    Used to recover from an interrupted or failed ingest (and to make a retry start
+    clean). Only content that exists before any render is removed; a revision that is
+    already ``ready`` is not reprocessed, so renders are never invalidated here.
+    """
+    segment_ids = select(narration_segments.c.id).where(
+        narration_segments.c.revision_id == revision_id)
+    conn.execute(delete(performance_directives).where(
+        performance_directives.c.segment_id.in_(segment_ids)))
+    conn.execute(delete(narration_segments).where(
+        narration_segments.c.revision_id == revision_id))
+    chapter_ids = select(chapters.c.id).where(chapters.c.revision_id == revision_id)
+    conn.execute(delete(blocks).where(blocks.c.chapter_id.in_(chapter_ids)))
+    conn.execute(delete(scenes).where(scenes.c.revision_id == revision_id))
+    conn.execute(delete(chapter_summaries).where(
+        chapter_summaries.c.revision_id == revision_id))
+    conn.execute(delete(chapters).where(chapters.c.revision_id == revision_id))
+    conn.execute(delete(duplicate_candidates).where(
+        sa.or_(duplicate_candidates.c.revision_id == revision_id,
+               duplicate_candidates.c.candidate_id == revision_id)))
 
 
 def get_chapter(conn, chapter_id: str) -> dict:
@@ -252,6 +478,236 @@ def list_chapters(conn, work_id: str) -> list[dict]:
     return [dict(r) for r in rows]
 
 
+def list_chapters_for_revision(conn, revision_id: str) -> list[dict]:
+    """Chapters of a specific revision, including one still being ingested."""
+    rows = conn.execute(
+        select(chapters).where(chapters.c.revision_id == revision_id)
+        .order_by(chapters.c.ordinal)
+    ).mappings().all()
+    return [dict(r) for r in rows]
+
+
+def chapter_segment_counts(conn, revision_id: str) -> dict[str, int]:
+    """Segment count per chapter: zero means the chapter body is not ingested yet."""
+    rows = conn.execute(
+        select(narration_segments.c.chapter_id, func.count())
+        .where(narration_segments.c.revision_id == revision_id)
+        .group_by(narration_segments.c.chapter_id)
+    ).all()
+    return {chapter_id: int(count) for chapter_id, count in rows}
+
+
+def chapter_narration_counts(conn, revision_id: str) -> dict[str, int]:
+    """Segments that actually carry narration, per chapter.
+
+    A dialogue-only chapter can have many segments and still have no narration to
+    attribute; only ``kind='narration'`` segments carry the chapter's narrative voice.
+    """
+    rows = conn.execute(
+        select(narration_segments.c.chapter_id, func.count())
+        .where(narration_segments.c.revision_id == revision_id,
+               narration_segments.c.kind == "narration")
+        .group_by(narration_segments.c.chapter_id)
+    ).all()
+    return {chapter_id: int(count) for chapter_id, count in rows}
+
+
+def chapter_segment_count(conn, chapter_id: str) -> int:
+    return int(conn.execute(
+        select(func.count()).select_from(narration_segments)
+        .where(narration_segments.c.chapter_id == chapter_id)).scalar_one())
+
+
+# ---------------------------------------------------------------- bookbrain (Phase 3)
+
+def list_characters(conn, work_id: str | None = None, *, include_stale: bool = False) -> list[dict]:
+    query = select(characters)
+    if work_id:
+        query = query.where(characters.c.work_id == work_id)
+    if not include_stale:
+        query = query.where(characters.c.status != "stale")
+    rows = conn.execute(query.order_by(characters.c.canonical_name)).mappings().all()
+    return [{**dict(row), "name": row["canonical_name"]} for row in rows]
+
+
+# ---------------------------------------------------------------- narration attribution
+
+def assign_narration_speaker(conn, chapter_id: str, character_id: str | None, *,
+                             source: str = "heuristic",
+                             only_unattributed: bool = False) -> int:
+    """Bind a chapter's narration segments to one accepted character.
+
+    ``None`` leaves the segments unattributed so the base voice is used. Only narration
+    lines are touched; dialogue keeps its own attribution. ``only_unattributed`` keeps
+    per-line LLM assignments intact when the rule-based fallback runs afterwards.
+    """
+    query = update(narration_segments).where(
+        narration_segments.c.chapter_id == chapter_id,
+        narration_segments.c.kind == "narration")
+    if only_unattributed:
+        query = query.where(narration_segments.c.character_id.is_(None))
+    result = conn.execute(query.values(
+        character_id=character_id,
+        speaker_kind="character" if character_id else "unattributed",
+        attribution_state="certain" if character_id else "unattributed",
+        attribution_source=source if character_id else "none"))
+    return int(result.rowcount or 0)
+
+
+def apply_attribution(conn, chapter_id: str,
+                      assignments: Mapping[str, str | None], *,
+                      source: str = "llm") -> int:
+    """Apply ``segment_id -> character_id`` (``None`` = base voice) in one transaction."""
+    if not assignments:
+        return 0
+    by_character: dict[str | None, list[str]] = {}
+    for segment_id, character_id in assignments.items():
+        by_character.setdefault(character_id, []).append(segment_id)
+    changed = 0
+    for character_id, segment_ids in by_character.items():
+        result = conn.execute(
+            update(narration_segments)
+            .where(narration_segments.c.chapter_id == chapter_id,
+                   narration_segments.c.id.in_(segment_ids))
+            .values(character_id=character_id,
+                    speaker_kind="character" if character_id else "unattributed",
+                    attribution_state="certain" if character_id else "unattributed",
+                    attribution_source=source if character_id else "none"))
+        changed += int(result.rowcount or 0)
+    return changed
+
+
+def chapter_content_hash(conn, chapter_id: str) -> str:
+    """Stable hash of the line sequence a chapter's attribution was computed from."""
+    rows = conn.execute(
+        select(narration_segments.c.ordinal, narration_segments.c.kind,
+               narration_segments.c.text)
+        .where(narration_segments.c.chapter_id == chapter_id)
+        .order_by(narration_segments.c.ordinal)
+    ).all()
+    return sha256_hex("\n".join(f"{ordinal}|{kind}|{text}"
+                                for ordinal, kind, text in rows))
+
+
+def cast_hash(characters: Sequence[dict]) -> str:
+    """Hash of the accepted cast names and aliases; voices are deliberately excluded."""
+    parts = []
+    for row in sorted(characters, key=lambda item: str(item.get("canonical_name", "")).casefold()):
+        aliases = sorted(str(alias).casefold()
+                         for alias in (row.get("aliases") or []) if alias)
+        parts.append(f'{str(row.get("canonical_name", "")).casefold()}|{",".join(aliases)}')
+    return sha256_hex("\n".join(parts))
+
+
+def get_chapter_attribution(conn, chapter_id: str) -> dict | None:
+    row = conn.execute(select(chapter_attributions).where(
+        chapter_attributions.c.chapter_id == chapter_id)).mappings().first()
+    return dict(row) if row else None
+
+
+def save_chapter_attribution(conn, chapter_id: str, *, content_hash: str,
+                             cast_hash: str, prompt_version: str, route_stamp: str,
+                             status: str, provider_id: str | None = None,
+                             model: str | None = None,
+                             context_window: int | None = None,
+                             segments_total: int = 0,
+                             segments_attributed: int = 0, windows: int = 0,
+                             error: str | None = None) -> None:
+    """Replace the cache/diagnostics row for one chapter."""
+    conn.execute(delete(chapter_attributions).where(
+        chapter_attributions.c.chapter_id == chapter_id))
+    conn.execute(insert(chapter_attributions).values(
+        chapter_id=chapter_id, content_hash=content_hash, cast_hash=cast_hash,
+        prompt_version=prompt_version, route_stamp=route_stamp, status=status,
+        provider_id=provider_id, model=model, context_window=context_window,
+        segments_total=segments_total, segments_attributed=segments_attributed,
+        windows=windows, error=error, updated_at=utcnow()))
+
+
+def list_chapter_summaries(conn, *, revision_id: str | None = None,
+                           chapter_id: str | None = None) -> list[dict]:
+    query = select(chapter_summaries)
+    if revision_id:
+        query = query.where(chapter_summaries.c.revision_id == revision_id)
+    if chapter_id:
+        query = query.where(chapter_summaries.c.chapter_id == chapter_id)
+    rows = conn.execute(query).mappings().all()
+    return [dict(r) for r in rows]
+
+
+def record_chapter_summaries(conn, revision_id: str,
+                             summaries: Sequence[dict]) -> list[dict]:
+    """``summaries``: [{"chapter_id": ..., "text": ...}] — one row per chapter with text."""
+    out = []
+    for item in summaries:
+        if not item.get("text"):
+            continue
+        sid = new_id("cs")
+        conn.execute(insert(chapter_summaries).values(
+            id=sid, revision_id=revision_id, chapter_id=item["chapter_id"],
+            text=item["text"], created_at=utcnow()))
+        out.append({"id": sid, "revision_id": revision_id,
+                    "chapter_id": item["chapter_id"], "text": item["text"]})
+    return out
+
+
+def list_scenes(conn, *, revision_id: str | None = None,
+                chapter_id: str | None = None) -> list[dict]:
+    query = select(scenes)
+    if revision_id:
+        query = query.where(scenes.c.revision_id == revision_id)
+    if chapter_id:
+        query = query.where(scenes.c.chapter_id == chapter_id)
+    rows = conn.execute(query).mappings().all()
+    return [dict(r) for r in rows]
+
+
+def record_scenes(conn, revision_id: str, chapter_id: str,
+                  ranges: Sequence[tuple[int, int]]) -> list[dict]:
+    out = []
+    for start, end in ranges:
+        sid = new_id("sc")
+        conn.execute(insert(scenes).values(
+            id=sid, revision_id=revision_id, chapter_id=chapter_id,
+            start_block=start, end_block=end, summary=None, created_at=utcnow()))
+        out.append({"id": sid, "revision_id": revision_id, "chapter_id": chapter_id,
+                    "start_block": start, "end_block": end})
+    return out
+
+
+def record_dialogue_correction(conn, *, work_id: str, segment_text_hash: str,
+                               speaker_name: str, reason: str | None = None) -> dict:
+    """Append a human correction (re-speaking) to the dialogue overlay.
+
+    Work-scoped so the overlay survives reprocessing: ingest applies it by dialogue
+    text hash to every revision of the work.
+    """
+    row = {
+        "id": new_id("dc"), "work_id": work_id,
+        "segment_text_hash": segment_text_hash, "speaker_name": speaker_name,
+        "reason": reason, "created_at": utcnow(),
+    }
+    conn.execute(insert(dialogue_corrections).values(**row))
+    return row
+
+
+def list_dialogue_corrections(conn, work_id: str | None = None) -> list[dict]:
+    query = select(dialogue_corrections)
+    if work_id:
+        query = query.where(dialogue_corrections.c.work_id == work_id)
+    rows = conn.execute(
+        query.order_by(dialogue_corrections.c.created_at.desc())).mappings().all()
+    return [dict(r) for r in rows]
+
+
+def chapter_blocks(conn, chapter_id: str) -> list[dict]:
+    rows = conn.execute(
+        select(blocks).where(blocks.c.chapter_id == chapter_id)
+        .order_by(blocks.c.ordinal)
+    ).mappings().all()
+    return [dict(row) for row in rows]
+
+
 def chapter_segments(conn, chapter_id: str) -> list[dict]:
     rows = conn.execute(
         select(narration_segments, performance_directives,
@@ -267,44 +723,266 @@ def chapter_segments(conn, chapter_id: str) -> list[dict]:
 
 # ---------------------------------------------------------------- voices
 
-def ensure_voices(conn, work_id: str, model_family: str, presets: Sequence[str]) -> dict:
-    """One narrator profile plus one profile per character, deterministic by order."""
-    existing = conn.execute(
-        select(voice_profiles).where(voice_profiles.c.work_id == work_id)).mappings().all()
-    if existing:
-        return {("narrator" if p["character_id"] is None else p["character_id"]): dict(p)
-                for p in existing}
+def _gender_constraint(persona: dict) -> tuple[str, bool]:
+    """``(gender, hard)`` for voice selection.
 
-    created: dict[str, dict] = {}
-    vid = new_id("vp")
-    conn.execute(insert(voice_profiles).values(
-        id=vid, scope="system", character_id=None, work_id=work_id, revision=1,
-        source_type="preset", preset_id=presets[0], model_family=model_family,
-        params={"speed": 1.0}, persona={"role": "narrator"}, locked=True,
-    ))
-    created["narrator"] = {"id": vid, "preset_id": presets[0], "revision": 1}
+    Only the LLM's own answer may hard-block an opposite-gender voice. Text-derived
+    guesses are intentionally not trusted here: on dual-POV prose, pronouns near one lead
+    routinely refer to the other, so a heuristic would confidently pick the wrong voice.
+    Rows written before ``gender_source`` existed fall back to ``verified_by == "llm"``.
+    """
+    gender = str(persona.get("gender_presentation") or "unknown").lower()
+    if gender not in {"f", "m"}:
+        return "unknown", False
+    try:
+        confidence = float(persona.get("gender_confidence") or 0.0)
+    except (TypeError, ValueError):
+        confidence = 0.0
+    source = str(persona.get("gender_source") or "").lower()
+    if not source:
+        source = "llm" if str(persona.get("verified_by") or "").lower() == "llm" else "unknown"
+    return gender, source == "llm" and confidence >= 0.6
+
+
+def _preset_score(persona: dict, trait: dict, character_id: str, preset: str) -> float | None:
+    """Score one preset for one character; ``None`` means a hard gender mismatch."""
+    score = 0.0
+    gender, hard = _gender_constraint(persona)
+    trait_gender = str(trait.get("gender") or "unknown").lower()
+    if hard and trait_gender not in {"unknown", gender}:
+        return None
+    if trait_gender == gender and gender in {"f", "m"}:
+        score += 4.0
+    accent = str(persona.get("accent_hint") or "unknown").lower()
+    if accent in {"us", "gb"} and str(trait.get("accent") or "").lower() == accent:
+        score += 2.0
+    age = str(persona.get("age_band") or "adult").lower()
+    tags = {str(tag).lower() for tag in trait.get("tags") or []}
+    if age == "older" and "steady" in tags:
+        score += 1.0
+    if age in {"child", "young"} and "bright" in tags:
+        score += 1.0
+    for note in persona.get("notes") or []:
+        if str(note).lower() in tags:
+            score += 0.5
+    # Stable tie-break: same work, same persona, same provider always picks the same voice.
+    digest = sha256_hex(f"{character_id}|{preset}")
+    score += int(digest[:8], 16) / (2 ** 32)
+    return score
+
+
+def _voice_usage(used: set[str] | Mapping[str, int] | None) -> dict[str, int]:
+    """Normalise an assignment set or a preset→count mapping."""
+    if not used:
+        return {}
+    if isinstance(used, Mapping):
+        return {str(preset): int(count) for preset, count in used.items() if count}
+    return {str(preset): 1 for preset in used}
+
+
+def pick_voice_preset(persona: dict, presets: Sequence[str], character_id: str,
+                      voice_traits: dict[str, dict] | None = None,
+                      used: set[str] | Mapping[str, int] | None = None) -> tuple[str, bool]:
+    """Return ``(preset_id, reused)`` for a persona.
+
+    Distinct presets are preferred so a cast sounds varied. An LLM-verified gender is a
+    hard constraint: an opposite-gender preset is only reachable when the bank has no voice
+    of the right gender at all. Unknown gender stays unconstrained and deterministic. When
+    every suitable preset is already taken, the least-used one wins so a small bank does
+    not pile the whole cast onto a single voice.
+    """
+    traits = voice_traits or {}
+    usage = _voice_usage(used)
+    scored: list[tuple[float, str]] = []
+    soft: list[tuple[float, str]] = []
+    for preset in presets:
+        score = _preset_score(persona, traits.get(preset) or {}, character_id, preset)
+        if score is None:
+            soft.append((_preset_score({**persona, "gender_confidence": 0.0},
+                                       traits.get(preset) or {}, character_id, preset) or 0.0,
+                         preset))
+            continue
+        scored.append((score, preset))
+    pool = sorted(scored or soft, reverse=True)
+    if not pool:
+        return (next(iter(presets)), False)
+    best = pool[0]
+    # Keep the cast distinct only when an unused voice is close in quality. A correct
+    # gender (+4) or accent (+2) match outranks merely being unused.
+    unused = [item for item in pool if usage.get(item[1], 0) == 0]
+    if unused and unused[0][0] >= best[0] - 1.0:
+        chosen = unused[0]
+    elif usage:
+        # Bank exhausted: among near-best voices, prefer the one used least often.
+        near_best = [item for item in pool if item[0] >= best[0] - 1.0]
+        chosen = min(near_best, key=lambda item: (usage.get(item[1], 0), -item[0]))
+    else:
+        chosen = best
+    return chosen[1], usage.get(chosen[1], 0) > 0
+
+
+def _voice_speed(persona: dict, character_id: str, reused: bool) -> float:
+    """Stable speed, with a small offset when two characters share a preset."""
+    try:
+        speed = float(persona.get("speed") or 1.0)
+    except (TypeError, ValueError):
+        speed = 1.0
+    if reused:
+        jitter = int(sha256_hex(f"{character_id}|speed")[:8], 16) % 5 - 2
+        speed += jitter * 0.03
+    return round(max(0.6, min(1.6, speed)), 3)
+
+
+def ensure_voices(conn, work_id: str, model_family: str, presets: Sequence[str],
+                  *, voice_traits: dict[str, dict] | None = None,
+                  persona_voices: bool = True, force: bool = False) -> dict:
+    """One base profile plus one profile per character, deterministic and incremental.
+
+    The base profile has no character id and is used only for text that was not attributed
+    to a character. With provider voice metadata, character presets come from the verified
+    persona (gender cue, accent, age, style). New characters never reshuffle the cast; an
+    improved persona on an auto row refreshes only that character's voice.
+
+    ``force`` is the operator's explicit "recast for this engine" action: the base voice
+    moves to the new bank's first preset and every character is re-picked, including
+    manual/locked rows and presets the engine does not know. Existing usage counts are
+    ignored so the new bank is allocated from scratch. Without ``force`` an existing
+    profile is only refreshed when its persona changes or its preset is foreign.
+    """
+    presets = list(presets)
+    if not presets:
+        presets = ["default"]
+    existing_rows = conn.execute(
+        select(voice_profiles).where(voice_profiles.c.work_id == work_id)).mappings().all()
+    created: dict[str, dict] = {
+        ("base" if p["character_id"] is None else p["character_id"]): dict(p)
+        for p in existing_rows
+    }
+    # Preset → assignment count for characters only. The base preset is reserved
+    # separately, so it must not look like a taken character voice. A recast starts
+    # empty so the new engine's bank is not biased by the old engine's usage.
+    used: dict[str, int] = {}
+    if not force:
+        for profile in existing_rows:
+            preset = profile["preset_id"]
+            if profile["character_id"] and preset:
+                used[preset] = used.get(preset, 0) + 1
+
+    base_persona = {
+        "role": "base", "gender_presentation": "unknown", "gender_confidence": 0.0,
+        "age_band": "adult", "accent_hint": "unknown", "notes": [],
+        "verified_by": "system", "origin": "system",
+    }
+    if "base" not in created:
+        vid = new_id("vp")
+        preset = presets[0]
+        conn.execute(insert(voice_profiles).values(
+            id=vid, scope="system", character_id=None, work_id=work_id, revision=1,
+            source_type="preset", preset_id=preset, model_family=model_family,
+            params={"speed": 1.0}, persona=base_persona, locked=True,
+        ))
+        created["base"] = {"id": vid, "preset_id": preset, "revision": 1}
+    else:
+        profile = created["base"]
+        wanted = presets[0]
+        recast = force and (profile.get("preset_id") != wanted
+                            or profile.get("model_family") != model_family)
+        if recast:
+            revision = int(profile.get("revision") or 1) + 1
+            conn.execute(update(voice_profiles).where(voice_profiles.c.id == profile["id"])
+                         .values(preset_id=wanted, params={"speed": 1.0},
+                                 persona=base_persona, model_family=model_family,
+                                 revision=revision))
+            created["base"] = {**profile, "preset_id": wanted, "revision": revision,
+                               "params": {"speed": 1.0}, "persona": base_persona,
+                               "model_family": model_family}
+        elif (profile.get("persona") or {}).get("role") != "base":
+            conn.execute(update(voice_profiles).where(voice_profiles.c.id == profile["id"])
+                         .values(persona=base_persona, model_family=model_family))
+            created["base"] = {**profile, "persona": base_persona,
+                               "model_family": model_family}
 
     chars = conn.execute(
-        select(characters).where(characters.c.work_id == work_id)
-        .order_by(characters.c.canonical_name)
+        select(characters).where(
+            characters.c.work_id == work_id,
+            characters.c.status != "stale",
+        ).order_by(characters.c.canonical_name)
     ).mappings().all()
-    bank = presets[1:] or presets
-    for i, ch in enumerate(chars):
+    # Reserve the base preset so no character ever speaks with the base voice. A
+    # single-voice bank still degrades to reuse.
+    reserved = created["base"].get("preset_id") or (presets[0] if presets else None)
+    bank = [preset for preset in presets if preset != reserved] or presets
+
+    def assign(persona: dict, character_id: str, index: int) -> tuple[str, float]:
+        if persona_voices and voice_traits:
+            preset, reused = pick_voice_preset(
+                persona, bank, character_id, voice_traits, used)
+            return preset, _voice_speed(persona, character_id, reused)
+        return bank[index % len(bank)], 1.0
+
+    for index, ch in enumerate(chars):
+        persona = _character_persona({
+            "role": ch["role"],
+            "persona": ch["persona"],
+            "verified_by": (ch["persona"] or {}).get("verified_by", "heuristic"),
+        })
+        profile = created.get(ch["id"])
+        if profile is not None:
+            # A re-ingest can improve the LLM persona. Refresh only auto/cast profiles;
+            # corrections and the locked base voice are never reassigned. A forced recast
+            # is the operator's call and ignores both rules.
+            origin = (ch["persona"] or {}).get("origin", "cast")
+            refreshable = force or (origin == "cast" and not profile.get("locked"))
+            preset_unknown = bool(voice_traits) and profile.get("preset_id") not in voice_traits
+            shares_base = bool(reserved) and profile.get("preset_id") == reserved
+            persona_changed = (profile.get("persona") or {}) != persona
+            family_changed = profile.get("model_family") != model_family
+            if not refreshable:
+                continue
+            if not force and not (
+                    persona_voices and voice_traits
+                    and (persona_changed or preset_unknown or shares_base or family_changed)):
+                continue
+            previous = profile.get("preset_id")
+            if previous and not force:
+                used[previous] = max(0, used.get(previous, 0) - 1)
+            preset, speed = assign(persona, ch["id"], index)
+            old_speed = float((profile.get("params") or {}).get("speed", 1.0))
+            revision = int(profile.get("revision") or 1)
+            if (preset != profile.get("preset_id")
+                    or abs(speed - old_speed) > 1e-6
+                    or family_changed):
+                revision += 1
+            conn.execute(update(voice_profiles).where(voice_profiles.c.id == profile["id"])
+                         .values(preset_id=preset, params={"speed": speed},
+                                 persona=persona, model_family=model_family,
+                                 revision=revision))
+            created[ch["id"]] = {**profile, "preset_id": preset, "revision": revision,
+                                 "params": {"speed": speed}, "persona": persona,
+                                 "model_family": model_family}
+            used[preset] = used.get(preset, 0) + 1
+            continue
+        preset, speed = assign(persona, ch["id"], index)
         vid = new_id("vp")
-        preset = bank[i % len(bank)]
         conn.execute(insert(voice_profiles).values(
             id=vid, scope="system", character_id=ch["id"], work_id=work_id, revision=1,
             source_type="preset", preset_id=preset, model_family=model_family,
-            params={"speed": 1.0}, persona={"role": ch["role"] or "character"},
-            locked=False,
+            params={"speed": speed}, persona=persona, locked=False,
         ))
+        used[preset] = used.get(preset, 0) + 1
         created[ch["id"]] = {"id": vid, "preset_id": preset, "revision": 1}
     return created
 
 
 def list_voice_profiles(conn, work_id: str) -> list[dict]:
     rows = conn.execute(
-        select(voice_profiles, characters.c.canonical_name)
+        select(
+            voice_profiles,
+            characters.c.canonical_name,
+            characters.c.role.label("character_role"),
+            characters.c.persona.label("character_persona"),
+            characters.c.confidence.label("character_confidence"),
+        )
         .join(characters, characters.c.id == voice_profiles.c.character_id, isouter=True)
         .where(voice_profiles.c.work_id == work_id)
     ).mappings().all()
@@ -407,7 +1085,17 @@ def claim_render_keys(conn, keys: Sequence[str], job_id: str, minutes: int = 20)
             pass
         row = conn.execute(select(render_claims)
                            .where(render_claims.c.render_key == key)).mappings().first()
-        if row and row["expires_at"] < now:
+        if not row:
+            continue
+        if row["job_id"] == job_id:
+            # An earlier attempt of THIS job claimed it (e.g. crashed mid-render).
+            # Re-own it so a retry renders instead of silently finding nothing to do.
+            conn.execute(update(render_claims)
+                         .where(render_claims.c.render_key == key)
+                         .values(expires_at=expiry))
+            claimed.add(key)
+        elif row["expires_at"] < now:
+            # Stale claim from another job: steal it.
             conn.execute(update(render_claims)
                          .where(render_claims.c.render_key == key)
                          .values(job_id=job_id, expires_at=expiry))
@@ -447,7 +1135,7 @@ def insert_asset(conn, *, kind: str, path: str, sha256: str, size: int,
 def insert_render(conn, *, render_key: str, segment_id: str, asset_id: str,
                   voice_profile_id: str, voice_profile_rev: int, model_id: str,
                   model_version: str, render_set_id: str, duration_ms: int,
-                  shareable: bool = True) -> bool:
+                  shareable: bool = True, qc_status: str = "passed") -> bool:
     """Returns True if this call created the row. Losing the race is not an error."""
     try:
         with conn.begin_nested():
@@ -456,7 +1144,7 @@ def insert_render(conn, *, render_key: str, segment_id: str, asset_id: str,
                 voice_profile_id=voice_profile_id, voice_profile_rev=voice_profile_rev,
                 model_id=model_id, model_version=model_version,
                 render_set_id=render_set_id, duration_ms=duration_ms,
-                qc_status="passed", generated_by="system", shareable=shareable,
+                qc_status=qc_status, generated_by="system", shareable=shareable,
                 created_at=utcnow(),
             ))
         return True
@@ -482,10 +1170,77 @@ def renders_for_keys(conn, keys: Sequence[str]) -> dict[str, dict]:
 
 def set_render_outputs(conn, render_set_id: str, *, master_path: str | None,
                        manifest_path: str | None, status: str,
-                       progress: int, total: int) -> None:
-    conn.execute(update(render_sets).where(render_sets.c.id == render_set_id).values(
-        master_path=master_path, manifest_path=manifest_path, status=status,
-        progress=progress, total=total))
+                       progress: int, total: int,
+                       voice_hash: str | None = None) -> None:
+    values = {
+        "master_path": master_path, "manifest_path": manifest_path, "status": status,
+        "progress": progress, "total": total,
+    }
+    if voice_hash is not None:
+        values["voice_hash"] = voice_hash
+    conn.execute(update(render_sets).where(render_sets.c.id == render_set_id)
+                 .values(**values))
+
+
+def voice_hash(assignments: Sequence[dict]) -> str:
+    """Stable identity of the voices chosen for a chapter's segments.
+
+    Each assignment is ``{"segment_id", "profile_id", "revision", "preset_id"}``. Both
+    a different speaker and a changed voice profile produce a different hash.
+    """
+    payload = [
+        {
+            "segment_id": str(item.get("segment_id") or ""),
+            "profile_id": str(item.get("profile_id") or ""),
+            "revision": int(item.get("revision") or 0),
+            "preset_id": str(item.get("preset_id") or ""),
+        }
+        for item in assignments
+    ]
+    return sha256_hex(json.dumps(payload, sort_keys=True, separators=(",", ":")))
+
+
+def current_voice_hash(conn, chapter_id: str) -> str | None:
+    """Voice identity for the chapter as it stands now, or None when it has no segments."""
+    rows = chapter_segments(conn, chapter_id)
+    if not rows:
+        return None
+    chapter = get_chapter(conn, chapter_id)
+    revision = get_revision(conn, chapter["revision_id"])
+    profiles = list_voice_profiles(conn, revision["work_id"])
+    by_character = {row["character_id"]: row for row in profiles if row["character_id"]}
+    base = next((row for row in profiles if row["character_id"] is None), None)
+    assignments = []
+    for row in rows:
+        profile = by_character.get(row["character_id"]) or base
+        if profile is None:
+            continue
+        assignments.append({
+            "segment_id": row["id"], "profile_id": profile["id"],
+            "revision": profile["revision"], "preset_id": profile["preset_id"],
+        })
+    return voice_hash(assignments) if assignments else None
+
+
+def begin_forced_render(conn, render_set_id: str) -> int | None:
+    """Start a forced re-render unless a live job already owns the render set.
+
+    Returns the new generation, or ``None`` when a queued/running job is still working.
+    The single UPDATE is atomic on SQLite and PostgreSQL, so two simultaneous force
+    requests cannot create two jobs.
+    """
+    live = sa.exists().where(
+        (jobs.c.id == render_sets.c.job_id)
+        & jobs.c.state.in_(("queued", "running")))
+    result = conn.execute(
+        update(render_sets)
+        .where(render_sets.c.id == render_set_id, ~live)
+        .values(render_generation=render_sets.c.render_generation + 1))
+    if not result.rowcount:
+        return None
+    return int(conn.execute(
+        select(render_sets.c.render_generation)
+        .where(render_sets.c.id == render_set_id)).scalar_one())
 
 
 def update_render_progress(conn, render_set_id: str, progress: int, total: int) -> None:
@@ -586,12 +1341,140 @@ def get_job(conn, job_id: str) -> dict:
     return dict(row)
 
 
+# ---------------------------------------------------------------- duplicate candidates
+
+def set_revision_minhash(conn, revision_id: str, sig: list[int]) -> None:
+    conn.execute(update(revisions).where(revisions.c.id == revision_id).values(minhash_sig=sig))
+
+
+def record_duplicate_candidates(conn, revision_id: str,
+                                min_sim: float = 0.5) -> list[dict]:
+    """Append duplicate-candidate rows for this revision vs. earlier ones (no auto-merge)."""
+    sig = conn.execute(
+        select(revisions.c.minhash_sig).where(revisions.c.id == revision_id)
+    ).scalar_one_or_none()
+    if not sig:
+        return []
+    rows = conn.execute(
+        select(revisions.c.id, revisions.c.minhash_sig).where(
+            revisions.c.minhash_sig.is_not(None))).all()
+    out: list[dict] = []
+    for cand_id, cand_sig in rows:
+        if cand_id == revision_id or not cand_sig:
+            continue
+        sim = signature_similarity(sig, cand_sig)
+        if sim < min_sim:
+            continue
+        existing = conn.execute(select(duplicate_candidates.c.id).where(
+            duplicate_candidates.c.revision_id == revision_id,
+            duplicate_candidates.c.candidate_id == cand_id)).scalar_one_or_none()
+        if existing:
+            continue
+        dpcid = new_id("dpc")
+        conn.execute(insert(duplicate_candidates).values(
+            id=dpcid, revision_id=revision_id, candidate_id=cand_id,
+            similarity=round(sim, 3), created_at=utcnow()))
+        out.append({"id": dpcid, "revision_id": revision_id,
+                    "candidate_id": cand_id, "similarity": round(sim, 3)})
+    return out
+
+
+def list_duplicate_candidates(conn, limit: int = 200) -> list[dict]:
+    rows = conn.execute(
+        select(duplicate_candidates).order_by(duplicate_candidates.c.created_at.desc())
+        .limit(limit)).mappings().all()
+    return [dict(r) for r in rows]
+
+
+# ---------------------------------------------------------------- catalogue connectors
+
+def list_connectors(conn) -> list[dict]:
+    rows = conn.execute(
+        select(catalogue_connectors).order_by(catalogue_connectors.c.adapter_id)
+    ).mappings().all()
+    return [dict(r) for r in rows]
+
+
+def get_connector(conn, adapter_id: str) -> dict | None:
+    row = conn.execute(
+        select(catalogue_connectors).where(catalogue_connectors.c.adapter_id == adapter_id)
+    ).mappings().first()
+    return dict(row) if row else None
+
+
+def set_connector_enabled(conn, adapter_id: str, enabled: bool) -> None:
+    existing = get_connector(conn, adapter_id)
+    if existing:
+        conn.execute(update(catalogue_connectors).where(
+            catalogue_connectors.c.id == existing["id"]).values(
+            enabled=bool(enabled), updated_at=utcnow()))
+    else:
+        conn.execute(insert(catalogue_connectors).values(
+            id=new_id("cc"), adapter_id=adapter_id, enabled=bool(enabled),
+            updated_at=utcnow()))
+
+
+def set_connector_health(conn, adapter_id: str, status: str, error: str | None = None,
+                         last_run_at=None) -> None:
+    existing = get_connector(conn, adapter_id)
+    now = utcnow()
+    if existing:
+        conn.execute(update(catalogue_connectors).where(
+            catalogue_connectors.c.id == existing["id"]).values(
+            health_status=status, error=error,
+            last_run_at=last_run_at if last_run_at is not None else existing["last_run_at"],
+            updated_at=now))
+    else:
+        conn.execute(insert(catalogue_connectors).values(
+            id=new_id("cc"), adapter_id=adapter_id, enabled=True,
+            health_status=status, error=error, last_run_at=last_run_at,
+            updated_at=now))
+
+
 def requeue_stale(conn, lease_minutes: int = 15) -> int:
-    cutoff = utcnow() - _minutes(lease_minutes)
+    """Requeue running jobs whose lease has actually expired.
+
+    The lease is the deadline: comparing it to ``now - lease`` (as an earlier version did)
+    added a second 15-minute margin, so a long ingest could be claimed twice.
+    """
+    now = utcnow()
+    stale_ids = conn.execute(select(jobs.c.id).where(
+        jobs.c.state == "running", jobs.c.lease_expires_at < now)).scalars().all()
+    if not stale_ids:
+        return 0
+    conn.execute(update(jobs).where(jobs.c.id.in_(stale_ids)).values(
+        state="queued", lease_owner=None, lease_expires_at=None, updated_at=now))
+    for job_id in stale_ids:
+        conn.execute(insert(job_events).values(
+            job_id=job_id, event="requeued",
+            detail={"reason": "lease expired after worker loss"},
+            created_at=now))
+    return len(stale_ids)
+
+
+def renew_job(conn, job_id: str, worker_id: str, lease_minutes: int = 15) -> bool:
+    """Extend the lease of a job this worker still owns."""
+    now = utcnow()
     res = conn.execute(update(jobs).where(
-        jobs.c.state == "running", jobs.c.lease_expires_at < cutoff)
-        .values(state="queued", lease_owner=None, lease_expires_at=None, updated_at=utcnow()))
-    return int(res.rowcount or 0)
+        jobs.c.id == job_id, jobs.c.state == "running",
+        jobs.c.lease_owner == worker_id).values(
+        lease_expires_at=now + _minutes(lease_minutes), updated_at=now))
+    return bool(res.rowcount)
+
+
+def requeue_job(conn, job_id: str, *, reason: str,
+                refund_attempt: bool = True) -> None:
+    """Put a job back in the queue without counting the interruption as a failed attempt."""
+    row = conn.execute(select(jobs).where(jobs.c.id == job_id)).mappings().first()
+    if not row:
+        return
+    attempts = max(0, int(row["attempts"]) - (1 if refund_attempt else 0))
+    conn.execute(update(jobs).where(jobs.c.id == job_id).values(
+        state="queued", attempts=attempts, lease_owner=None, lease_expires_at=None,
+        error=None, updated_at=utcnow()))
+    conn.execute(insert(job_events).values(
+        job_id=job_id, event="requeued", detail={"reason": reason},
+        created_at=utcnow()))
 
 
 # ---------------------------------------------------------------- uploads
@@ -600,11 +1483,34 @@ def create_upload(conn, *, filename: str, path: str, size: int) -> str:
     return insert_upload(conn, upload_id=new_id("up"), filename=filename, path=path, size=size)
 
 
-def insert_upload(conn, *, upload_id: str, filename: str, path: str, size: int) -> str:
+def insert_upload(conn, *, upload_id: str, filename: str, path: str, size: int,
+                  work_id: str | None = None) -> str:
     conn.execute(insert(uploads).values(
         id=upload_id, filename=filename, path=path, size=size, status="received",
-        created_at=utcnow()))
+        work_id=work_id, created_at=utcnow()))
     return upload_id
+
+
+def set_upload_token(conn, upload_id: str, *, token_hash: str, expires_at) -> None:
+    conn.execute(update(uploads).where(uploads.c.id == upload_id).values(
+        token_hash=token_hash, expires_at=expires_at))
+
+
+def update_chapter(conn, chapter_id: str, *, title: str | None = None,
+                   confidence: float | None = None) -> dict:
+    values: dict = {}
+    if title is not None:
+        values["title"] = title
+    if confidence is not None:
+        values["confidence"] = float(confidence)
+    if values:
+        conn.execute(update(chapters).where(chapters.c.id == chapter_id).values(**values))
+    return get_chapter(conn, chapter_id)
+
+
+def update_chapter_word_count(conn, chapter_id: str, word_count: int) -> None:
+    conn.execute(update(chapters).where(chapters.c.id == chapter_id)
+                 .values(word_count=int(word_count)))
 
 
 def update_upload(conn, upload_id: str, **values) -> None:
@@ -615,6 +1521,50 @@ def queue_depth(conn) -> dict:
     rows = conn.execute(
         select(jobs.c.state, func.count()).group_by(jobs.c.state)).all()
     return {state: int(n) for state, n in rows}
+
+
+def job_events_counts(conn) -> dict[str, int]:
+    rows = conn.execute(
+        select(job_events.c.event, func.count()).group_by(job_events.c.event)).all()
+    return {event: int(n) for event, n in rows}
+
+
+def _media_bytes(settings) -> int:
+    root = settings.media_dir
+    if not root.is_dir():
+        return 0
+    total = 0
+    for path in root.rglob("*"):
+        try:
+            if path.is_file():
+                total += path.stat().st_size
+        except OSError:
+            continue
+    return total
+
+
+def metric_samples(settings, engine) -> list[dict]:
+    """Prometheus samples derived from the database and the media tree.
+
+    Gauges for live state (jobs by state, works by status, users, media bytes) and a
+    cumulative counter per job-event type. Consumed by the API ``/metrics`` endpoint
+    and the worker metrics server through ``aab_metrics.apply_samples``.
+    """
+    samples: list[dict] = []
+
+    def add(name: str, labels: dict, value: float, kind: str = "gauge") -> None:
+        samples.append({"name": name, "labels": labels, "value": value, "kind": kind})
+
+    with engine.connect() as conn:
+        for state, n in jobs_by_state(conn).items():
+            add("aab_jobs_by_state", {"state": state}, int(n))
+        for event, n in job_events_counts(conn).items():
+            add("aab_job_events_total", {"event": event}, int(n), kind="counter")
+        for status, n in works_by_status(conn).items():
+            add("aab_works_by_status", {"status": status}, int(n))
+        add("aab_users_total", {}, count_users(conn))
+    add("aab_media_bytes", {}, _media_bytes(settings))
+    return samples
 
 
 # ---------------------------------------------------------------- users / sessions
@@ -762,6 +1712,58 @@ def list_work_progress(conn, *, user_id: str, work_id: str) -> list[dict]:
     return [dict(r) for r in rows]
 
 
+# ---------------------------------------------------------------- bookmarks
+
+def upsert_bookmark(conn, *, user_id: str, work_id: str, chapter_id: str,
+                    position_ms: int, label: str | None = None) -> dict:
+    """One bookmark per (user, chapter); re-saving replaces it."""
+    now = utcnow()
+    row = conn.execute(
+        select(bookmarks).where(bookmarks.c.user_id == user_id,
+                                bookmarks.c.chapter_id == chapter_id)
+    ).mappings().first()
+    if row:
+        conn.execute(update(bookmarks)
+                     .where(bookmarks.c.id == row["id"])
+                     .values(position_ms=position_ms, label=label, updated_at=now))
+    else:
+        bid = new_id("bmk")
+        try:
+            with conn.begin_nested():
+                conn.execute(insert(bookmarks).values(
+                    id=bid, user_id=user_id, work_id=work_id, chapter_id=chapter_id,
+                    position_ms=position_ms, label=label,
+                    created_at=now, updated_at=now))
+        except sa.exc.IntegrityError:
+            conn.execute(update(bookmarks)
+                         .where(bookmarks.c.user_id == user_id,
+                                bookmarks.c.chapter_id == chapter_id)
+                         .values(position_ms=position_ms, label=label,
+                                 updated_at=now))
+    return get_bookmark(conn, user_id=user_id, chapter_id=chapter_id)
+
+
+def get_bookmark(conn, *, user_id: str, chapter_id: str) -> dict | None:
+    row = conn.execute(
+        select(bookmarks).where(bookmarks.c.user_id == user_id,
+                                bookmarks.c.chapter_id == chapter_id)
+    ).mappings().first()
+    return dict(row) if row else None
+
+
+def list_bookmarks(conn, user_id: str, limit: int = 200) -> list[dict]:
+    rows = conn.execute(
+        select(bookmarks).where(bookmarks.c.user_id == user_id)
+        .order_by(bookmarks.c.updated_at.desc()).limit(limit)
+    ).mappings().all()
+    return [dict(r) for r in rows]
+
+
+def delete_bookmark(conn, bookmark_id: str) -> bool:
+    res = conn.execute(delete(bookmarks).where(bookmarks.c.id == bookmark_id))
+    return bool(res.rowcount)
+
+
 # ---------------------------------------------------------------- admin: jobs
 
 def list_jobs(conn, *, state: str | None = None, kind: str | None = None,
@@ -827,10 +1829,20 @@ def list_all_works(conn) -> list[dict]:
         select(chapters.c.revision_id, func.count().label("n"))
         .group_by(chapters.c.revision_id).subquery()
     )
+    voice_count = (
+        select(voice_profiles.c.work_id,
+               func.count().label("voice_count"),
+               func.max(voice_profiles.c.model_family).label("voice_model_family"))
+        .group_by(voice_profiles.c.work_id).subquery()
+    )
     query = (
-        select(works, func.coalesce(func.max(chapter_count.c.n), 0).label("chapters"))
+        select(works,
+               func.coalesce(func.max(chapter_count.c.n), 0).label("chapters"),
+               func.coalesce(func.max(voice_count.c.voice_count), 0).label("voice_count"),
+               func.max(voice_count.c.voice_model_family).label("voice_model_family"))
         .join(revisions, revisions.c.work_id == works.c.id, isouter=True)
         .join(chapter_count, chapter_count.c.revision_id == revisions.c.id, isouter=True)
+        .join(voice_count, voice_count.c.work_id == works.c.id, isouter=True)
         .group_by(works.c.id)
         .order_by(works.c.created_at.desc())
     )
@@ -887,10 +1899,14 @@ def delete_flag(conn, key: str) -> bool:
     return int(res.rowcount or 0) > 0
 
 
-def record_admin_action(conn, *, actor: str, action: str, target_type: str,
-                        target_id: str, before=None, after=None,
-                        reason: str | None = None) -> str:
-    """Append-only trail for every admin mutation; never updated or deleted by the app."""
+def record_audit(conn, *, actor: str, action: str, target_type: str,
+                 target_id: str, before=None, after=None,
+                 reason: str | None = None) -> str:
+    """Append-only audit trail for every mutation; never updated or deleted by the app.
+
+    Used by the admin plane (job/book/flag controls) and, at launch, by uploads and
+    account actions. The future audit browsing UI reads this table.
+    """
     audit_id = new_id("aud")
     conn.execute(insert(admin_audit).values(
         id=audit_id, actor=actor, action=action, target_type=target_type,
@@ -905,3 +1921,307 @@ def list_admin_actions(conn, limit: int = 10) -> list[dict]:
         .limit(limit)
     ).mappings().all()
     return [dict(r) for r in rows]
+
+
+# ---------------------------------------------------------------- admin: spend, budgets, audit browse
+
+
+def record_spend(conn, *, scope: str, entity_id: str, quantity_ms: int,
+                 cache_read: bool = False) -> dict:
+    """One generation record: new audio is cache_read=False, cached plays are True."""
+    sid = new_id("sp")
+    conn.execute(insert(spend_records).values(
+        id=sid, scope=scope, entity_id=entity_id, quantity_ms=int(quantity_ms),
+        cache_read=bool(cache_read), created_at=utcnow()))
+    return {"id": sid, "scope": scope, "entity_id": entity_id,
+            "quantity_ms": int(quantity_ms), "cache_read": bool(cache_read)}
+
+
+def spend_total_ms(conn, *, scope: str, entity_id: str) -> int:
+    """Total newly generated milliseconds recorded for a scope+entity (cache excluded)."""
+    return int(conn.execute(
+        select(func.coalesce(func.sum(spend_records.c.quantity_ms), 0))
+        .where(spend_records.c.scope == scope,
+               spend_records.c.entity_id == entity_id,
+               spend_records.c.cache_read.is_(False))
+    ).scalar_one())
+
+
+def get_budget(conn, *, scope: str, entity_id: str) -> dict | None:
+    row = conn.execute(
+        select(budgets).where(budgets.c.scope == scope, budgets.c.entity_id == entity_id)
+    ).mappings().first()
+    return dict(row) if row else None
+
+
+def set_budget(conn, *, scope: str, entity_id: str, limit_ms: int) -> dict:
+    now = utcnow()
+    existing = conn.execute(
+        select(budgets.c.id).where(budgets.c.scope == scope,
+                                   budgets.c.entity_id == entity_id)
+    ).mappings().first()
+    if existing:
+        conn.execute(update(budgets).where(budgets.c.id == existing["id"])
+                     .values(limit_ms=int(limit_ms), updated_at=now))
+    else:
+        conn.execute(insert(budgets).values(
+            id=new_id("bud"), scope=scope, entity_id=entity_id,
+            limit_ms=int(limit_ms), created_at=now, updated_at=now))
+    row = conn.execute(
+        select(budgets).where(budgets.c.scope == scope, budgets.c.entity_id == entity_id)
+    ).mappings().one()
+    return dict(row)
+
+
+def delete_budget(conn, *, scope: str, entity_id: str) -> bool:
+    res = conn.execute(delete(budgets)
+                       .where(budgets.c.scope == scope, budgets.c.entity_id == entity_id))
+    return bool(res.rowcount)
+
+
+def list_budgets(conn) -> list[dict]:
+    rows = conn.execute(
+        select(budgets).order_by(budgets.c.scope, budgets.c.entity_id)
+    ).mappings().all()
+    return [dict(r) for r in rows]
+
+
+def exceeds_budget(conn, *, scope: str, entity_id: str) -> bool:
+    """True when recorded new-generation spend is at/over the budget cap."""
+    budget = get_budget(conn, scope=scope, entity_id=entity_id)
+    if not budget:
+        return False
+    return spend_total_ms(conn, scope=scope, entity_id=entity_id) >= int(budget["limit_ms"])
+
+
+def list_audit(conn, *, limit: int = 50, offset: int = 0, actor: str | None = None,
+               action: str | None = None, target_type: str | None = None,
+               target_id: str | None = None) -> tuple[list[dict], int]:
+    """Paged, filterable audit events — newest first."""
+    query = select(admin_audit)
+    if actor is not None:
+        query = query.where(admin_audit.c.actor == actor)
+    if action is not None:
+        query = query.where(admin_audit.c.action == action)
+    if target_type is not None:
+        query = query.where(admin_audit.c.target_type == target_type)
+    if target_id is not None:
+        query = query.where(admin_audit.c.target_id == target_id)
+    total = int(conn.execute(
+        select(func.count()).select_from(query.subquery())).scalar_one())
+    rows = conn.execute(
+        query.order_by(admin_audit.c.created_at.desc()).limit(limit).offset(offset)
+    ).mappings().all()
+    return [dict(r) for r in rows], total
+
+
+# ---------------------------------------------------------------- LLM providers / routes
+
+LLM_TASKS = ("vision", "chapters", "cast", "attribution")
+
+_LLM_PROVIDER_COLUMNS = {c.name for c in llm_providers.columns}
+
+
+def llm_providers_exist(conn) -> bool:
+    return bool(conn.execute(select(func.count()).select_from(llm_providers)).scalar_one())
+
+
+def seed_llm_config(conn, *, ollama_base_url: str, default_model: str) -> bool:
+    """Create the built-in local provider and default routes once.
+
+    Every task starts on the local provider, so an existing deployment behaves exactly as
+    before until an admin adds another provider and routes a task to it.
+    """
+    if llm_providers_exist(conn):
+        return False
+    pid = new_id("lp")
+    now = utcnow()
+    conn.execute(insert(llm_providers).values(
+        id=pid, name="local", kind="ollama", base_url=ollama_base_url,
+        default_model=default_model, api_key_enc=None,
+        capabilities={"vision": True, "json_mode": False},
+        timeout_s=600.0, max_tokens=1200, enabled=True,
+        created_at=now, updated_at=now,
+    ))
+    for task in LLM_TASKS:
+        conn.execute(insert(llm_routes).values(
+            task=task, provider_id=pid, model=None, fallback_provider_id=None,
+            updated_at=now))
+    return True
+
+
+def list_llm_providers(conn) -> list[dict]:
+    rows = conn.execute(select(llm_providers).order_by(llm_providers.c.name)).mappings()
+    return [dict(r) for r in rows]
+
+
+def get_llm_provider(conn, provider_id: str) -> dict:
+    row = conn.execute(select(llm_providers).where(
+        llm_providers.c.id == provider_id)).mappings().first()
+    if not row:
+        raise NotFound("llm provider not found")
+    return dict(row)
+
+
+def get_llm_provider_by_name(conn, name: str) -> dict | None:
+    row = conn.execute(select(llm_providers).where(
+        llm_providers.c.name == name)).mappings().first()
+    return dict(row) if row else None
+
+
+def create_llm_provider(conn, *, name: str, kind: str, base_url: str,
+                        default_model: str, api_key_enc: str | None = None,
+                        capabilities: dict | None = None, timeout_s: float = 90.0,
+                        max_tokens: int = 1200, context_window: int | None = None,
+                        enabled: bool = True) -> dict:
+    pid = new_id("lp")
+    now = utcnow()
+    try:
+        conn.execute(insert(llm_providers).values(
+            id=pid, name=name, kind=kind, base_url=base_url,
+            default_model=default_model, api_key_enc=api_key_enc or None,
+            capabilities=capabilities or {}, timeout_s=timeout_s,
+            max_tokens=max_tokens, context_window=context_window,
+            enabled=enabled, created_at=now, updated_at=now,
+        ))
+    except sa.exc.IntegrityError as exc:
+        raise Conflict(f"provider name {name!r} already exists") from exc
+    return get_llm_provider(conn, pid)
+
+
+def update_llm_provider(conn, provider_id: str, changes: dict) -> dict:
+    get_llm_provider(conn, provider_id)
+    payload = {k: v for k, v in changes.items()
+               if k in _LLM_PROVIDER_COLUMNS and k not in {"id", "created_at"}}
+    if payload:
+        payload["updated_at"] = utcnow()
+        conn.execute(update(llm_providers).where(
+            llm_providers.c.id == provider_id).values(**payload))
+    return get_llm_provider(conn, provider_id)
+
+
+def delete_llm_provider(conn, provider_id: str) -> None:
+    get_llm_provider(conn, provider_id)
+    used = conn.execute(select(func.count()).select_from(llm_routes).where(
+        (llm_routes.c.provider_id == provider_id)
+        | (llm_routes.c.fallback_provider_id == provider_id))).scalar_one()
+    if used:
+        raise Conflict("provider is still routed to a task")
+    conn.execute(delete(llm_providers).where(llm_providers.c.id == provider_id))
+
+
+# ---------------------------------------------------------------- TTS providers / routes
+
+TTS_TASKS = ("render",)
+TTS_KINDS = ("kokoro", "supertonic3", "fake", "auto")
+TTS_DEVICES = ("auto", "cpu", "gpu")
+
+_TTS_PROVIDER_COLUMNS = {c.name for c in tts_providers.columns}
+
+
+def tts_providers_exist(conn) -> bool:
+    return bool(conn.execute(select(func.count()).select_from(tts_providers)).scalar_one())
+
+
+def list_tts_providers(conn) -> list[dict]:
+    return [dict(r) for r in conn.execute(
+        select(tts_providers).order_by(tts_providers.c.name)).mappings().all()]
+
+
+def get_tts_provider(conn, provider_id: str) -> dict:
+    row = conn.execute(select(tts_providers).where(
+        tts_providers.c.id == provider_id)).mappings().first()
+    if not row:
+        raise NotFound("tts provider not found")
+    return dict(row)
+
+
+def create_tts_provider(conn, *, name: str, kind: str, model_dir: str | None = None,
+                        device: str | None = None, total_steps: int = 8,
+                        enabled: bool = True) -> dict:
+    pid = new_id("tp")
+    now = utcnow()
+    conn.execute(insert(tts_providers).values(
+        id=pid, name=name, kind=kind, model_dir=model_dir, device=device,
+        total_steps=total_steps, enabled=enabled, created_at=now, updated_at=now))
+    return get_tts_provider(conn, pid)
+
+
+def update_tts_provider(conn, provider_id: str, changes: dict) -> dict:
+    get_tts_provider(conn, provider_id)
+    payload = {k: v for k, v in changes.items()
+               if k in _TTS_PROVIDER_COLUMNS and k not in {"id", "created_at"}}
+    if payload:
+        payload["updated_at"] = utcnow()
+        conn.execute(update(tts_providers).where(
+            tts_providers.c.id == provider_id).values(**payload))
+    return get_tts_provider(conn, provider_id)
+
+
+def delete_tts_provider(conn, provider_id: str) -> None:
+    get_tts_provider(conn, provider_id)
+    used = conn.execute(select(func.count()).select_from(tts_routes).where(
+        (tts_routes.c.provider_id == provider_id)
+        | (tts_routes.c.fallback_provider_id == provider_id))).scalar_one()
+    if used:
+        raise Conflict("provider is still routed to a task")
+    conn.execute(delete(tts_providers).where(tts_providers.c.id == provider_id))
+
+
+def list_tts_routes(conn) -> dict[str, dict]:
+    return {r["task"]: dict(r)
+            for r in conn.execute(select(tts_routes)).mappings().all()}
+
+
+def set_tts_route(conn, task: str, *, provider_id: str,
+                  fallback_provider_id: str | None = None) -> dict:
+    if task not in TTS_TASKS:
+        raise InvalidInput(f"unknown TTS task {task!r}")
+    get_tts_provider(conn, provider_id)
+    if fallback_provider_id:
+        get_tts_provider(conn, fallback_provider_id)
+    conn.execute(delete(tts_routes).where(tts_routes.c.task == task))
+    conn.execute(insert(tts_routes).values(
+        task=task, provider_id=provider_id, fallback_provider_id=fallback_provider_id,
+        updated_at=utcnow()))
+    return list_tts_routes(conn)[task]
+
+
+def seed_tts_config(conn, *, kind: str = "kokoro", device: str | None = None) -> bool:
+    """Create one local provider + default route once; mirrors seed_llm_config."""
+    if tts_providers_exist(conn):
+        return False
+    row = create_tts_provider(conn, name="local", kind=kind, device=device)
+    for task in TTS_TASKS:
+        conn.execute(insert(tts_routes).values(
+            task=task, provider_id=row["id"], fallback_provider_id=None,
+            updated_at=utcnow()))
+    return True
+
+
+def list_llm_routes(conn) -> dict[str, dict]:
+    rows = conn.execute(select(llm_routes)).mappings()
+    return {r["task"]: dict(r) for r in rows}
+
+
+def set_llm_route(conn, task: str, *, provider_id: str, model: str | None = None,
+                  fallback_provider_id: str | None = None) -> dict:
+    if task not in LLM_TASKS:
+        raise InvalidInput(f"unknown LLM task {task!r}")
+    get_llm_provider(conn, provider_id)
+    if fallback_provider_id:
+        get_llm_provider(conn, fallback_provider_id)
+    now = utcnow()
+    conn.execute(delete(llm_routes).where(llm_routes.c.task == task))
+    conn.execute(insert(llm_routes).values(
+        task=task, provider_id=provider_id, model=(model or None),
+        fallback_provider_id=fallback_provider_id or None, updated_at=now))
+    return dict(conn.execute(select(llm_routes).where(
+        llm_routes.c.task == task)).mappings().one())
+
+
+def llm_config_stamp(conn) -> str:
+    """Cheap cache key: changes whenever a provider or route row changes."""
+    a = conn.execute(select(func.max(llm_providers.c.updated_at))).scalar()
+    b = conn.execute(select(func.max(llm_routes.c.updated_at))).scalar()
+    return f"{a or ''}|{b or ''}"

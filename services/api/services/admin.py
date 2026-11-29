@@ -7,12 +7,15 @@ an untracked action behind.
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 from sqlalchemy import Engine
 
+import aab_catalogue
 import aab_db as db
-from aab_core import NotFound, Settings
+from aab_core import Conflict, NotFound, Settings, secretbox
+from aab_llm import registry as llm_registry
 from services.api.dependencies import Caller
 
 
@@ -39,6 +42,8 @@ def _work(row: dict) -> dict:
         "shareable": bool(row["shareable"]), "owner_id": row["owner_id"],
         "status": row["status"], "chapters": int(row["chapters"]),
         "created_at": row["created_at"],
+        "voice_model_family": row.get("voice_model_family"),
+        "voice_count": int(row.get("voice_count") or 0),
     }
 
 
@@ -137,7 +142,7 @@ def retry_job(engine: Engine, job_id: str, caller: Caller,
     with engine.begin() as conn:
         before = db.get_job(conn, job_id)["state"]
         job = db.admin_retry_job(conn, job_id)
-        db.record_admin_action(
+        db.record_audit(
             conn, actor=actor_of(caller), action="job.retry",
             target_type="job", target_id=job_id,
             before={"state": before}, after={"state": job["state"]}, reason=reason,
@@ -150,7 +155,7 @@ def cancel_job(engine: Engine, job_id: str, caller: Caller,
     with engine.begin() as conn:
         before = db.get_job(conn, job_id)["state"]
         job = db.admin_cancel_job(conn, job_id)
-        db.record_admin_action(
+        db.record_audit(
             conn, actor=actor_of(caller), action="job.cancel",
             target_type="job", target_id=job_id,
             before={"state": before}, after={"state": job["state"]}, reason=reason,
@@ -173,7 +178,7 @@ def update_work(engine: Engine, work_id: str, caller: Caller, *,
         before = db.get_work(conn, work_id)
         work = db.admin_update_work(
             conn, work_id, shareable=shareable, status=status)
-        db.record_admin_action(
+        db.record_audit(
             conn, actor=actor_of(caller), action="work.update",
             target_type="work", target_id=work_id,
             before={"shareable": bool(before["shareable"]), "status": before["status"]},
@@ -200,7 +205,7 @@ def set_flag(engine: Engine, key: str, value: Any, caller: Caller,
     with engine.begin() as conn:
         previous = db.get_flag_value(conn, key)
         flag = db.set_flag(conn, key=key, value=value)
-        db.record_admin_action(
+        db.record_audit(
             conn, actor=actor_of(caller), action="flag.set",
             target_type="flag", target_id=key,
             before={"value": previous}, after={"value": value}, reason=reason,
@@ -213,7 +218,7 @@ def delete_flag(engine: Engine, key: str, caller: Caller,
     with engine.begin() as conn:
         if not db.delete_flag(conn, key):
             raise NotFound("feature flag not found")
-        db.record_admin_action(
+        db.record_audit(
             conn, actor=actor_of(caller), action="flag.delete",
             target_type="flag", target_id=key, reason=reason,
         )
@@ -224,3 +229,603 @@ def delete_flag(engine: Engine, key: str, caller: Caller,
 def recent_actions(engine: Engine, limit: int = 20) -> list[dict]:
     with engine.connect() as conn:
         return [_action(row) for row in db.list_admin_actions(conn, limit=limit)]
+
+
+# ---------------------------------------------------------------- audit browsing (Phase 6) + budgets
+
+
+def list_audit(engine: Engine, *, limit: int = 50, offset: int = 0,
+               actor: str | None = None, action: str | None = None,
+               target_type: str | None = None, target_id: str | None = None) -> dict:
+    with engine.connect() as conn:
+        rows, total = db.list_audit(conn, limit=limit, offset=offset, actor=actor,
+                                    action=action, target_type=target_type,
+                                    target_id=target_id)
+    return {"items": [_action(row) for row in rows], "total": total}
+
+
+def list_budgets(engine: Engine) -> dict:
+    with engine.connect() as conn:
+        return {"items": db.list_budgets(conn)}
+
+
+def set_budget(engine: Engine, *, caller: Caller, scope: str, entity_id: str,
+               limit_ms: int) -> dict:
+    with engine.begin() as conn:
+        before = db.get_budget(conn, scope=scope, entity_id=entity_id)
+        budget = db.set_budget(conn, scope=scope, entity_id=entity_id, limit_ms=limit_ms)
+        db.record_audit(conn, actor=actor_of(caller), action="budget.set",
+                        target_type="budgets", target_id=f"{scope}:{entity_id}",
+                        before={"limit_ms": before["limit_ms"]} if before else None,
+                        after={"limit_ms": limit_ms})
+        return budget
+
+
+def delete_budget(engine: Engine, *, caller: Caller, scope: str,
+                  entity_id: str) -> None:
+    with engine.begin() as conn:
+        db.delete_budget(conn, scope=scope, entity_id=entity_id)
+        db.record_audit(conn, actor=actor_of(caller), action="budget.delete",
+                        target_type="budgets", target_id=f"{scope}:{entity_id}")
+
+
+# ---------------------------------------------------------------- catalogue
+
+def catalogue(engine: Engine) -> dict:
+    with engine.connect() as conn:
+        rows = db.list_connectors(conn)
+    by_id = {row["adapter_id"]: row for row in rows}
+    connectors = []
+    for adapter_id, adapter in aab_catalogue.ADAPTERS.items():
+        row = by_id.get(adapter_id)
+        connectors.append({
+            "id": row["id"] if row else adapter_id,
+            "name": adapter.name,
+            "adapter_id": adapter_id,
+            "enabled": bool(row["enabled"]) if row else True,
+            "health_status": row["health_status"] if row else None,
+            "last_run_at": row["last_run_at"].isoformat() if row and row["last_run_at"] else None,
+        })
+    return {"connectors": connectors}
+
+
+def catalogue_import(engine: Engine, caller: Caller, *, adapter_id: str,
+                     identifier: str) -> dict:
+    if aab_catalogue.get_adapter(adapter_id) is None:
+        raise NotFound("catalogue adapter not found")
+    with engine.begin() as conn:
+        job_id, created = db.enqueue(
+            conn, kind="catalogue.import", target_type="catalogue",
+            target_id=f"{adapter_id}:{identifier}", priority=40,
+            idempotency_key=f"catalogue:{adapter_id}:{identifier}")
+        db.record_audit(conn, actor=actor_of(caller), action="catalogue.import",
+                        target_type="catalogue", target_id=identifier,
+                        reason="admin trigger")
+    return {"job_id": job_id, "created": created}
+
+
+def set_connector_enabled(engine: Engine, caller: Caller, adapter_id: str, *,
+                          enabled: bool, reason: str | None = None) -> dict:
+    if aab_catalogue.get_adapter(adapter_id) is None:
+        raise NotFound("catalogue adapter not found")
+    with engine.begin() as conn:
+        before = db.get_connector(conn, adapter_id)
+        db.set_connector_enabled(conn, adapter_id, enabled)
+        db.record_audit(conn, actor=actor_of(caller),
+                        action="catalogue.connector.set_enabled",
+                        target_type="catalogue", target_id=adapter_id,
+                        before={"enabled": bool(before["enabled"]) if before else True},
+                        after={"enabled": bool(enabled)}, reason=reason)
+    return {"adapter_id": adapter_id, "enabled": bool(enabled)}
+
+
+def duplicates(engine: Engine) -> dict:
+    with engine.connect() as conn:
+        rows = db.list_duplicate_candidates(conn, limit=200)
+    return {"duplicates": [{"id": row["id"], "revision_id": row["revision_id"],
+                            "candidate_id": row["candidate_id"],
+                            "similarity": row["similarity"]} for row in rows]}
+
+
+def retitle_chapter(engine: Engine, chapter_id: str, caller: Caller, *,
+                    title: str, confidence: float | None = None,
+                    reason: str | None = None) -> dict:
+    with engine.begin() as conn:
+        before = db.get_chapter(conn, chapter_id)
+        row = db.update_chapter(conn, chapter_id, title=title, confidence=confidence)
+        db.record_audit(conn, actor=actor_of(caller), action="chapter.retitle",
+                        target_type="chapter", target_id=chapter_id,
+                        before={"title": before["title"], "confidence": before["confidence"]},
+                        after={"title": row["title"], "confidence": row["confidence"]},
+                        reason=reason)
+    return {"chapter_id": row["id"], "title": row["title"], "confidence": row["confidence"]}
+
+
+# ---------------------------------------------------------------- characters
+
+def characters(engine: Engine) -> dict:
+    with engine.connect() as conn:
+        rows = db.list_characters(conn)
+    return {"characters": [
+        {"id": row["id"], "work_id": row["work_id"], "name": row["name"],
+         "role": row["role"], "aliases": row["aliases"] or [],
+         "evidence": row["evidence"] or [], "confidence": row["confidence"],
+         "status": row["status"]}
+        for row in rows
+    ]}
+
+
+def create_character(engine: Engine, caller: Caller, *, work_id: str, name: str,
+                     role: str | None = None, description: str | None = None,
+                     reason: str | None = None, provider=None, settings=None) -> dict:
+    with engine.begin() as conn:
+        db.get_work(conn, work_id)  # NotFound for unknown work
+        existing = next((r for r in db.list_characters(conn, work_id=work_id)
+                         if r["name"] == name), None)
+        if existing:
+            raise Conflict("character already exists")
+        rows = db.insert_characters(conn, work_id, [{
+            "name": name, "role": role, "description": description,
+            "persona": {"role": role or "character", "origin": "manual",
+                        "verified_by": "manual"},
+            "origin": "manual", "verified_by": "manual",
+        }])
+        row = rows[0] if rows else db.list_characters(conn, work_id=work_id)[-1]
+        db.record_audit(conn, actor=actor_of(caller), action="character.create",
+                        target_type="character", target_id=row["id"], reason=reason)
+        if provider is not None:
+            # Without a voice profile the character is invisible in book_detail and would
+            # never receive dialogue. Manual rows stay locked against future re-ingests.
+            traits = provider.voice_traits() if hasattr(provider, "voice_traits") else {}
+            db.ensure_voices(
+                conn, work_id, provider.model_id, provider.presets,
+                voice_traits=traits,
+                persona_voices=bool(getattr(settings, "persona_voices", True)),
+            )
+    return {"id": row["id"], "work_id": work_id, "name": row["name"]}
+
+
+# ---------------------------------------------------------------- dialogue corrections
+
+def dialogue_corrections(engine: Engine) -> dict:
+    with engine.connect() as conn:
+        rows = db.list_dialogue_corrections(conn)
+    return {"corrections": [
+        {"id": row["id"], "work_id": row["work_id"],
+         "segment_text_hash": row["segment_text_hash"],
+         "speaker_name": row["speaker_name"], "reason": row["reason"],
+         "created_at": row["created_at"].isoformat()}
+        for row in rows
+    ]}
+
+
+def create_correction(engine: Engine, caller: Caller, *, chapter_id: str,
+                      segment_text_hash: str, speaker_name: str,
+                      reason: str | None = None) -> dict:
+    """Record a human re-speaking of a dialogue segment; ingest applies it (B-5)."""
+    with engine.begin() as conn:
+        chapter = db.get_chapter(conn, chapter_id)
+        revision = db.get_revision(conn, chapter["revision_id"])
+        row = db.record_dialogue_correction(
+            conn, work_id=revision["work_id"],
+            segment_text_hash=segment_text_hash, speaker_name=speaker_name,
+            reason=reason)
+        db.record_audit(conn, actor=actor_of(caller), action="dialogue.correction",
+                        target_type="chapter", target_id=chapter_id, reason=reason)
+    return row
+
+
+# ---------------------------------------------------------------- LLM providers / routes
+
+def _provider_hint(row: dict, settings: Settings) -> str | None:
+    """Last four characters of a stored key, for operator recognition only."""
+    if not row.get("api_key_enc"):
+        return None
+    try:
+        key = secretbox.decrypt(row["api_key_enc"], home=settings.home,
+                                configured=settings.secrets_key)
+    except secretbox.SecretError:
+        return "unreadable"
+    return f"…{key[-4:]}" if len(key) >= 4 else "set"
+
+
+def _llm_provider_info(row: dict, settings: Settings) -> dict:
+    return {
+        "id": row["id"], "name": row["name"], "kind": row["kind"],
+        "base_url": row["base_url"], "default_model": row["default_model"],
+        "has_key": bool(row.get("api_key_enc")),
+        "key_hint": _provider_hint(row, settings),
+        "capabilities": row.get("capabilities") or {},
+        "timeout_s": float(row["timeout_s"]), "max_tokens": int(row["max_tokens"]),
+        "context_window": row.get("context_window"),
+        "enabled": bool(row["enabled"]), "updated_at": row["updated_at"],
+    }
+
+
+def _provider_audit(row: dict | None) -> dict | None:
+    """Never put a key or ciphertext in the audit trail."""
+    if row is None:
+        return None
+    return {"name": row["name"], "kind": row["kind"], "base_url": row["base_url"],
+            "default_model": row["default_model"], "enabled": bool(row["enabled"]),
+            "has_key": bool(row.get("api_key_enc")),
+            "timeout_s": float(row["timeout_s"]), "max_tokens": int(row["max_tokens"]),
+            "context_window": row.get("context_window")}
+
+
+def llm_config(engine: Engine, settings: Settings) -> dict:
+    with engine.connect() as conn:
+        providers = db.list_llm_providers(conn)
+        routes = db.list_llm_routes(conn)
+    by_id = {row["id"]: row for row in providers}
+    out_routes = []
+    for task in db.LLM_TASKS:
+        route = routes.get(task)
+        if not route:
+            continue
+        out_routes.append({
+            "task": task, "provider_id": route["provider_id"],
+            "provider_name": (by_id.get(route["provider_id"]) or {}).get("name", "missing"),
+            "model": route.get("model"),
+            "fallback_provider_id": route.get("fallback_provider_id"),
+            "fallback_provider_name": (by_id.get(route["fallback_provider_id"]) or {}).get("name")
+            if route.get("fallback_provider_id") else None,
+            "updated_at": route["updated_at"],
+        })
+    return {"providers": [_llm_provider_info(row, settings) for row in providers],
+            "routes": out_routes, "tasks": list(db.LLM_TASKS)}
+
+
+def create_llm_provider(engine: Engine, caller: Caller, settings: Settings, *,
+                        name: str, kind: str, base_url: str, default_model: str,
+                        api_key: str | None = None, capabilities: dict | None = None,
+                        timeout_s: float = 90.0, max_tokens: int = 1200,
+                        context_window: int | None = None,
+                        enabled: bool = True) -> dict:
+    encrypted = (secretbox.encrypt(api_key, home=settings.home,
+                                   configured=settings.secrets_key)
+                 if api_key else None)
+    with engine.begin() as conn:
+        row = db.create_llm_provider(
+            conn, name=name, kind=kind, base_url=base_url, default_model=default_model,
+            api_key_enc=encrypted, capabilities=capabilities or {},
+            timeout_s=timeout_s, max_tokens=max_tokens,
+            context_window=context_window, enabled=enabled)
+        db.record_audit(conn, actor=actor_of(caller), action="llm.provider.create",
+                        target_type="llm_provider", target_id=row["id"],
+                        after=_provider_audit(row), reason="admin")
+    return _llm_provider_info(row, settings)
+
+
+def update_llm_provider(engine: Engine, caller: Caller, settings: Settings,
+                        provider_id: str, *, changes: dict) -> dict:
+    with engine.begin() as conn:
+        before = db.get_llm_provider(conn, provider_id)
+        # context_window=None is meaningful: it clears the override and re-enables
+        # automatic discovery. Every other optional field treats None as "leave as is".
+        payload = {key: value for key, value in changes.items()
+                   if (value is not None or key == "context_window")
+                   and key not in {"api_key", "clear_key"}}
+        if changes.get("clear_key"):
+            payload["api_key_enc"] = None
+        elif changes.get("api_key"):
+            payload["api_key_enc"] = secretbox.encrypt(
+                changes["api_key"], home=settings.home,
+                configured=settings.secrets_key)
+        row = db.update_llm_provider(conn, provider_id, payload)
+        db.record_audit(conn, actor=actor_of(caller), action="llm.provider.update",
+                        target_type="llm_provider", target_id=provider_id,
+                        before=_provider_audit(before), after=_provider_audit(row),
+                        reason="admin")
+    return _llm_provider_info(row, settings)
+
+
+def delete_llm_provider(engine: Engine, caller: Caller, provider_id: str) -> None:
+    with engine.begin() as conn:
+        before = db.get_llm_provider(conn, provider_id)
+        db.delete_llm_provider(conn, provider_id)
+        db.record_audit(conn, actor=actor_of(caller), action="llm.provider.delete",
+                        target_type="llm_provider", target_id=provider_id,
+                        before=_provider_audit(before), reason="admin")
+
+
+def set_llm_route(engine: Engine, caller: Caller, task: str, *,
+                  provider_id: str, model: str | None = None,
+                  fallback_provider_id: str | None = None) -> dict:
+    with engine.begin() as conn:
+        before = db.list_llm_routes(conn).get(task)
+        row = db.set_llm_route(conn, task, provider_id=provider_id, model=model,
+                               fallback_provider_id=fallback_provider_id)
+        db.record_audit(conn, actor=actor_of(caller), action="llm.route.set",
+                        target_type="llm_task", target_id=task,
+                        before=({k: before.get(k) for k in
+                                 ("provider_id", "model", "fallback_provider_id")}
+                                if before else None),
+                        after={"provider_id": row["provider_id"], "model": row["model"],
+                               "fallback_provider_id": row["fallback_provider_id"]},
+                        reason="admin")
+        providers = {p["id"]: p for p in db.list_llm_providers(conn)}
+    return {
+        "task": task, "provider_id": row["provider_id"],
+        "provider_name": (providers.get(row["provider_id"]) or {}).get("name", "missing"),
+        "model": row["model"],
+        "fallback_provider_id": row["fallback_provider_id"],
+        "fallback_provider_name": (providers.get(row["fallback_provider_id"]) or {}).get("name")
+        if row["fallback_provider_id"] else None,
+        "updated_at": row["updated_at"],
+    }
+
+
+def _build_row_provider(row: dict, settings: Settings, model: str | None = None):
+    return llm_registry.build_provider(row, settings, model or row["default_model"] or "")
+
+
+def probe_llm_provider(engine: Engine, caller: Caller, settings: Settings,
+                       provider_id: str) -> dict:
+    with engine.connect() as conn:
+        row = db.get_llm_provider(conn, provider_id)
+    provider = _build_row_provider(row, settings)
+    if provider is None:
+        return {"ok": False, "error": "unreadable_key"}
+    started = time.monotonic()
+    ok, error = provider.probe() if hasattr(provider, "probe") else (
+        provider.is_available(), "")
+    result = {"ok": ok, "error": error or None,
+              "latency_ms": int((time.monotonic() - started) * 1000)}
+    if not ok:
+        return result
+
+    probe_reasoning = getattr(provider, "probe_reasoning", None)
+    if not callable(probe_reasoning):
+        return result
+    try:
+        report = probe_reasoning()
+    except Exception as exc:  # the provider is reachable; keep the probe result useful
+        report = {"reasoning_off": None, "error": type(exc).__name__}
+    result["reasoning"] = report
+    knob = (report or {}).get("reasoning_off")
+    current = dict(row.get("capabilities") or {})
+    capabilities = dict(current)
+    if knob:
+        capabilities["reasoning_off"] = knob
+    elif current.get("reasoning_off"):
+        # A provider can be upgraded or re-routed. Only clear the stored knob when the
+        # probe actually tested it and saw reasoning still emitted. A timeout, an auth
+        # error, or a missing result is inconclusive and must not erase a working setting.
+        tested = (report or {}).get("knobs", {}).get(current["reasoning_off"])
+        if (isinstance(tested, dict) and tested.get("ok")
+                and (tested.get("reasoning_chars") or 0) > 0):
+            capabilities.pop("reasoning_off", None)
+    if capabilities != current:
+        with engine.begin() as conn:
+            updated = db.update_llm_provider(conn, provider_id,
+                                             {"capabilities": capabilities})
+            db.record_audit(conn, actor=actor_of(caller),
+                            action="llm.provider.reasoning_probe",
+                            target_type="llm_provider", target_id=provider_id,
+                            before={"capabilities": current},
+                            after={"capabilities": updated.get("capabilities") or {}},
+                            reason="admin")
+    return result
+
+
+def list_llm_models(engine: Engine, settings: Settings, provider_id: str) -> dict:
+    with engine.connect() as conn:
+        row = db.get_llm_provider(conn, provider_id)
+    provider = _build_row_provider(row, settings)
+    return {"models": provider.list_models() if provider is not None else []}
+
+
+def probe_llm_route(engine: Engine, settings: Settings, task: str) -> dict:
+    """Exercise the configured chain with a tiny chat; auth failures never fall through."""
+    config = llm_registry.load(engine, settings)
+    chain = config.chain(task)
+    if not chain:
+        return {"ok": False, "error": "unconfigured"}
+    last_error = "unreachable"
+    for row, model in chain:
+        provider = llm_registry.build_provider(row, settings, model)
+        if provider is None:
+            last_error = "unreadable_key"
+            continue
+        ok, error = provider.probe() if hasattr(provider, "probe") else (
+            provider.is_available(), "")
+        if not ok:
+            last_error = error or "unreachable"
+            if last_error == "auth":
+                break
+            continue
+        started = time.monotonic()
+        try:
+            client = llm_registry.ChatClient(provider)
+            client.chat([{"role": "user", "content": "Reply with the single word: ok"}],
+                        options={"temperature": 0, "max_tokens": 16})
+        except Exception as exc:
+            last_error = type(exc).__name__
+            continue
+        meta = client.meta
+        return {"ok": True, "error": None,
+                "latency_ms": int((time.monotonic() - started) * 1000),
+                "served_model": meta.get("served_model"),
+                "routed_via": meta.get("routed_via")}
+    return {"ok": False, "error": last_error}
+
+
+# ---------------------------------------------------------------- TTS providers / routes
+
+_TTS_MODEL_IDS = {"kokoro": "kokoro-82m", "supertonic3": "supertonic-3",
+                  "fake": "fake-formant"}
+
+
+def _tts_provider_info(row: dict) -> dict:
+    kind = str(row.get("kind") or "").lower()
+    return {"id": row["id"], "name": row["name"], "kind": kind,
+            "model_dir": row.get("model_dir"), "device": row.get("device"),
+            "total_steps": int(row.get("total_steps") or 8),
+            "enabled": bool(row.get("enabled")), "updated_at": row["updated_at"],
+            # Render keys use model_family; matching is how we know a book is cast for
+            # this engine. ``auto`` has no single model id.
+            "model_id": _TTS_MODEL_IDS.get(kind)}
+
+
+def _jsonable(row: dict | None) -> dict | None:
+    if row is None:
+        return None
+    return {key: (value.isoformat() if hasattr(value, "isoformat") else value)
+            for key, value in dict(row).items()}
+
+
+def _tts_audit(row: dict | None) -> dict | None:
+    """JSON-safe audit snapshot; no timestamps."""
+    if row is None:
+        return None
+    info = _tts_provider_info(row)
+    info.pop("updated_at", None)
+    return info
+
+
+def tts_config(engine: Engine) -> dict:
+    from aab_providers.device import AUTO, ort_gpu_usable, gpu_hardware_present
+    from aab_tts import registry as tts_registry
+
+    with engine.connect() as conn:
+        providers = db.list_tts_providers(conn)
+        routes = db.list_tts_routes(conn)
+    by_id = {row["id"]: row for row in providers}
+    out_routes = []
+    for task in db.TTS_TASKS:
+        route = routes.get(task)
+        if not route:
+            continue
+        out_routes.append({
+            "task": task, "provider_id": route["provider_id"],
+            "provider_name": (by_id.get(route["provider_id"]) or {}).get("name", "missing"),
+            "fallback_provider_id": route.get("fallback_provider_id"),
+            "fallback_provider_name":
+                (by_id.get(route["fallback_provider_id"]) or {}).get("name")
+                if route.get("fallback_provider_id") else None,
+            "updated_at": route["updated_at"],
+        })
+    return {
+        "providers": [_tts_provider_info(row) for row in providers],
+        "routes": out_routes,
+        "tasks": list(db.TTS_TASKS),
+        "kinds": list(db.TTS_KINDS),
+        "devices": list(db.TTS_DEVICES),
+        "gpu_available": ort_gpu_usable(),
+        "gpu_hardware": gpu_hardware_present(),
+        "default_device": AUTO,
+    }
+
+
+def create_tts_provider(engine: Engine, caller: Caller, *, name: str, kind: str,
+                        model_dir: str | None = None, device: str | None = None,
+                        total_steps: int = 8, enabled: bool = True) -> dict:
+    with engine.begin() as conn:
+        row = db.create_tts_provider(
+            conn, name=name, kind=kind, model_dir=model_dir, device=device,
+            total_steps=total_steps, enabled=enabled)
+        db.record_audit(conn, actor=actor_of(caller), action="tts.provider.create",
+                        target_type="tts_provider", target_id=row["id"],
+                        after=_tts_audit(row), reason="admin")
+    return _tts_provider_info(row)
+
+
+def update_tts_provider(engine: Engine, caller: Caller, provider_id: str, *,
+                        changes: dict) -> dict:
+    with engine.begin() as conn:
+        before = db.get_tts_provider(conn, provider_id)
+        payload = {k: v for k, v in changes.items() if k in {
+            "name", "kind", "model_dir", "device", "total_steps", "enabled"}}
+        # model_dir=None clears the override; unset keys are absent (exclude_unset).
+        row = db.update_tts_provider(conn, provider_id, payload)
+        db.record_audit(conn, actor=actor_of(caller), action="tts.provider.update",
+                        target_type="tts_provider", target_id=provider_id,
+                        before=_tts_audit(before), after=_tts_audit(row),
+                        reason="admin")
+    return _tts_provider_info(row)
+
+
+def delete_tts_provider(engine: Engine, caller: Caller, provider_id: str) -> None:
+    with engine.begin() as conn:
+        before = db.get_tts_provider(conn, provider_id)
+        db.delete_tts_provider(conn, provider_id)
+        db.record_audit(conn, actor=actor_of(caller), action="tts.provider.delete",
+                        target_type="tts_provider", target_id=provider_id,
+                        before=_tts_audit(before), reason="admin")
+
+
+def recast_work_voices(engine: Engine, work_id: str, caller: Caller, *,
+                       provider, settings, reason: str | None = None) -> dict:
+    """Re-cast every voice profile of one book for the active TTS engine.
+
+    Operator-triggered only, per book. Nothing is re-cast automatically on an engine
+    switch; without this action a profile keeps its old preset, which an engine that does
+    not know it silently renders with its default voice. Profiles are re-assigned (base
+    and every character, including manual/locked rows) from the current engine's bank,
+    revisions are bumped so render keys change, and existing audio is left intact — stale
+    chapters must be re-rendered to sound different. Atomic with the audit row.
+    """
+    with engine.connect() as conn:
+        db.get_work(conn, work_id)  # NotFound for unknown work
+        before = {(p["character_id"] or "base"): _jsonable(p)
+                  for p in db.list_voice_profiles(conn, work_id)}
+    presets = [str(p) for p in (getattr(provider, "presets", None) or [])] or ["default"]
+    model_family = str(getattr(provider, "model_id", None) or "unknown")
+    engine_id = str(getattr(provider, "id", None) or "unknown")
+    traits = provider.voice_traits() if hasattr(provider, "voice_traits") else {}
+    persona_voices = bool(getattr(settings, "persona_voices", True))
+    with engine.begin() as conn:
+        db.ensure_voices(conn, work_id, model_family, presets,
+                         voice_traits=traits, persona_voices=persona_voices, force=True)
+        after_rows = db.list_voice_profiles(conn, work_id)
+        after = {(p["character_id"] or "base"): _jsonable(p) for p in after_rows}
+        changed = sorted(
+            key for key, row in after.items()
+            if key in before
+            and (before[key].get("preset_id") != row.get("preset_id")
+                 or before[key].get("model_family") != row.get("model_family")
+                 or int(before[key].get("revision") or 0) != int(row.get("revision") or 0)))
+        db.record_audit(conn, actor=actor_of(caller), action="tts.voices.recast",
+                        target_type="work", target_id=work_id,
+                        before=before, after=after,
+                        reason=reason or "admin recast voices for active engine")
+    voices = [
+        {"character_id": p["character_id"], "name": p.get("canonical_name"),
+         "previous_preset_id": (before.get(p["character_id"] or "base") or {}).get("preset_id"),
+         "preset_id": p.get("preset_id"), "model_family": p.get("model_family"),
+         "revision": int(p.get("revision") or 1), "locked": bool(p.get("locked"))}
+        for p in after_rows
+    ]
+    return {
+        "work_id": work_id,
+        "engine": engine_id,
+        "model_family": model_family,
+        "preset_count": len(presets),
+        "profiles": len(after_rows),
+        "changed": len(changed),
+        "voices": sorted(voices, key=lambda v: (v["character_id"] is not None,
+                                                (v["name"] or "").casefold())),
+        "needs_rerender": True,
+        "warning": ("Existing rendered audio is not removed or re-rendered automatically; "
+                    "re-render chapters to hear the new voices."),
+    }
+
+
+def set_tts_route(engine: Engine, caller: Caller, task: str, *, provider_id: str,
+                  fallback_provider_id: str | None = None) -> dict:
+    with engine.begin() as conn:
+        before = db.list_tts_routes(conn).get(task)
+        row = db.set_tts_route(conn, task, provider_id=provider_id,
+                               fallback_provider_id=fallback_provider_id)
+        db.record_audit(conn, actor=actor_of(caller), action="tts.route.set",
+                        target_type="tts_task", target_id=task,
+                        before=_jsonable(before), after=_jsonable(row),
+                        reason="admin")
+        providers = {p["id"]: p for p in db.list_tts_providers(conn)}
+        return {"task": row["task"], "provider_id": row["provider_id"],
+                "provider_name": providers.get(row["provider_id"], {}).get("name", "missing"),
+                "fallback_provider_id": row.get("fallback_provider_id"),
+                "fallback_provider_name":
+                    providers.get(row.get("fallback_provider_id") or "", {}).get("name"),
+                "updated_at": row["updated_at"]}

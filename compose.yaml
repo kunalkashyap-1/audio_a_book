@@ -4,19 +4,78 @@ x-aab-env: &aab-env
   AAB_MEDIA_DIR: /data/media
   AAB_MODELS_DIR: /data/models
   AAB_TTS_PROVIDER: ${AAB_TTS_PROVIDER:-auto}
+  # Speech synthesis device: auto (GPU when usable, else CPU), gpu, cpu.
+  # Base stack defaults to cpu because no GPU is passed to the container; the GPU
+  # overlay (compose.gpu.yaml) sets gpu + `gpus: all` on the SAME image — no rebuild.
+  AAB_TTS_DEVICE: ${AAB_TTS_DEVICE:-cpu}
+  # Kokoro ONNX device: auto (CUDA when usable, else CPU), gpu (require CUDA), cpu.
+  AAB_KOKORO_DEVICE: ${AAB_KOKORO_DEVICE:-auto}
+  # Persist Supertonic 3 model assets (~400 MB) in the shared volume across rebuilds.
+  SUPERTONIC_CACHE_DIR: ${SUPERTONIC_CACHE_DIR:-/data/models/supertonic3}
   AAB_ADMIN_TOKEN: ${AAB_ADMIN_TOKEN:-}
+  # Accounts are opt-in: no shipped signing key. Set a unique >=32-byte value to enable them.
   AAB_JWT_SECRET: ${AAB_JWT_SECRET:-}
+  # Optional master key for LLM API keys stored in the database. When empty a 0600 key file
+  # is generated under /data and shared by the api and worker containers.
+  AAB_SECRETS_KEY: ${AAB_SECRETS_KEY:-}
   AAB_PUBLIC_BASE_URL: ${AAB_PUBLIC_BASE_URL:-http://localhost:3000}
+
+  # Local LLM. The worker uses host networking, so 127.0.0.1 is the host's Ollama.
+  # On Docker Desktop use http://host.docker.internal:11434 instead.
+  AAB_LLM_PROVIDER: ${AAB_LLM_PROVIDER:-ollama}
+  AAB_OLLAMA_BASE_URL: ${AAB_OLLAMA_BASE_URL:-http://127.0.0.1:11434}
+  AAB_LLM_MODEL: ${AAB_LLM_MODEL:-lfm3-omni:2b}
+  AAB_OLLAMA_TIMEOUT: ${AAB_OLLAMA_TIMEOUT:-600}
+  # OpenAI-compatible alternative (llama.cpp / vLLM / LM Studio).
+  AAB_LLM_BASE_URL: ${AAB_LLM_BASE_URL:-}
+  AAB_LLM_API_KEY: ${AAB_LLM_API_KEY:-}
+
+  # Scanned PDFs: OCR + chapter detection budgets.
+  AAB_OCR_PROVIDER: ${AAB_OCR_PROVIDER:-auto}
+  AAB_OCR_DPI: ${AAB_OCR_DPI:-300}
+  AAB_OCR_WORKERS: ${AAB_OCR_WORKERS:-0}
+  AAB_OCR_FRONT_PAGES: ${AAB_OCR_FRONT_PAGES:-20}
+  AAB_OCR_BATCH_PAGES: ${AAB_OCR_BATCH_PAGES:-16}
+  AAB_SEARCH_URL: ${AAB_SEARCH_URL:-}
+  AAB_SEARCH_LIMIT: ${AAB_SEARCH_LIMIT:-5}
+  AAB_LLM_SCAN_WINDOW: ${AAB_LLM_SCAN_WINDOW:-5}
+  AAB_LLM_SCAN_FULL: ${AAB_LLM_SCAN_FULL:-0}
+  AAB_LLM_SCAN_MAX_EMPTY: ${AAB_LLM_SCAN_MAX_EMPTY:-2}
+  AAB_LLM_SCAN_TIMEOUT_MIN: ${AAB_LLM_SCAN_TIMEOUT_MIN:-10}
+  AAB_CHARACTER_SEARCH_LIMIT: ${AAB_CHARACTER_SEARCH_LIMIT:-10}
+
+  # Final cast verification runs in the worker; required mode fails ingest with no LLM.
+  AAB_LLM_VERIFY_CAST: ${AAB_LLM_VERIFY_CAST:-auto}
+  AAB_CAST_VERIFY_LIMIT: ${AAB_CAST_VERIFY_LIMIT:-24}
+  AAB_CAST_CONTEXT_SNIPPETS: ${AAB_CAST_CONTEXT_SNIPPETS:-2}
+  AAB_PERSONA_VOICES: ${AAB_PERSONA_VOICES:-on}
+
+  # API security policy.
+  AAB_RATE_LIMIT_DEFAULT: ${AAB_RATE_LIMIT_DEFAULT:-600/60}
+  AAB_RATE_LIMIT_SEARCH: ${AAB_RATE_LIMIT_SEARCH:-60/60}
+  AAB_RATE_LIMIT_UPLOAD: ${AAB_RATE_LIMIT_UPLOAD:-12/60}
+  AAB_RATE_LIMIT_GENERATE: ${AAB_RATE_LIMIT_GENERATE:-4/60}
+  AAB_RATE_LIMIT_AUTH: ${AAB_RATE_LIMIT_AUTH:-10/60}
+  AAB_MIN_PASSWORD_LENGTH: ${AAB_MIN_PASSWORD_LENGTH:-12}
+  AAB_LOGIN_MAX_ATTEMPTS: ${AAB_LOGIN_MAX_ATTEMPTS:-5}
+  AAB_LOGIN_LOCKOUT_SECONDS: ${AAB_LOGIN_LOCKOUT_SECONDS:-900}
 
 x-python-build: &python-build
   context: .
   args:
-    AAB_PY_EXTRAS: ${AAB_PY_EXTRAS:-dev}
+    # Kokoro + Supertonic 3 are baked in so the default stack produces real speech; set
+    # AAB_PY_EXTRAS=dev to build the lean image that falls back to the offline test voice.
+    AAB_PY_EXTRAS: ${AAB_PY_EXTRAS:-dev,kokoro,supertonic3}
+    # 1 = install onnxruntime-gpu instead of CPU onnxruntime. The default GPU-capable
+    # image also runs CPU-only (device=cpu / auto without a GPU); 0 builds a slim CPU image.
+    AAB_TTS_GPU: ${AAB_TTS_GPU:-1}
 
 services:
   api:
     build: *python-build
     image: aab-python:local
+    # `docker compose up` rebuilds from source instead of silently reusing a stale image.
+    pull_policy: build
     environment:
       <<: *aab-env
       AAB_ROLE: api
@@ -29,23 +88,41 @@ services:
       interval: 5s
       timeout: 3s
       retries: 20
-      start_period: 10s
+      # The first start may fetch the Kokoro weights into the data volume.
+      start_period: 1800s
     init: true
     restart: unless-stopped
+    # Ingest and TTS jobs checkpoint between chapters; give a stop request time to requeue
+    # instead of leaving the job leased until the next worker start.
+    stop_grace_period: 60s
 
   worker:
     build: *python-build
     image: aab-python:local
+    pull_policy: build
+    # The worker runs with the host network namespace so the local Ollama
+    # (AAB_OLLAMA_BASE_URL=http://127.0.0.1:11434) is reachable from it. It needs
+    # no container networking (it reads/writes the shared aab-data volume).
+    network_mode: host
     environment:
       <<: *aab-env
       AAB_ROLE: worker
+      AAB_WORKER_METRICS_PORT: ${AAB_WORKER_METRICS_PORT:-9100}
     volumes:
       - aab-data:/data
     depends_on:
       api:
         condition: service_healthy
+    # The Prometheus metrics endpoint doubles as the worker healthcheck.
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9100/metrics"]
+      interval: 15s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
     init: true
     restart: unless-stopped
+    stop_grace_period: 60s
 
   web:
     build:
@@ -54,6 +131,7 @@ services:
       args:
         AAB_API_URL: ${AAB_API_URL:-http://api:8000}
     image: aab-web:local
+    pull_policy: build
     environment:
       AAB_API_URL: ${AAB_API_URL:-http://api:8000}
       NODE_ENV: production
@@ -74,8 +152,8 @@ services:
       start_period: 10s
     restart: unless-stopped
 
-  # Optional: `docker compose --profile models run --rm models` downloads Kokoro weights
-  # into the shared volume. Requires building with AAB_PY_EXTRAS=kokoro,dev.
+  # Optional: `docker compose --profile models run --rm models` prefetches Kokoro weights
+  # into the shared volume (the api/worker entrypoint does this automatically on first start).
   models:
     build: *python-build
     image: aab-python:local
@@ -86,5 +164,71 @@ services:
     volumes:
       - aab-data:/data
 
+  # Optional: monitoring stack (all self-hosted, free). `docker compose --profile monitoring up -d`
+  # then point a browser at Grafana and check Alertmanager for page-worthy alerts.
+  prometheus:
+    image: prom/prometheus:v2.53.5
+    profiles: [monitoring]
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --web.enable-lifecycle
+    ports:
+      - "${AAB_PROMETHEUS_PORT:-9090}:9090"
+    volumes:
+      - ./infra/monitoring/prometheus:/etc/prometheus:ro
+      - prometheus-data:/prometheus
+    restart: unless-stopped
+
+  alertmanager:
+    image: prom/alertmanager:v0.27.0
+    profiles: [monitoring]
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/data
+    ports:
+      - "${AAB_ALERTMANAGER_PORT:-9093}:9093"
+    volumes:
+      - ./infra/monitoring/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager-data:/data
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana-oss:11.6.0
+    profiles: [monitoring]
+    environment:
+      GF_PATHS_PROVISIONING: /etc/grafana/provisioning
+      GF_SERVER_HTTP_ADDR: "0.0.0.0"
+      GF_SERVER_HTTP_PORT: "3000"
+      GF_SECURITY_ADMIN_USER: ${AAB_GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${AAB_GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+    ports:
+      - "${AAB_GRAFANA_PORT:-3001}:3000"
+    volumes:
+      - ./infra/monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./infra/monitoring/grafana/dashboards:/etc/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    restart: unless-stopped
+
+  # Optional: TLS front door for the whole stack. `docker compose --profile edge up -d`.
+  # Set AAB_PUBLIC_BASE_URL to the https URL: the refresh cookie becomes Secure and
+  # media auth tokens work unchanged through the proxy.
+  edge:
+    image: caddy:2-alpine
+    profiles: [edge]
+    ports:
+      - "${AAB_EDGE_HTTPS_PORT:-443}:443"
+      - "${AAB_EDGE_HTTP_PORT:-80}:80"
+    volumes:
+      - ./infra/edge/Caddyfile:/etc/caddy/Caddyfile:ro
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+
 volumes:
   aab-data:
+  prometheus-data:
+  alertmanager-data:
+  grafana-data:

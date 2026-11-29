@@ -24,6 +24,12 @@ def settings(tmp_path, monkeypatch) -> Settings:
     monkeypatch.setenv("AAB_MODELS_DIR", str(tmp_path / "models"))
     monkeypatch.setenv("AAB_DATABASE_URL", f"sqlite:///{tmp_path / 'test.db'}")
     monkeypatch.setenv("AAB_TTS_PROVIDER", "fake")
+    monkeypatch.setenv("AAB_TTS_AUTO_INSTALL", "off")
+    # Keep the default suite deterministic: no worker job may reach a developer's local
+    # Ollama instance or an admin-configured router.
+    monkeypatch.setenv("AAB_LLM_PROVIDER", "none")
+    # Cast verification is tested explicitly with a fake chat client.
+    monkeypatch.setenv("AAB_LLM_VERIFY_CAST", "off")
     return Settings.load()
 
 

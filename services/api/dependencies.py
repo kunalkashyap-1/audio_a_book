@@ -28,7 +28,20 @@ def get_engine(request: Request) -> Engine:
 
 
 def get_provider(request: Request):
-    return request.app.state.provider
+    """Active TTS provider, refreshed from admin-managed TTS config when it changes."""
+    app = request.app
+    try:
+        from aab_providers import build_provider
+        from aab_tts import registry as tts_registry
+
+        selection = tts_registry.selection(app.state.engine, app.state.settings)
+        key = selection.stamp if selection is not None else "env"
+        if getattr(app.state, "tts_key", None) != key:
+            app.state.provider = build_provider(app.state.settings, selection)
+            app.state.tts_key = key
+    except Exception:  # never let routing block API responses
+        return app.state.provider
+    return app.state.provider
 
 
 def get_web_index(request: Request) -> Path:

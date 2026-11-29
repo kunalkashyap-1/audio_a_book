@@ -7,7 +7,7 @@
  */
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import type { Credentials, UserOut } from "@aab/contracts";
-import { ApiError, api, refreshOnce, setAccessToken } from "./api";
+import { ApiError, api, onAuthExpired, refreshOnce, setAccessToken } from "./api";
 
 type AuthValue = {
   user: UserOut | null;
@@ -69,6 +69,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setUser(null);
     }
   }, []);
+
+  // A token that expires (and cannot be refreshed) signs the user out.
+  useEffect(() => onAuthExpired(() => {
+    setAccessToken(null);
+    setUser(null);
+  }), []);
 
   const value = useMemo<AuthValue>(
     () => ({ user, ready, authEnabled, login, register, logout }),

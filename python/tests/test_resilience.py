@@ -133,6 +133,24 @@ def test_render_claims_are_exclusive_until_expired(engine) -> None:
         ).scalar_one()) == 0
 
 
+def test_same_job_reclaims_its_own_unexpired_claims(engine) -> None:
+    """A retry of the SAME job id (e.g. crashed mid-render) must re-own its claims."""
+    keys = ["rk1:retry-a", "rk1:retry-b"]
+    with engine.begin() as conn:
+        assert db.claim_render_keys(conn, keys, "job-1") == set(keys)
+    # Retry while claims are still unexpired: job-1 gets them back, job-2 does not.
+    with engine.begin() as conn:
+        assert db.claim_render_keys(conn, keys, "job-1") == set(keys)
+    with engine.begin() as conn:
+        assert db.claim_render_keys(conn, keys, "job-2") == set()
+    with engine.begin() as conn:
+        db.release_claims(conn, keys)
+    with engine.connect() as conn:
+        assert int(conn.execute(
+            sa.select(sa.func.count()).select_from(db.render_claims)
+        ).scalar_one()) == 0
+
+
 def test_stale_job_is_requeued_by_requeue_stale(engine, settings, sample_path) -> None:
     chapter = _chapter(engine, settings, sample_path)
     render_chapter(engine, settings, chapter)

@@ -14,18 +14,24 @@ import aab_db as db
 from aab_core import Settings
 from aab_providers import build_provider
 from services.api.errors import install_error_handlers
-from services.api.routers import (admin, auth, books, chapters, jobs, library,
-                                  media, meta, web)
+from services.api.middleware import install_middlewares
+from services.api.routers import (admin, auth, books, catalogue, chapters, jobs,
+                                  library, media, meta, web)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 API_PREFIXES = ("/api/v1", "/api")   # v1 is canonical; /api stays as a stable alias.
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(settings: Settings | None = None, *, preflight: bool = False) -> FastAPI:
     settings = settings or Settings.load()
     engine = db.make_engine(settings.database_url)
     db.init_db(engine)
+    if preflight:
+        # Import here so the test suite never pays for startup checks it does not assert.
+        from aab_ops import run as run_preflight
+
+        run_preflight(settings, role="api", engine=engine)
     provider = build_provider(settings)
 
     app = FastAPI(
@@ -40,7 +46,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     install_error_handlers(app)
 
-    shared = [meta.router, books.router, chapters.router, jobs.router]
+    shared = [meta.router, books.router, chapters.router, jobs.router, catalogue.router]
     for router in shared:
         app.include_router(router, prefix="/api/v1")
         app.include_router(router, prefix="/api")
@@ -55,4 +61,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app.include_router(media.router)   # /media is unversioned: URLs live in manifests.
     app.include_router(web.router)     # static player until the Next.js app takes over
+
+    install_middlewares(app)
     return app

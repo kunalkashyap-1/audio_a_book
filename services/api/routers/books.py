@@ -7,7 +7,8 @@ from aab_core import NotFound, Settings
 from services.api.dependencies import (Caller, can_view, get_caller, get_engine,
                                        get_provider, get_settings, require_writer)
 from services.api.schemas.audio import GenerateResult
-from services.api.schemas.books import (BookDetail, BookPage, BookSummary, UploadResult)
+from services.api.schemas.books import (BookDetail, BookPage, BookSummary, M4bExportRequest,
+                                        M4bExportStatus, UploadPresign, UploadResult)
 from services.api.services import audio as audio_service
 from services.api.services import books as books_service
 
@@ -65,6 +66,9 @@ def get_book(book_id: str, request: Request,
         },
         "chapters": detail["chapters"],
         "cast": detail["cast"],
+        "revision_status": detail["revision_status"],
+        "error": detail["error"],
+        "needs_attention": detail["needs_attention"],
     }
 
 
@@ -102,3 +106,41 @@ async def create_book(
         rights_basis=rights_basis,
         owner_id=caller.user_id if caller.authenticated else None,
     )
+
+
+@router.post("/books/{book_id}/export/m4b", status_code=202,
+             response_model=M4bExportRequest)
+def request_m4b_export(
+    book_id: str,
+    _: None = Depends(require_writer),
+    engine: Engine = Depends(get_engine),
+) -> dict:
+    """Queue an M4B export (all chapters must be rendered)."""
+    return books_service.request_m4b_export(engine, book_id)
+
+
+@router.get("/books/{book_id}/export/m4b", response_model=M4bExportStatus)
+def m4b_export_status(
+    book_id: str,
+    settings: Settings = Depends(get_settings),
+    engine: Engine = Depends(get_engine),
+) -> dict:
+    return books_service.m4b_export_status(settings, engine, book_id)
+
+
+@router.post("/books/presign", response_model=UploadPresign, status_code=201)
+def presign_book(
+    filename: str = Form(...),
+    title: str = Form(""),
+    author: str = Form(""),
+    language: str = Form("en"),
+    rights_basis: str = Form("public_domain_us"),
+    caller: Caller = Depends(require_writer),
+    settings: Settings = Depends(get_settings),
+    engine: Engine = Depends(get_engine),
+) -> dict:
+    """Create a work + revision and return a presigned PUT target for the file bytes."""
+    return books_service.presign_upload(
+        settings, engine, filename=filename, title=title,
+        author=author, language=language, rights_basis=rights_basis,
+        owner_id=caller.user_id if caller.authenticated else None)

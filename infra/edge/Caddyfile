@@ -1,0 +1,23 @@
+# Open Audio Book edge — TLS + reverse proxy for a self-hosted one-machine stack.
+#
+# Ports: 443 (TLS) and 80 (redirect to https). Set AAB_PUBLIC_BASE_URL to the
+# browser-facing https origin.
+#
+# TLS: automatic by default (ACME). For localhost-only, replace `tls` below with
+# `tls self_signed` and install the generated CA (`docker exec aab-edge caddy trust`).
+{
+	# protocols h2 http/1.1   # optional: advertise only these ALPN protocols
+}
+
+:443 {
+	tls
+	encode zstd gzip
+
+	reverse_proxy /api/* api:8000
+	reverse_proxy /media/* api:8000
+	reverse_proxy /* web:3000
+}
+
+:80 {
+	redir https://{host}{uri}
+}

@@ -165,7 +165,7 @@ The phase where the product's economics are decided.
 | Workstream | Items |
 |---|---|
 | Voice factory | persona → 8 candidates → QC → diversity check → curator pick → immutable clip |
-| Casting | system library for 12 archetypes, per-book assignment, narrator selection |
+| Casting | system library for 12 archetypes, per-book assignment, base voice selection |
 | TTS adapter | Qwen3-TTS on serverless GPU, batch 8–32, `weights_sha256` assertion |
 | Cache | render key, render sets, `INSERT ... ON CONFLICT`, cross-book reuse |
 | Idempotency | concurrent request test, worker-kill test, prefetch/curation collision test |

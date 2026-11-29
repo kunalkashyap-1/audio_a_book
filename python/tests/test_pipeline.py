@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import sqlalchemy as sa
 
 import aab_db as db
 from aab_jobs import drain
+from aab_llm.client import ChatClient
 from aab_tts import POLICY_VERSION, render_key, speakable
 from services.worker.worker.jobs.common import get_provider
 from services.worker.worker.main import HANDLERS
@@ -61,16 +63,91 @@ def test_ingest_produces_chapters_cast_and_segments(engine, settings, sample_pat
 
         segments = db.chapter_segments(conn, chapters[0]["id"])
         assert len(segments) >= 6
-        assert {s["speaker_kind"] for s in segments} == {"narrator", "character"}
+        assert {s["speaker_kind"] for s in segments} == {"unattributed", "character"}
         speakers = {s["canonical_name"] for s in segments if s["character_id"]}
         assert "Elizabeth" in speakers
         assert "Darcy" in speakers
 
         profiles = db.list_voice_profiles(conn, work["id"])
         assert any(p["character_id"] is None for p in profiles)
-        # narrator and every character have distinct presets
+        # the base voice and every character have distinct presets
         presets = [p["preset_id"] for p in profiles]
         assert len(presets) == len(set(presets))
+
+
+def test_llm_verification_removes_idiom_characters(engine, settings, tmp_path,
+                                                   monkeypatch) -> None:
+    text = """CHAPTER I
+
+Even God would say this is a fine morning. Fuck, this is absurd. Even God would say Fuck
+is too much. "I will not go," Elizabeth said.
+
+"Then I shall stay," Darcy replied.
+
+CHAPTER II
+
+God knows why she smiled. Elizabeth laughed and Darcy looked away.
+"""
+    source = tmp_path / "verified.txt"
+    source.write_text(text)
+
+    class VerifyingClient:
+        available = True
+
+        def __init__(self):
+            self.calls = []
+
+        def chat_json(self, messages, **kwargs):
+            self.calls.append(messages)
+            text = messages[0]["content"] if isinstance(messages, list) else str(messages)
+            return {
+                "decisions": [
+                    {"input_name": "Elizabeth", "accept": True,
+                     "canonical_name": "Elizabeth Harding", "role": "protagonist",
+                     "aliases": ["Elizabeth"], "evidence": ["I will not go"],
+                     "voice": {"gender_presentation": "f", "gender_confidence": 0.9,
+                               "age_band": "adult", "accent_hint": "gb", "notes": []}},
+                    {"input_name": "Darcy", "accept": True, "canonical_name": "Darcy",
+                     "role": "character", "aliases": [], "evidence": ["Then I shall stay"],
+                     "voice": {"gender_presentation": "m", "gender_confidence": 0.9,
+                               "age_band": "adult", "accent_hint": "gb", "notes": []}},
+                    {"input_name": "God", "accept": False,
+                     "reason": "idiomatic exclamation"},
+                    {"input_name": "Fuck", "accept": False,
+                     "reason": "profanity, not a character"},
+                ],
+                "additional_characters": [],
+            }
+
+    client = VerifyingClient()
+    from services.worker.worker.jobs import ingest as ingest_job
+    monkeypatch.setattr(
+        ingest_job, "_resolve_clients",
+        lambda engine, loaded: ingest_job._Clients(
+            vision=client, chapters=client, cast=client, stamp="test"))
+    verified_settings = replace(settings, llm_verify_cast="required")
+    seeded = seed_book(engine, verified_settings, source)
+    drain(engine, verified_settings.worker_id, HANDLERS, verified_settings)
+
+    with engine.connect() as conn:
+        names = {row["canonical_name"] for row in db.list_characters(
+            conn, seeded["work"]["id"])}
+        profiles = db.list_voice_profiles(conn, seeded["work"]["id"])
+        speaker_names = {
+            row["canonical_name"] for row in db.chapter_segments(
+                conn, db.list_chapters(conn, seeded["work"]["id"])[0]["id"])
+            if row["character_id"]
+        }
+
+    assert "God" not in names
+    assert "Fuck" not in names
+    assert "Elizabeth Harding" in names
+    assert "Darcy" in names
+    assert {row["canonical_name"] or "Base voice" for row in profiles} == {
+        "Base voice", "Elizabeth Harding", "Darcy"}
+    assert "Elizabeth Harding" in speaker_names
+    assert client.calls, "the final cast went through the LLM verifier"
+    assert "even god would say" in client.calls[0].lower()
 
 
 def test_render_produces_a_playable_manifest(engine, settings, sample_path) -> None:
@@ -186,10 +263,10 @@ def test_voice_change_invalidates_only_that_character(engine, settings,
                       sa.func.count()).group_by(db.audio_renders.c.voice_profile_id,
                                                 db.audio_renders.c.voice_profile_rev)
         ).all()
-    narrator = next(p for p in profiles if p["character_id"] is None)
+    base = next(p for p in profiles if p["character_id"] is None)
     revisions = {(profile_id, rev) for profile_id, rev, _ in renders}
-    # The narrator was never re-rendered; the changed character exists at both revisions.
-    assert {rev for profile_id, rev in revisions if profile_id == narrator["id"]} == {1}
+    # The base voice was never re-rendered; the changed character exists at both revisions.
+    assert {rev for profile_id, rev in revisions if profile_id == base["id"]} == {1}
     assert {rev for profile_id, rev in revisions if profile_id == character["id"]} == {1, 2}
 
 
@@ -225,3 +302,38 @@ def test_render_key_ignores_book_identity(engine, settings, sample_path) -> None
     b = render_key(spk="af_heart", **kwargs)
     assert a == b
     assert render_key(spk="af_bella", **kwargs) != a
+
+
+def test_failed_ingest_leaves_no_partial_content(engine, settings, sample_path,
+                                                 monkeypatch) -> None:
+    """A crash mid-ingest must roll back chapter/segment rows so a retry starts clean."""
+    seeded = seed_book(engine, settings, sample_path, title="Broken Book")
+    real = db.insert_segments
+    calls = {"n": 0}
+
+    def flaky(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] >= 2:
+            raise RuntimeError("simulated ingest crash")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr("services.worker.worker.jobs.ingest.db.insert_segments", flaky)
+    drain(engine, settings.worker_id, HANDLERS, settings)
+
+    revision_id = seeded["revision"]["id"]
+    with engine.connect() as conn:
+        revision = db.get_revision(conn, revision_id)
+        chapters = conn.execute(
+            sa.select(sa.func.count()).select_from(db.chapters)
+            .where(db.chapters.c.revision_id == revision_id)
+        ).scalar_one()
+        segments = conn.execute(
+            sa.select(sa.func.count()).select_from(db.narration_segments)
+            .where(db.narration_segments.c.revision_id == revision_id)
+        ).scalar_one()
+        job = db.list_jobs(conn, kind="ingest.revision")["items"][0]
+
+    assert revision["status"] == "failed"
+    assert chapters == 0
+    assert segments == 0
+    assert job["state"] == "failed"

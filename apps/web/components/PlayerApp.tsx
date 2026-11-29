@@ -9,6 +9,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   BookDetail as BookDetailType,
   BookSummary,
+  BookmarkOut,
   ChapterManifest,
   Health,
   RenderPending,
@@ -19,6 +20,8 @@ import {
   mediaUrl,
   messageOf,
 } from "@/lib/api";
+import { hueFor } from "@/lib/cover";
+import { useMediaSession } from "@/lib/useMediaSession";
 import { BookDetail } from "./BookDetail";
 import { Header } from "./Header";
 import { PlayerBar } from "./PlayerBar";
@@ -37,10 +40,33 @@ export function PlayerApp() {
   const [search, setSearch] = useState("");
   const [error, setError] = useState("");
   const [generating, setGenerating] = useState(false);
+  const [bookmarks, setBookmarks] = useState<BookmarkOut[]>([]);
+  const [prefetched, setPrefetched] = useState<{
+    chapterId: string;
+    manifest: ChapterManifest;
+  } | null>(null);
+  const [rate, setRateState] = useState<number>(() => {
+    if (typeof window !== "undefined") {
+      const stored = Number(localStorage.getItem("aab:rate") || "");
+      if (stored === 1 || stored === 1.25 || stored === 1.5 ||
+          stored === 1.75 || stored === 2) {
+        return stored;
+      }
+    }
+    return 1;
+  });
+  const [sleepUntil, setSleepUntilState] = useState<number | null>(() => {
+    if (typeof window !== "undefined") {
+      const until = Number(localStorage.getItem("aab:sleepUntil") || "");
+      if (until > Date.now()) return until;
+    }
+    return null;
+  });
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const lastSavedRef = useRef(0);
+  const prefetchInFlight = useRef(false);
 
   const setChapterState = useCallback((id: string, text: string) => {
     setChapterStates((previous) => ({ ...previous, [id]: text }));
@@ -85,6 +111,7 @@ export function PlayerApp() {
         // health text falls back to "offline"
       }
       await loadBooks();
+      void loadBookmarks();
       const requested =
         typeof window !== "undefined"
           ? new URLSearchParams(window.location.search).get("book")
@@ -216,6 +243,7 @@ export function PlayerApp() {
       setManifest(null);
       setNowState("");
       setProgressPct(0);
+      setPrefetched(null);
 
       try {
         const { status, data } = await api.renderStatus(chapterId);
@@ -235,13 +263,135 @@ export function PlayerApp() {
     [start, startPolling, setChapterState],
   );
 
+  const prevChapter = useCallback(() => {
+    const chapters = book?.chapters ?? [];
+    const index = chapters.findIndex((chapter) => chapter.id === playingId);
+    if (index > 0) void playChapter(chapters[index - 1].id);
+  }, [book, playingId, playChapter]);
+
   const nextChapter = useCallback(() => {
     const chapters = book?.chapters ?? [];
     const index = chapters.findIndex((chapter) => chapter.id === playingId);
     if (index >= 0 && index + 1 < chapters.length) {
-      void playChapter(chapters[index + 1].id);
+      const nextId = chapters[index + 1].id;
+      if (prefetched?.chapterId === nextId) {
+        // The manifest was already fetched; skip the render wait entirely.
+        setPrefetched(null);
+        void start(nextId, prefetched.manifest);
+        return;
+      }
+      void playChapter(nextId);
     }
-  }, [book, playingId, playChapter]);
+  }, [book, playingId, prefetched, playChapter, start]);
+
+  const setRate = useCallback((value: number) => {
+    setRateState(value);
+    try {
+      localStorage.setItem("aab:rate", String(value));
+    } catch {
+      /* storage may be unavailable */
+    }
+    const audio = audioRef.current;
+    if (audio) audio.playbackRate = value;
+  }, []);
+
+  const setSleepUntil = useCallback((until: number | null) => {
+    setSleepUntilState(until);
+    try {
+      localStorage.setItem("aab:sleepUntil", until == null ? "" : String(until));
+    } catch {
+      /* storage may be unavailable */
+    }
+  }, []);
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      if (sleepUntil != null && Date.now() >= sleepUntil) {
+        setSleepUntil(null);
+        audioRef.current?.pause();
+      }
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [sleepUntil, setSleepUntil]);
+
+  const loadBookmarks = useCallback(async () => {
+    try {
+      const page = await api.bookmarks();
+      setBookmarks(page.items);
+    } catch {
+      // Best-effort: keep the previous list on transient errors.
+    }
+  }, []);
+
+  const bookmarkCurrent = useCallback(() => {
+    const chapterId = playingId ?? book?.chapters[0]?.id;
+    if (!chapterId) return;
+    const audio = audioRef.current;
+    const pos = playingId && audio && audio.currentTime > 0
+      ? Math.round(audio.currentTime * 1000)
+      : Number(localStorage.getItem(`pos:${chapterId}`) || 0);
+    void api
+      .saveBookmark(chapterId, { position_ms: pos })
+      .then(loadBookmarks)
+      .catch(() => {});
+  }, [playingId, book, loadBookmarks]);
+
+  const openBookmark = useCallback((bm: BookmarkOut) => {
+    const audio = audioRef.current;
+    if (audio && manifest && playingId === bm.chapter_id) {
+      try {
+        audio.currentTime = bm.position_ms / 1000;
+        void audio.play();
+      } catch {
+        /* seek may be refused before metadata loads */
+      }
+      return;
+    }
+    void playChapter(bm.chapter_id);
+  }, [manifest, playingId, playChapter]);
+
+  const deleteBookmark = useCallback((chapterId: string) => {
+    void api
+      .deleteBookmark(chapterId)
+      .then(loadBookmarks)
+      .catch(() => {});
+  }, [loadBookmarks]);
+
+  // Spec 05 §8: prefetch the next chapter once the current one is mostly played —
+  // adaptive: only while the audio buffer has healthy headroom ahead of playback.
+  const shouldPrefetch = useCallback(
+    (audio: HTMLAudioElement) => {
+      if (!playingId || !audio.duration || !audio.buffered.length) return false;
+      if (audio.buffered.end(audio.buffered.length - 1) - audio.currentTime < 15) return false;
+      const frac = audio.currentTime / audio.duration;
+      const remainingMs = (audio.duration - audio.currentTime) * 1000;
+      return frac >= 0.55 || remainingMs <= 120_000;
+    },
+    [playingId],
+  );
+
+  const prefetchNext = useCallback(
+    (currentChapterId: string) => {
+      if (prefetchInFlight.current || prefetched) return;
+      const chapters = book?.chapters ?? [];
+      const index = chapters.findIndex((chapter) => chapter.id === currentChapterId);
+      const next = index >= 0 ? chapters[index + 1] : undefined;
+      if (!next) return;
+      prefetchInFlight.current = true;
+      void (async () => {
+        try {
+          const { status, data } = await api.renderStatus(next.id);
+          if (status === 200 && !prefetched) {
+            setPrefetched({ chapterId: next.id, manifest: data as ChapterManifest });
+          }
+        } catch {
+          // Prefetch is best-effort; the normal play path retries on the next tick.
+        }
+        prefetchInFlight.current = false;
+      })();
+    },
+    [book, prefetched],
+  );
 
   const onTimeUpdate = useCallback(() => {
     const audio = audioRef.current;
@@ -262,7 +412,8 @@ export function PlayerApp() {
         })
         .catch(() => {});
     }
-  }, [playingId]);
+    if (shouldPrefetch(audio)) void prefetchNext(playingId);
+  }, [playingId, shouldPrefetch, prefetchNext]);
 
   const generateAll = useCallback(async () => {
     if (!book) return;
@@ -295,8 +446,75 @@ export function PlayerApp() {
 
   const playing = book?.chapters.find((chapter) => chapter.id === playingId) ?? null;
 
+  useMediaSession({
+    book,
+    playing,
+    audioRef,
+    onNext: nextChapter,
+    onPrev: prevChapter,
+  });
+
+  // Spotify-style keyboard shortcuts. Never fire while typing in a field.
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      const audio = audioRef.current;
+      if (!audio || !playing) return;
+
+      switch (event.key) {
+        case " ":
+          event.preventDefault();
+          if (audio.paused) void audio.play().catch(() => {});
+          else audio.pause();
+          break;
+        case "ArrowLeft":
+          event.preventDefault();
+          audio.currentTime = Math.max(0, audio.currentTime - 5);
+          break;
+        case "ArrowRight":
+          event.preventDefault();
+          if (isFinite(audio.duration)) {
+            audio.currentTime = Math.min(audio.duration, audio.currentTime + 5);
+          }
+          break;
+        case "ArrowUp":
+          event.preventDefault();
+          audio.volume = Math.min(1, audio.volume + 0.05);
+          break;
+        case "ArrowDown":
+          event.preventDefault();
+          audio.volume = Math.max(0, audio.volume - 0.05);
+          break;
+        case "n":
+        case "N":
+          nextChapter();
+          break;
+        case "p":
+        case "P":
+          prevChapter();
+          break;
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [playing, audioRef, nextChapter, prevChapter]);
+
+  const heroHue = hueFor(book?.work.title ?? playing?.title ?? "Open Audio Book");
+
   return (
-    <div className="min-h-screen">
+    <div
+      className="hero-tint min-h-screen transition-[background] duration-700"
+      style={{ "--hero-hue": heroHue } as React.CSSProperties}
+    >
       <Header health={health} />
 
       {error && (
@@ -308,7 +526,7 @@ export function PlayerApp() {
         </div>
       )}
 
-      <main className="grid md:grid-cols-[300px_1fr]">
+      <main className="grid pb-28 lg:grid-cols-[300px_minmax(0,1fr)] lg:pb-32">
         <Sidebar
           books={books}
           activeId={bookId}
@@ -319,7 +537,7 @@ export function PlayerApp() {
           onUploaded={(id) => void onUploaded(id)}
         />
 
-        <section className="max-w-5xl p-5 md:p-7">
+        <section className="min-w-0 max-w-5xl p-4 sm:p-6 lg:p-8">
           {book ? (
             <BookDetail
               book={book}
@@ -328,6 +546,10 @@ export function PlayerApp() {
               onPlay={(id) => void playChapter(id)}
               onGenerate={() => void generateAll()}
               generating={generating}
+              bookmarks={bookmarks}
+              onBookmarkCurrent={bookmarkCurrent}
+              onOpenBookmark={openBookmark}
+              onDeleteBookmark={deleteBookmark}
             />
           ) : (
             <p className="text-mist-400">Choose a book to begin.</p>
@@ -340,6 +562,13 @@ export function PlayerApp() {
             audioRef={audioRef}
             onTimeUpdate={onTimeUpdate}
             onEnded={nextChapter}
+            onNext={nextChapter}
+            onPrev={prevChapter}
+            rate={rate}
+            onRateChange={setRate}
+            sleepUntil={sleepUntil}
+            onSleepChange={setSleepUntil}
+            onBookmark={bookmarkCurrent}
           />
         </section>
       </main>

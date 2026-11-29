@@ -1,0 +1,25 @@
+# Open Audio Book API — native, one-machine hosting.
+#
+# Install:   sudo cp systemd/aab-api.service /etc/systemd/system/ && sudo systemctl daemon-reload
+# Configure: edit the paths in this file (repo + venv) and drop aab.env in /etc/aab/
+# Enable:    sudo systemctl enable --now aab-api aab-worker
+[Unit]
+Description=Open Audio Book API
+Documentation=file:/home/you/open_audio_book/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# EDIT: the repo checkout
+WorkingDirectory=/home/you/open_audio_book
+# EDIT: the venv (or use a system python3 with the package installed)
+ExecStart=/home/you/open_audio_book/.venv/bin/uvicorn services.api.main:app --host 0.0.0.0 --port 8000
+EnvironmentFile=-/etc/aab/api.env
+Environment=PYTHONUNBUFFERED=1
+Restart=on-failure
+RestartSec=5s
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

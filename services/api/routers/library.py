@@ -5,13 +5,15 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, Request
 
 from services.api.dependencies import get_engine, require_user
-from services.api.schemas.library import (BookProgress, LibraryEntry, LibraryPage,
+from services.api.schemas.library import (BookProgress, BookmarkCreate, BookmarkList,
+                                          BookmarkOut, LibraryEntry, LibraryPage,
                                           ProgressState, ProgressUpdate)
 from services.api.services import library as library_service
 
 router = APIRouter(tags=["library"])
 
 
+@router.get("", response_model=LibraryPage, include_in_schema=False)
 @router.get("/", response_model=LibraryPage)
 def list_library(request: Request, caller=Depends(require_user),
                  engine=Depends(get_engine)) -> dict:
@@ -56,3 +58,27 @@ def book_progress(request: Request, work_id: str,
                   caller=Depends(require_user),
                   engine=Depends(get_engine)):
     return library_service.book_progress(engine, caller.user_id, work_id)
+
+
+@router.post("/bookmarks/{chapter_id}", response_model=BookmarkOut)
+def set_bookmark(request: Request, chapter_id: str, payload: BookmarkCreate,
+                 caller=Depends(require_user),
+                 engine=Depends(get_engine)):
+    return library_service.set_bookmark(engine, caller.user_id, chapter_id,
+                                        position_ms=payload.position_ms,
+                                        label=payload.label)
+
+
+@router.get("/bookmarks", response_model=BookmarkList)
+def list_bookmarks(request: Request, caller=Depends(require_user),
+                   engine=Depends(get_engine)):
+    items = library_service.list_bookmarks(engine, caller.user_id)
+    return {"items": items, "total": len(items)}
+
+
+@router.delete("/bookmarks/{chapter_id}", status_code=204)
+def delete_bookmark(request: Request, chapter_id: str,
+                    caller=Depends(require_user),
+                    engine=Depends(get_engine)):
+    library_service.delete_bookmark(engine, caller.user_id, chapter_id)
+    return None

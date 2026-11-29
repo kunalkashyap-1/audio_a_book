@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -60,11 +60,53 @@ class AdminWork(BaseModel):
     status: str
     chapters: int
     created_at: datetime
+    # Voice-casting state: which engine the book's profiles are assigned for, and how
+    # many profiles exist. A book cast for another engine needs an explicit recast.
+    voice_model_family: str | None = None
+    voice_count: int = 0
 
 
 class AdminWorkPage(BaseModel):
     items: list[AdminWork]
     total: int
+
+
+class AdminAction(BaseModel):
+    """One audit-trail row (Phase 6 audit browsing)."""
+
+    id: str
+    actor: str
+    action: str
+    target_type: str
+    target_id: str
+    before: Any
+    after: Any
+    reason: str | None
+    created_at: datetime
+
+
+class AdminAuditPage(BaseModel):
+    items: list[AdminAction]
+    total: int
+
+
+class AdminBudget(BaseModel):
+    id: str
+    scope: str
+    entity_id: str
+    limit_ms: int
+    created_at: datetime
+    updated_at: datetime
+
+
+class AdminBudgetPage(BaseModel):
+    items: list[AdminBudget]
+
+
+class AdminBudgetSet(BaseModel):
+    scope: str
+    entity_id: str
+    limit_ms: int = Field(ge=0)
 
 
 class WorkUpdate(BaseModel):
@@ -96,18 +138,6 @@ class ProviderInfo(BaseModel):
     note: str | None = None
 
 
-class AdminAction(BaseModel):
-    id: str
-    actor: str
-    action: str
-    target_type: str
-    target_id: str
-    before: Any
-    after: Any
-    reason: str | None
-    created_at: datetime
-
-
 class AdminOverview(BaseModel):
     queue: dict[str, int]
     jobs_by_state: dict[str, int]
@@ -115,3 +145,274 @@ class AdminOverview(BaseModel):
     users: int
     provider: ProviderInfo
     recent_actions: list[AdminAction]
+
+
+# ---------------------------------------------------------------- catalogue
+
+
+class AdminConnector(BaseModel):
+    id: str
+    name: str
+    adapter_id: str
+    enabled: bool
+    health_status: str | None
+    last_run_at: str | None
+
+
+class AdminCataloguePage(BaseModel):
+    connectors: list[AdminConnector]
+
+
+class CatalogueImportPayload(BaseModel):
+    adapter_id: str = Field(min_length=1, max_length=80)
+    identifier: str = Field(min_length=1, max_length=300)
+
+
+class AdminJobId(BaseModel):
+    job_id: str
+    created: bool
+
+
+class AdminDuplicate(BaseModel):
+    id: str
+    revision_id: str
+    candidate_id: str
+    similarity: float
+
+
+class AdminDuplicatePage(BaseModel):
+    duplicates: list[AdminDuplicate]
+
+
+class ConnectorEnabledPayload(BaseModel):
+    enabled: bool
+    reason: str = Field(min_length=1, max_length=500)
+
+
+class ConnectorStatus(BaseModel):
+    adapter_id: str
+    enabled: bool
+
+
+class ChapterRetitle(BaseModel):
+    title: str = Field(min_length=1, max_length=300)
+    confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    reason: str = Field(min_length=1, max_length=500)
+
+
+class ChapterRetitleResult(BaseModel):
+    chapter_id: str
+    title: str
+    confidence: float
+
+
+class AdminCharacter(BaseModel):
+    id: str
+    work_id: str
+    name: str
+    role: str | None
+    aliases: list[str]
+    evidence: list[str]
+    confidence: float
+    status: str
+
+
+class AdminCharactersPage(BaseModel):
+    characters: list[AdminCharacter]
+
+
+class CreateCharacterPayload(BaseModel):
+    work_id: str = Field(min_length=1, max_length=40)
+    name: str = Field(min_length=1, max_length=200)
+    role: str | None = Field(default=None, max_length=60)
+    description: str | None = Field(default=None, max_length=500)
+    reason: str = Field(min_length=1, max_length=500)
+
+
+class DialogueCorrectionPayload(BaseModel):
+    segment_text_hash: str = Field(min_length=64, max_length=64)
+    speaker_name: str = Field(min_length=1, max_length=200)
+    reason: str = Field(min_length=1, max_length=500)
+
+
+class AdminDialogueCorrection(BaseModel):
+    id: str
+    work_id: str
+    segment_text_hash: str
+    speaker_name: str
+    reason: str | None
+    created_at: datetime
+
+
+class AdminDialogueCorrectionPage(BaseModel):
+    corrections: list[AdminDialogueCorrection]
+
+
+# ---------------------------------------------------------------- LLM providers / routes
+
+class LLMProviderInfo(BaseModel):
+    id: str
+    name: str
+    kind: str
+    base_url: str
+    default_model: str
+    has_key: bool
+    key_hint: str | None = None
+    capabilities: dict
+    timeout_s: float
+    max_tokens: int
+    # Null means: ask the provider, then the model registry, then the env fallback.
+    context_window: int | None = None
+    enabled: bool
+    updated_at: datetime
+
+
+class LLMProviderCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    kind: Literal["ollama", "openai_compatible"] = "openai_compatible"
+    base_url: str = Field(min_length=1, max_length=500)
+    default_model: str = Field(min_length=1, max_length=200)
+    # Write-only: never echoed back. Omit or leave empty for a keyless endpoint.
+    api_key: str | None = Field(default=None, max_length=1000)
+    capabilities: dict = Field(default_factory=dict)
+    timeout_s: float = Field(default=90.0, ge=1, le=3600)
+    max_tokens: int = Field(default=1200, ge=64, le=32768)
+    context_window: int | None = Field(default=None, ge=512, le=4_000_000)
+    enabled: bool = True
+
+
+class LLMProviderUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=80)
+    kind: Literal["ollama", "openai_compatible"] | None = None
+    base_url: str | None = Field(default=None, min_length=1, max_length=500)
+    default_model: str | None = Field(default=None, min_length=1, max_length=200)
+    # Omit to keep the stored key; send an empty string with clear_key=true to remove it.
+    api_key: str | None = Field(default=None, max_length=1000)
+    clear_key: bool = False
+    capabilities: dict | None = None
+    timeout_s: float | None = Field(default=None, ge=1, le=3600)
+    max_tokens: int | None = Field(default=None, ge=64, le=32768)
+    context_window: int | None = Field(default=None, ge=512, le=4_000_000)
+    enabled: bool | None = None
+
+
+class LLMRouteInfo(BaseModel):
+    task: str
+    provider_id: str
+    provider_name: str
+    model: str | None = None
+    fallback_provider_id: str | None = None
+    fallback_provider_name: str | None = None
+    updated_at: datetime
+
+
+class LLMRouteSet(BaseModel):
+    provider_id: str = Field(min_length=1, max_length=40)
+    model: str | None = Field(default=None, max_length=200)
+    fallback_provider_id: str | None = Field(default=None, max_length=40)
+
+
+class LLMConfigPage(BaseModel):
+    providers: list[LLMProviderInfo]
+    routes: list[LLMRouteInfo]
+    tasks: list[str]
+
+
+class LLMProbeResult(BaseModel):
+    ok: bool
+    error: str | None = None
+    latency_ms: int | None = None
+    served_model: str | None = None
+    routed_via: str | None = None
+    # Redacted reasoning-off discovery report: knob names and token counts only.
+    reasoning: dict | None = None
+
+
+# ---------------------------------------------------------------- TTS providers
+
+class TTSProviderInfo(BaseModel):
+    id: str
+    name: str
+    kind: str
+    model_dir: str | None = None
+    # NULL -> inherit; prefer GPU when usable.
+    device: str | None = None
+    total_steps: int
+    enabled: bool
+    updated_at: datetime
+    # render-key model id for this engine; None for "auto" (no single model)
+    model_id: str | None = None
+
+
+class TTSProviderCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    kind: Literal["kokoro", "supertonic3", "fake", "auto"] = "kokoro"
+    model_dir: str | None = Field(default=None, max_length=1000)
+    device: Literal["auto", "cpu", "gpu"] | None = None
+    total_steps: int = Field(default=8, ge=2, le=12)
+    enabled: bool = True
+
+
+class TTSProviderUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=80)
+    kind: Literal["kokoro", "supertonic3", "fake", "auto"] | None = None
+    model_dir: str | None = Field(default=None, max_length=1000)
+    device: Literal["auto", "cpu", "gpu"] | None = None
+    total_steps: int | None = Field(default=None, ge=2, le=12)
+    enabled: bool | None = None
+
+
+class VoiceRecastPayload(BaseModel):
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class VoiceAssignment(BaseModel):
+    character_id: str | None
+    name: str | None
+    previous_preset_id: str | None = None
+    preset_id: str | None
+    model_family: str | None
+    revision: int
+    locked: bool
+
+
+class VoiceRecastResult(BaseModel):
+    work_id: str
+    engine: str
+    model_family: str
+    preset_count: int
+    profiles: int
+    changed: int
+    voices: list[VoiceAssignment]
+    needs_rerender: bool
+    warning: str
+
+
+class TTSRouteInfo(BaseModel):
+    task: str
+    provider_id: str
+    provider_name: str
+    fallback_provider_id: str | None = None
+    fallback_provider_name: str | None = None
+    updated_at: datetime
+
+
+class TTSRouteSet(BaseModel):
+    provider_id: str = Field(min_length=1, max_length=40)
+    fallback_provider_id: str | None = Field(default=None, max_length=40)
+
+
+class TTSConfigPage(BaseModel):
+    providers: list[TTSProviderInfo]
+    routes: list[TTSRouteInfo]
+    tasks: list[str]
+    kinds: list[str]
+    devices: list[str]
+    # informational: is a GPU execution provider / hardware present on this host?
+    gpu_available: bool
+    gpu_hardware: bool
+    default_device: str
+
+
+class LLMModelsPage(BaseModel):
+    models: list[str]

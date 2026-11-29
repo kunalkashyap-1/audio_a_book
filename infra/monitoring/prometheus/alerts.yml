@@ -1,0 +1,72 @@
+# Alert rules for the Open Audio Book stack. Alertmanager routes the alerts to
+# your notifier — see alertmanager.yml.
+groups:
+  - name: aab-api
+    rules:
+      - alert: AabApiDown
+        expr: up{job="aab-api"} == 0
+        for: 10s
+        labels:
+          severity: page
+        annotations:
+          summary: "Open Audio Book API is not responding on {{ $labels.instance }}"
+          runbook_url: "docs/runbooks/monitoring-alerts.md#aabapidown"
+
+      - alert: AabApiLatencyHigh
+        expr: |
+          histogram_quantile(0.95, sum by (le, route) (rate(aab_http_request_duration_seconds_bucket[5m]))) > 3
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "API p95 latency above 3s on {{ $labels.route }}"
+          runbook_url: "docs/runbooks/monitoring-alerts.md#aabapilatencyhigh"
+
+      - alert: AabApiErrorRateHigh
+        expr: |
+          sum(rate(aab_http_requests_total{status=~"5.."}[5m]))
+            > max(sum(rate(aab_http_requests_total[5m])) * 0.02, 1)
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "API 5xx rate above 2% of traffic"
+          runbook_url: "docs/runbooks/monitoring-alerts.md#aabapierrorratehigh"
+
+      - alert: AabJobsTerminalFailures
+        expr: rate(aab_job_events_total{event="failed"}[15m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Jobs reached a terminal failure state; review job events and the audit log"
+          runbook_url: "docs/runbooks/monitoring-alerts.md#aabjobsterminalfailures"
+
+      - alert: AabJobsDeadLetter
+        expr: rate(aab_job_events_total{event="dead"}[15m]) > 0
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "Jobs reached dead-letter without recovery; check job events"
+          runbook_url: "docs/runbooks/monitoring-alerts.md#aabjobsdeadletter"
+
+      - alert: AabQueueStuck
+        expr: aab_jobs_by_state{state="queued"} > 0
+        for: 30m
+        labels:
+          severity: page
+        annotations:
+          summary: "Queued jobs have not drained for 30 minutes; check the worker"
+          runbook_url: "docs/runbooks/monitoring-alerts.md#aabqueuestuck"
+
+  - name: aab-worker
+    rules:
+      - alert: AabWorkerLoopErrors
+        expr: rate(aab_worker_loop_errors_total[5m]) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Worker loop errors are being recorded"
+          runbook_url: "docs/runbooks/monitoring-alerts.md#aabworkerlooperrors"

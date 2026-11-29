@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import hmac
 import mimetypes
 import re
 from pathlib import Path
 
+from fastapi import Request
 from fastapi.responses import FileResponse, Response
-from sqlalchemy import Engine
+from sqlalchemy import Engine, select
 
 import aab_db as db
-from aab_core import AabError, NotFound, RangeNotSatisfiable, Settings
+from aab_core import (AabError, Forbidden, InvalidInput, NotFound, RangeNotSatisfiable,
+                      Settings, sha256_hex, utcnow)
+from aab_ingest import detect_format
+from services.api.services.books import MAX_UPLOAD
 
 RANGE_RE = re.compile(r"bytes=(\d*)-(\d*)")
 
@@ -30,11 +35,14 @@ def resolve_media(settings: Settings, engine: Engine, path: str, *,
 
     if not admin:
         parts = Path(path).parts
-        if len(parts) < 2 or parts[0] != "books":
+        if len(parts) < 2 or parts[0] not in ("books", "exports"):
             raise NotFound("not found")
         with engine.connect() as conn:
             try:
-                work = db.get_work(conn, parts[1])
+                work_id = parts[1]
+                if parts[0] == "exports":
+                    work_id = Path(parts[1]).stem  # "bk_xxx.m4b" → "bk_xxx"
+                work = db.get_work(conn, work_id)
             except AabError:
                 raise NotFound("not found") from None
         if not admin and not work["shareable"] and \
@@ -70,3 +78,34 @@ def media_response(target: Path, range_header: str | None) -> Response:
             "Content-Length": str(len(chunk)),
         },
     )
+
+
+def accept_upload(settings: Settings, engine: Engine, upload_id: str, token: str,
+                  content: bytes) -> None:
+    """Accept a presigned upload: validate the token, store the bytes, enqueue ingest."""
+    with engine.connect() as conn:
+        row = conn.execute(select(db.uploads).where(db.uploads.c.id == upload_id)) \
+            .mappings().first()
+        if row is None:
+            raise NotFound("upload not found")
+        if not row["token_hash"] or not hmac.compare_digest(
+                row["token_hash"], sha256_hex(token)):
+            raise NotFound("upload not found")
+        if row["expires_at"] is not None and row["expires_at"] < utcnow():
+            raise Forbidden("upload token expired")
+        revision = (db.get_revision_by_work(conn, row["work_id"])
+                    if row["work_id"] else None)
+    if revision is None:
+        raise NotFound("upload not found")
+
+    if len(content) > MAX_UPLOAD:
+        raise InvalidInput("file larger than 30 MB")
+    detect_format(Path(row["path"]).name, content)
+    stored = Path(row["path"])
+    stored.parent.mkdir(parents=True, exist_ok=True)
+    stored.write_bytes(content)
+    with engine.begin() as conn:
+        db.update_upload(conn, upload_id, status="uploaded", size=len(content))
+        db.enqueue(conn, kind="ingest.revision", target_type="revision",
+                   target_id=revision["id"], priority=50,
+                   idempotency_key=f"ingest:{revision['id']}")

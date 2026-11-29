@@ -37,7 +37,10 @@ trap cleanup EXIT INT TERM
 say() { printf '%-28s %s\n' "$1" "$2"; }
 
 echo "smoke: provider=$PROVIDER home=$HOME_DIR"
-AAB_HOME="$HOME_DIR" AAB_TTS_PROVIDER="$PROVIDER" PORT="$PORT" \
+# The compose worker now runs with `network_mode: host` and binds 9100 on the host; the
+# smoke's own worker would collide, so it runs without its metrics server (the smoke only
+# checks API metrics).
+AAB_HOME="$HOME_DIR" AAB_TTS_PROVIDER="$PROVIDER" PORT="$PORT" AAB_WORKER_METRICS_PORT=0 \
   ./scripts/dev.sh >"$LOG" 2>&1 &
 SERVER_PID=$!
 
@@ -51,6 +54,13 @@ curl -sf "$BASE/api/v1/health" -o "$HOME_DIR/health.json" || {
   echo "health never came up; see $LOG" >&2; tail -30 "$LOG" >&2; exit 1
 }
 say "health" "$(.venv/bin/python -c 'import json,sys;d=json.load(open(sys.argv[1]));print(d["provider"], d["speech"])' "$HOME_DIR/health.json")"
+
+# ---- metrics
+curl -sf "$BASE/api/v1/metrics" -o "$HOME_DIR/metrics.txt" || {
+  echo "metrics endpoint failed; see $LOG" >&2; tail -20 "$LOG" >&2; exit 1; }
+grep -q '^aab_http_requests_total' "$HOME_DIR/metrics.txt" || {
+  echo "metrics missing http counters" >&2; exit 1; }
+say "metrics" "$(grep -c '^aab_' "$HOME_DIR/metrics.txt") series"
 
 # ---- upload
 CODE=$(curl -s -o "$HOME_DIR/upload.json" -w '%{http_code}' \

@@ -20,3 +20,14 @@ def media(path: str, request: Request,
                                          admin=caller.admin,
                                          user_id=caller.user_id)
     return media_service.media_response(target, request.headers.get("range"))
+
+
+@router.put("/media/uploads/{upload_id}", status_code=202)
+async def put_upload(upload_id: str, request: Request,
+                     settings: Settings = Depends(get_settings),
+                     engine: Engine = Depends(get_engine)) -> Response:
+    """Accept a presigned upload (``PUT /media/uploads/<upload_id>?token=...``)."""
+    media_service.accept_upload(settings, engine, upload_id,
+                                request.query_params.get("token", ""),
+                                await request.body())
+    return Response(status_code=202)

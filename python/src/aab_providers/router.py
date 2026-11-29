@@ -1,0 +1,174 @@
+"""Provider router (spec roadmap Phase 4, A-2): a configured chain of providers
+with fallback.
+
+Chain source (re-read on every call):
+
+- ``AAB_PROVIDER_CHAIN`` — comma-separated ids, e.g. ``kokoro,fake``.
+- Default — ``AAB_TTS_PROVIDER``: ``auto`` → [kokoro, fake]; ``kokoro`` → [kokoro];
+  ``fake`` → [fake].
+
+``build_provider`` returns the first usable provider of the chain; ``ProviderRouter``
+wraps the chain and falls back per ``synthesize`` call when the active provider raises.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+from dataclasses import dataclass, field
+from typing import Any
+
+log = logging.getLogger("aab.tts")
+
+from aab_core import AabError, Settings
+
+from . import ProviderError, ProviderUnavailable, TTSProvider
+
+
+@dataclass(frozen=True)
+class TTSSelection:
+    """Runtime-resolved TTS choice; overrides the environment for this job."""
+
+    kind: str | None = None                    # kokoro | supertonic3 | fake | auto
+    fallback_kinds: tuple[str, ...] = ()
+    device: str | None = None                  # auto | cpu | gpu
+    models_dir: str | None = None
+    total_steps: int = 8
+    stamp: str = ""
+    chain: tuple[str, ...] = field(default_factory=tuple)   # explicit ordered ids
+
+
+def build_provider_chain(settings: Settings, selection: TTSSelection | None = None,
+                         ) -> list[TTSProvider]:
+    """Build the ordered provider chain.
+
+    An explicit ``selection`` (admin-managed, read from the database per job) wins; then
+    ``AAB_PROVIDER_CHAIN``; then ``AAB_TTS_PROVIDER``. ``auto`` tries the local engines
+    and keeps the deterministic fake as a last resort.
+    """
+    from .fake import FakeProvider
+    from .kokoro import KokoroProvider
+    from .supertonic3 import Supertonic3Provider
+
+    engines = {"kokoro": KokoroProvider, "supertonic3": Supertonic3Provider,
+               "supertone": Supertonic3Provider}
+
+    device = selection.device if selection and selection.device else None
+    models_dir = selection.models_dir if selection and selection.models_dir else None
+    total_steps = selection.total_steps if selection else 8
+
+    if selection and selection.chain:
+        ids = list(selection.chain)
+    elif selection and selection.kind:
+        ids = [selection.kind, *selection.fallback_kinds]
+    else:
+        env_chain = os.environ.get("AAB_PROVIDER_CHAIN", "").strip()
+        ids = ([c.strip() for c in env_chain.split(",") if c.strip()] if env_chain
+               else [settings.tts_provider or "auto"])
+
+    def instantiate(kind: str) -> TTSProvider | None:
+        cls = engines.get(kind)
+        if cls is KokoroProvider:
+            return _instantiate(lambda s: cls(s, device=device, models_dir=models_dir),
+                                settings, label=kind)
+        if cls is Supertonic3Provider:
+            return _instantiate(
+                lambda s: cls(s, device=device, model_dir=models_dir,
+                              total_steps=total_steps), settings, label=kind)
+        if kind == "fake":
+            return FakeProvider(settings)
+        return None
+
+    providers: list[TTSProvider] = []
+    for id_ in ids:
+        if id_ == "auto":
+            # First working engine wins; `fake` is appended below, quietly, as a last resort.
+            for candidate in ("supertonic3", "kokoro", "fake"):
+                provider = instantiate(candidate)
+                if provider is not None:
+                    providers.append(provider)
+                    break
+        elif id_ == "kokoro":
+            provider = _instantiate(
+                lambda s: KokoroProvider(s, device=device, models_dir=models_dir),
+                settings, label=id_)
+            if provider is not None:
+                providers.append(provider)
+        elif id_ in {"supertonic3", "supertone"}:
+            provider = _instantiate(
+                lambda s: Supertonic3Provider(s, device=device, model_dir=models_dir,
+                                              total_steps=total_steps), settings, label=id_)
+            if provider is not None:
+                providers.append(provider)
+        elif id_ == "fake":
+            providers.append(FakeProvider(settings))
+        else:
+            raise ProviderError(f"unknown provider id: {id_}")
+    # A missing/unavailable engine degrades to the rest of the chain, then `fake`.
+    providers.append(FakeProvider(settings))
+    # Dedupe by (id, model); kokoro/fake share id="local" but are distinct engines.
+    seen: set[tuple[str, str]] = set()
+    out: list[TTSProvider] = []
+    for provider in providers:
+        key = (provider.id, provider.model_id)
+        if key not in seen:
+            seen.add(key)
+            out.append(provider)
+    return out
+
+
+def _require(cls, settings: Settings) -> TTSProvider:
+    try:
+        return cls(settings)
+    except ProviderUnavailable as exc:
+        # Keep the reason (e.g. "GPU requested but CUDA unavailable") for the logs.
+        raise ProviderError(str(exc) or "provider is unavailable") from exc
+
+
+def _instantiate(cls, settings: Settings, label: str | None = None) -> TTSProvider | None:
+    try:
+        return cls(settings)
+    except ProviderError as exc:
+        # Keep misconfiguration visible even though `auto` degrades to the fake voice.
+        name = label or getattr(cls, "id", None) or getattr(cls, "__name__", str(cls))
+        log.warning("provider %s unavailable: %s", name, exc)
+        return None
+
+
+class ProviderRouter:
+    """The provider chain as one object: synthesize falls through on provider errors."""
+
+    def __init__(self, chain: list[TTSProvider]) -> None:
+        self._chain = chain
+
+    def __len__(self) -> int:
+        return len(self._chain)
+
+    def __getattr__(self, name: str) -> Any:
+        # Proxy the active provider's attributes: id, model_id, presets, ...
+        # (Use __dict__: normal attribute lookup must not recurse.)
+        chain = self.__dict__.get("_chain")
+        if not chain:
+            raise AttributeError(name)
+        return getattr(chain[0], name)
+
+    @property
+    def chain(self) -> list[TTSProvider]:
+        return list(self._chain)
+
+    @property
+    def active(self) -> TTSProvider | None:
+        return self._chain[0] if self._chain else None
+
+    def synthesize(self, lines, voice):
+        last: Exception | None = None
+        for provider in self._chain:
+            try:
+                return provider.synthesize(lines, voice)
+            except ProviderError as exc:
+                last = exc
+        raise last or ProviderError("no usable providers in the chain")
+
+    def health(self) -> list[dict]:
+        return [{"id": provider.id, "model_id": provider.model_id,
+                 "model_version": provider.model_version} for provider in self._chain]

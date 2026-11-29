@@ -23,6 +23,26 @@ class BookProgress(BaseModel):
     last: ProgressState | None
 
 
+class BookmarkCreate(BaseModel):
+    position_ms: int = 0
+    label: str | None = None
+
+
+class BookmarkOut(BaseModel):
+    id: str
+    chapter_id: str
+    work_id: str
+    position_ms: int
+    label: str | None
+    created_at: datetime | None
+    updated_at: datetime | None
+
+
+class BookmarkList(BaseModel):
+    items: list[BookmarkOut]
+    total: int
+
+
 class LibraryEntry(BaseModel):
     work_id: str
     added_at: datetime

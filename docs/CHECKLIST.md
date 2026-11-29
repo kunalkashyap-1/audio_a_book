@@ -81,12 +81,164 @@ The complete flow runs on one machine with no cloud account, credits or paid key
 - [x] Docker safety: non-root image user, ffmpeg for AAC masters, health checks, `init: true`,
       restart policies, secrets via `.env`, and `.dockerignore` keeping venv/node_modules/data
       out of the build context
+- [x] Startup preflight: writable data/media/models, reachable DB and a usable secrets master
+      key abort startup; missing LLM routes, undecryptable provider keys, weak auth secrets and
+      a missing `ffmpeg` are logged warnings with their documented fallback
+- [x] Graceful shutdown: SIGTERM is cooperative, the worker requeues its in-flight job at the
+      next chapter checkpoint, and Compose allows 60 s (`stop_grace_period`) before SIGKILL
 - [x] Range requests verified (`206 Partial Content` with correct `Content-Range`)
 - [x] Rights enforcement verified: non-public-domain uploads are absent from the anonymous
       catalogue; their book page, manifest and media return `404`; the operator token (header
       or `?token=` for `<audio>`) still reaches them
 - [x] `scripts/smoke.sh` exercises the HTTP path headlessly
 - [x] `.gitignore` covers data, virtualenv, caches and build artefacts
+
+## Production — Step 0
+
+The operational base for every deployment. Evidence: `python/tests` (146 passing, including the
+new metrics/rate-limit/security-headers/upload-validation/auth-audit/backup suites),
+`./scripts/smoke.sh` PASS.
+
+- [x] Monitoring: Prometheus (`GET /api/v1/metrics`, `:9100/metrics`) + Grafana OSS (`:3001`) +
+      Alertmanager with the alert rules in `infra/monitoring/prometheus/alerts.yml`
+      (api-down, p95 latency, 5xx rate, job terminal failures, dead letter, queue stuck,
+      worker loop errors). Smoke asserts the API metrics endpoint.
+- [x] Security hardening: sliding-window rate limits (upload 12/min, generate 4/min, auth 10/min,
+      search 60/min, default 600/min; `0` disables); security headers + HSTS when
+      `AAB_PUBLIC_BASE_URL` is https; security headers on media 404s; upload validation (magic-byte
+      mismatch, canonical `rights_basis` set, language/length caps, EPUB entry + decompressed-size
+      caps); password minimum length 12; login lockout (5 attempts / 15-min window); audits for
+      `book.upload` + `user.register/login/refresh/logout`; no tokens in logs (failed logins logged
+      by email + IP).
+- [x] Backups: `scripts/backup.py` — consistent SQLite snapshot via backup API + media copy,
+      `--keep` pruning, `list`, `verify` (integrity + foreign-key + row counts), `restore`;
+      `systemd/aab-backup.{service,timer}` (daily 02:00); runbooks
+      [docs/runbooks/backup-restore.md](docs/runbooks/backup-restore.md) with a documented drill.
+- [x] Edge/TLS: `infra/edge/Caddyfile` (Caddy, 443 TLS + 80 redirect; `:api/*` → `api:8000`,
+      `/media/*` → `api:8000`, `/*` → `web:3000`); runbook [docs/runbooks/edge-tls.md](docs/runbooks/edge-tls.md).
+- [x] Native hosting: `systemd/aab-api.service`, `aab-worker.service`; runbook
+      [docs/runbooks/native-systemd.md](docs/runbooks/native-systemd.md).
+- [x] Docs: README "Production" section, `.env.example` additions, alert/backup/edge/native
+      runbooks.
+
+## Phase 2 — Ingestion and catalogue
+
+Workstreams: DOCX + text-PDF parsers (stdlib-only), chapter confidence, block segmentation
+(narration / dialogue / heading / verse), MinHash duplicate candidates, Gutendex + Standard
+Ebooks connectors, on-demand catalogue import, presigned-PUT uploads, upload validation
+(magic-byte mismatch, canonical rights_basis, language/length caps), chapter retitle.
+
+Gate:
+
+- [x] `detect_format` accepts `.docx`/`.pdf` with magic-byte consistency checks; `parse_docx`
+      and `parse_pdf` parse in-memory generated fixtures (`test_docx_parse_*`, `test_pdf_parse`).
+- [x] `split_chapters` sets confidence 0.8 (structural split) / 0.3 (chunked fallback)
+      (`test_chapter_confidence`); `PUT /api/v1/admin/chapters/{id}` retitles with an audit row.
+- [x] `split_blocks` emits narration/dialogue/heading/verse per chapter
+      (`test_split_blocks_*`); the ingest worker inserts them per chapter.
+- [x] MinHash (5-gram, 16 positions, content-addressed signatures): same book → similarity
+      1.0 and a candidate row; different text → none (`test_record_duplicate_candidates`);
+      admin-visible via `GET /api/v1/admin/duplicates`.
+- [x] Catalogue: public `GET /api/v1/catalogue/search` across enabled connectors, unified
+      result shape (`test_catalogue_search_endpoint_shape`); Gutendex + Standard Ebooks
+      adapters (mocked) with rights fields.
+- [x] On-demand import: `POST /api/v1/admin/catalogue/import` → worker `catalogue.import`
+      downloads → saves → enqueues `ingest.revision` (`test_catalogue_import_worker_handler`);
+      connector health recorded.
+- [x] Connectors admin plane: `GET /api/v1/admin/catalogue`,
+      `PUT /api/v1/admin/catalogue/{id}/enabled` (audited), imports audited.
+- [x] Presigned PUT: `POST /api/v1/books/presign` + `PUT /media/uploads/{id}?token=...`
+      (full flow test; bad token → 404; no secret → 403-family error).
+- [x] No new dependencies: catalogue uses only stdlib (`urllib`, `xml.etree`, `zipfile`,
+      `hashlib`); licence register review holds.
+
+## Phase 3 — BookBrain
+
+Workstreams: character registry (canonical name, aliases, descriptions, dialogue
+evidence), dialogue attribution with explicit `certain/probable/uncertain/unattributed`
+states, human corrections as a work-scoped overlay that survives reprocessing,
+heuristic scene detection (block ranges), chapter summaries. Plus: `GET /api/v1/admin/characters`,
+`POST /api/v1/admin/characters`, `POST /api/v1/admin/chapters/{id}/corrections`,
+`GET /api/v1/admin/dialogue-corrections`, `GET /api/v1/chapters/{id}/segments`,
+`GET /api/v1/chapters/{id}/summary`.
+
+Gate:
+
+- [x] `StoryCast.aliases` — aliases collected from folded names (`test_extract_cast_aliases_from_folded_names`).
+- [x] `dialogue_certainty` — maps methods to certain/probable/uncertain/unattributed/narration
+      (`test_dialogue_certainty_states`); stored on `narration_segments.attribution_state`.
+- [x] `GET /api/v1/admin/characters` + `POST /api/v1/admin/characters` (audited; 409 on duplicate)
+      (`test_admin_characters_crud`).
+- [x] Dialogue corrections: `POST /api/v1/admin/chapters/{id}/corrections` (audited) +
+      `GET /api/v1/admin/dialogue-corrections` (`test_admin_dialogue_corrections`,
+      `test_dialogue_correction_applies_on_reprocess`).
+- [x] Correction overlay survives reprocessing: ingest applies corrections keyed by dialogue
+      text hash to every revision of the work.
+- [x] `extract_scenes` — heuristic scene boundaries over chapter blocks
+      (`test_extract_scenes_after_dialogue_run`, `test_extract_scenes_max_blocks`);
+      recorded per chapter in `scenes` on ingest.
+- [x] `extract_summary` — first 3 sentences (≤400 chars), recorded per chapter in
+      `chapter_summaries` on ingest (`test_extract_summary_is_bounded_and_nonempty`,
+      `test_chapter_summary_endpoint`).
+- [x] Deterministic attribution retained; uncertainty states recorded; no auto-merge
+      (corrections are human-reviewed by design). Attribution-F1 measurement deferred
+      to the Phase 4 QC set (Phase 0 gates remain outstanding).
+
+## Phase 5 — Mastering, player, export
+
+Workstreams: export (M4B with chapter markers), player (sleep timer, bookmarks, speed,
+prefetch), accessibility, loudnorm. Partially in budget: all web player work above is
+implemented; the loudnorm two-pass master is pre-existing (`aab_audio.build_master`).
+
+Gate:
+
+- [x] M4B: `build_m4b` concatenates chapter masters (`aab_audio/m4b.py`) with ffmetadata chapter
+      entries; `test_m4b_export_end_to_end` renders + exports + downloads via the API.
+- [x] Queued at user_waiting (priority 15): `export.m4b` job kind, `GET /books/{id}/export/m4b`
+      status, media predicate extended to `exports/{work_id}.m4b`.
+- [x] Player (web): speed control (HTML playback rate + persisted `aab:rate`), sleep timer
+      (`aab:sleepUntil`, pauses at expiry), bookmarks: `POST/GET/DELETE /api/v1/library/bookmarks…`,
+      `aab_db.bookmarks` + `upsert_bookmark/list_bookmarks/get_bookmark/delete_bookmark`,
+      `test_bookmarks.py`.
+- [x] Prefetch (web): spec-05 §8 thresholds (55% or ≤2 min left) + adaptive buffer guard in
+      `PlayerApp.shouldPrefetch`; `nextChapter` starts from the prefetched manifest to skip the
+      render wait (passive best-effort via `api.renderStatus`).
+- [x] Accessibility: aria labels/roles (chapter rows, controls, live status, progressbar),
+      global `focus-visible` outlines, `lang="en"` on `<html>`, keyboard operable native controls.
+- [x] Mastering two-pass loudnorm: `aab_audio.build_master` (existing) + QC (Phase 4).
+
+## Phase 6 — Admin (partial)
+
+Admin plane v1 done; Phase 8 (Android) deferred.
+
+Gate:
+
+- [x] `GET /api/v1/admin/audit` — paged, filterable audit browse (actor, action, target_type,
+      target_id); every admin mutation appends an audit row in the same transaction.
+- [x] Budgets (Phase 6): `budgets` + `spend_records` tables;
+      `db.set_budget/get_budget/delete_budget/list_budgets/exceeds_budget/
+      record_spend/spend_total_ms`; admin `PUT/GET/DELETE /api/v1/admin/budgets`
+      (audited `budget.set`/`budget.delete`); the tts job hard-stops with `budget_exceeded`
+      when the book or global budget is spent; new-gen segment durations are recorded per book
+      (`test_book_budget_stops_render`, `test_spend_recording`, `test_budget_crud_and_audit`,
+      `test_audit_browse`).
+- [ ] Kill switch (three modes, spec 06-admin §7.3) — deferred.
+- [ ] Budget management UI on the admin plane — deferred.
+
+## Phase 7 — Cloning, OCR, multilingual (partial)
+
+Gate:
+
+- [x] Cloning off by default: `cloning_enabled` flag (off until set); the tts handler falls
+      back to the base voice preset for `source_type="clone"` profiles
+      (`test_cloning_off_by_default`).
+- [x] OCR off: scanned PDFs (no text layer) rejected at upload with a clear message naming
+      OCR as a Phase 7 feature (`test_scanned_pdf_is_rejected`).
+- [x] Multilingual stub: `voices.voice_for(..., language=...)` — language is part of the pick;
+      the handler passes the segment language when `multilingual_enabled` is set
+      (`test_voice_for_language_stub`, `test_multilingual_flag_renders`).
+- [ ] Real OCR (`OCRProvider`, WER target), series voice continuity, Android, full
+      multilingual voice bank — deferred.
 
 ## Specification — complete
 

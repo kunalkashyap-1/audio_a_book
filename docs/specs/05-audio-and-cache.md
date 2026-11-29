@@ -169,7 +169,7 @@ Rules:
 | Action | Segments invalidated |
 |---|---|
 | Change character X's voice profile | all segments where `spk = X` in that book (typically 4–15% of a chapter) |
-| Change narrator voice | all narration segments (~55–70%) |
+| Change base voice | all unattributed narration segments (~55–70%) |
 | Change one line's emotion | that line |
 | Change pronunciation of a name | all segments where `phon` changes |
 | Change model family | everything (new render set) |

@@ -37,7 +37,7 @@ Payload fields, each justified:
 | `text` (normalised hash) | Different words, different audio |
 | `phon` (after pronunciation lexicon) | "Read" vs "red" must not collide |
 | `lang` | BCP-47; en-GB and en-US differ |
-| `spk` | Character identity or `narrator` sentinel |
+| `spk` | Character identity or neutral base-voice sentinel |
 | `voice.src` + `voice.ref` (sha256) \| `preset_id` \| `design_hash` | The actual identity |
 | `voice.rev` | Explicit revision so a change is opt-in |
 | `model.id`, `model.ver`, `model.w` (weights sha256) | Different weights, different voice |
@@ -54,7 +54,7 @@ it is stored on the directive for human review and for possible future instructi
 
 Rationale: with continuous or free-text directives, cardinality is unbounded and every
 segment is a cache miss. With ~12 × 3 × 3 × 4 combinations, a book's segments collapse onto a
-small set of distinguishable performances, which is also closer to how a narrator actually
+small set of distinguishable performances, which is also closer to how a small cast actually
 works.
 
 ### 3. Audio artefacts are immutable

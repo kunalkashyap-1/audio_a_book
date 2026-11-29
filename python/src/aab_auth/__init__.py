@@ -1,7 +1,7 @@
 """Passwords, tokens and session secrets.
 
 Pure crypto/token logic: no SQL, no HTTP. ``aab_db`` owns the session rows; the API wires
-both together. Passwords use argon2id; access tokens are short-lived JWTs (HS256); refresh
+both together. Passwords use argon2id; access tokens are 24h JWTs (HS256); refresh
 tokens are opaque secrets stored only as SHA-256 digests.
 """
 
@@ -20,8 +20,12 @@ from aab_core import AabError
 
 _hasher = PasswordHasher()          # argon2id with library defaults
 
-ACCESS_TTL_MINUTES = 30
-REFRESH_TTL_DAYS = 30
+# Token lifetime. An access token is valid for 24 hours; a refresh token is valid for
+# 24 hours and is rotated on every refresh, which resets the 24h window. Token
+# expiration signs the caller out; only an explicit refresh before expiry keeps the
+# session alive. Nothing is usable while signed out.
+ACCESS_TTL_MINUTES = 1440          # 24 hours
+REFRESH_TTL_DAYS = 1               # 24 hours, rotated + extended on refresh
 
 
 class InvalidCredentials(AabError):

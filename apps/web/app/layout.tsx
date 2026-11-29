@@ -1,5 +1,6 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import { AuthProvider } from "@/lib/auth";
+import { RequireAuth } from "@/components/RequireAuth";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -8,11 +9,17 @@ export const metadata: Metadata = {
     "Multi-character audiobooks from public-domain texts, with a shared render cache.",
 };
 
+export const viewport: Viewport = {
+  themeColor: "#121212",
+  width: "device-width",
+  initialScale: 1,
+};
+
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
     <html lang="en">
-      <body className="min-h-screen">
-        <AuthProvider>{children}</AuthProvider>
+      <body className="min-h-screen bg-ink-950">
+        <AuthProvider><RequireAuth>{children}</RequireAuth></AuthProvider>
       </body>
     </html>
   );

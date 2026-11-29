@@ -1,0 +1,512 @@
+"""Phase 4: audio QC, voice factory, provider router, worker QC integration."""
+
+from __future__ import annotations
+
+import array
+import math
+from pathlib import Path
+
+import pytest
+import sqlalchemy as sa
+from fastapi.testclient import TestClient
+
+import aab_db as db
+from aab_core import Settings
+from aab_providers import AudioPart, ProviderError, ProviderUnavailable, TTSLine, Voice
+from aab_providers.fake import FakeProvider
+from aab_providers.kokoro import KokoroProvider
+from aab_providers.router import ProviderRouter, build_provider_chain
+from aab_tts.qc import qc_part, qc_roundtrip
+from aab_tts.voices import persona_candidates, pick_voice, voice_for
+from services.api.app import create_app
+
+SAMPLE = Path(__file__).parent / "fixtures" / "sample.txt"
+
+
+def _part(duration_s: float = 0.5, peak: float = 0.5) -> AudioPart:
+    sr = 24000
+    n = int(duration_s * sr)
+    samples = array.array("h", bytes(2 * n))
+    for i in range(n):
+        samples[i] = int(32767 * peak * math.sin(2 * math.pi * 440 * i / sr))
+    return AudioPart(line_id="s1", pcm=samples.tobytes(), sample_rate=sr,
+                     duration_ms=int(duration_s * 1000))
+
+
+# QC ---------------------------------------------------------------------
+
+def test_qc_passes_clean_tone() -> None:
+    assert qc_part(_part(0.5, 0.5)).passed
+
+
+def test_qc_fails_short_duration() -> None:
+    result = qc_part(_part(0.1))
+    assert not result.passed
+    assert any("duration" in note for note in result.notes)
+
+
+def test_qc_fails_clipping() -> None:
+    part = AudioPart(line_id="s1", pcm=array.array("h", [32767] * 2400).tobytes(),
+                     sample_rate=24000, duration_ms=100)
+    result = qc_part(part)
+    assert not result.passed
+    assert any("clipping" in note for note in result.notes)
+
+
+def test_qc_fails_silence() -> None:
+    part = AudioPart(line_id="s1", pcm=b"\x00\x00" * 24000,
+                     sample_rate=24000, duration_ms=1000)
+    result = qc_part(part)
+    assert not result.passed
+    assert any("silence" in note for note in result.notes)
+
+
+def test_qc_accepts_speech_with_natural_pauses() -> None:
+    """Near-zero *samples* are normal in speech; only RMS dead air should fail."""
+    sr = 24000
+    samples = array.array("h", bytes(2 * sr))
+    for i in range(sr):
+        # tone, pause, tone — 33% silent frames, but no dead-air failure
+        if sr // 3 <= i < 2 * sr // 3:
+            continue
+        samples[i] = int(32767 * 0.5 * math.sin(2 * math.pi * 220 * i / sr))
+    part = AudioPart(line_id="s1", pcm=samples.tobytes(), sample_rate=sr,
+                     duration_ms=1000)
+    assert qc_part(part).passed
+
+
+def test_qc_fails_long_silent_run() -> None:
+    sr = 24000
+    samples = array.array("h", bytes(2 * sr * 4))
+    for i in range(sr // 2):
+        samples[i] = int(32767 * 0.5 * math.sin(2 * math.pi * 220 * i / sr))
+    part = AudioPart(line_id="s1", pcm=samples.tobytes(), sample_rate=sr,
+                     duration_ms=4000)
+    result = qc_part(part)
+    assert not result.passed
+    assert any("silent run" in note for note in result.notes)
+
+
+def test_qc_roundtrip_without_whisper_passes() -> None:
+    assert qc_roundtrip(_part(), "some text").passed
+
+
+# Kokoro device selection -------------------------------------------------
+
+def test_settings_kokoro_device(monkeypatch) -> None:
+    monkeypatch.setenv("AAB_KOKORO_DEVICE", "GPU")
+    assert Settings.load().kokoro_device == "gpu"
+    monkeypatch.setenv("AAB_KOKORO_DEVICE", "cpu")
+    assert Settings.load().kokoro_device == "cpu"
+    monkeypatch.setenv("AAB_KOKORO_DEVICE", "bogus")
+    assert Settings.load().kokoro_device == "auto"
+
+
+class _FakeRuntime:
+    def __init__(self, available: list[str], fail: bool = False) -> None:
+        self.available = available
+        self.fail = fail
+        self.calls: list[list[str]] = []
+
+    def get_available_providers(self) -> list[str]:
+        return self.available
+
+    def InferenceSession(self, path, providers):
+        self.calls.append(providers)
+        if self.fail and providers[0] == "CUDAExecutionProvider":
+            raise RuntimeError("CUDA driver missing")
+        return object()
+
+
+def test_kokoro_auto_prefers_cuda_then_falls_back() -> None:
+    gpu = _FakeRuntime(["CUDAExecutionProvider", "CPUExecutionProvider"])
+    _, provider = KokoroProvider._session(gpu, Path("model.onnx"), "auto")
+    assert provider == "CUDAExecutionProvider"
+    assert gpu.calls == [["CUDAExecutionProvider"]]
+
+    failing = _FakeRuntime(["CUDAExecutionProvider", "CPUExecutionProvider"], fail=True)
+    _, provider = KokoroProvider._session(failing, Path("model.onnx"), "auto")
+    assert provider == "CPUExecutionProvider"
+    assert failing.calls == [["CUDAExecutionProvider"], ["CPUExecutionProvider"]]
+
+    cpu_only = _FakeRuntime(["CPUExecutionProvider"])
+    _, provider = KokoroProvider._session(cpu_only, Path("model.onnx"), "auto")
+    assert provider == "CPUExecutionProvider"
+
+
+def test_kokoro_cpu_and_gpu_force_device() -> None:
+    rt = _FakeRuntime(["CUDAExecutionProvider", "CPUExecutionProvider"])
+    _, provider = KokoroProvider._session(rt, Path("model.onnx"), "cpu")
+    assert provider == "CPUExecutionProvider"
+    _, provider = KokoroProvider._session(rt, Path("model.onnx"), "gpu")
+    assert provider == "CUDAExecutionProvider"
+
+    with pytest.raises(ProviderUnavailable, match="CUDAExecutionProvider"):
+        KokoroProvider._session(_FakeRuntime(["CPUExecutionProvider"]),
+                                Path("model.onnx"), "gpu")
+    with pytest.raises(ProviderUnavailable, match="CUDA driver missing"):
+        KokoroProvider._session(
+            _FakeRuntime(["CUDAExecutionProvider", "CPUExecutionProvider"], fail=True),
+            Path("model.onnx"), "gpu")
+    with pytest.raises(ProviderError, match="invalid AAB_KOKORO_DEVICE"):
+        KokoroProvider._session(rt, Path("model.onnx"), "tpu")
+
+
+# Voice factory -----------------------------------------------------------
+
+def test_voice_factory_is_deterministic() -> None:
+    persona = {"role": "base", "speed": 1.0}
+    provider = FakeProvider()
+    candidates = persona_candidates(persona, provider)
+    assert 1 <= len(candidates) <= 8
+    assert all(c.preset_id for c in candidates)
+    voice = voice_for(persona, provider, character_id="chr_1")
+    assert voice.preset_id
+    again = voice_for(persona, provider, character_id="chr_1")
+    assert again.preset_id == voice.preset_id
+    picked = pick_voice(persona, candidates, "chr_2")
+    assert picked.preset_id in {c.preset_id for c in candidates}
+    assert pick_voice(persona, candidates, "chr_2").preset_id == picked.preset_id
+
+
+def test_persona_voices_use_provider_traits_and_are_incremental(engine) -> None:
+    traits = {
+        "f_voice": {"gender": "f", "accent": "us", "age": "adult", "tags": ["warm"]},
+        "m_voice": {"gender": "m", "accent": "gb", "age": "adult", "tags": ["deep"]},
+        "n_voice": {"gender": "unknown", "accent": "us", "tags": ["neutral"]},
+    }
+    presets = ["base", "f_voice", "m_voice", "n_voice"]
+    with engine.begin() as conn:
+        work = db.create_work(conn, title="Cast", author=None, language="en",
+                              rights_basis="public_domain_us")
+        db.insert_characters(conn, work["id"], [
+            {"name": "Alice", "persona": {"gender_presentation": "f",
+                                          "gender_confidence": 0.9, "accent_hint": "us"}},
+            {"name": "Bob", "persona": {"gender_presentation": "m",
+                                        "gender_confidence": 0.9, "accent_hint": "gb"}},
+        ])
+        first = db.ensure_voices(conn, work["id"], "test-model", presets,
+                                 voice_traits=traits)
+        alice_id = next(c["id"] for c in db.list_characters(conn, work["id"])
+                        if c["canonical_name"] == "Alice")
+        bob_id = next(c["id"] for c in db.list_characters(conn, work["id"])
+                      if c["canonical_name"] == "Bob")
+
+        carol_rows = db.insert_characters(conn, work["id"], [
+            {"name": "Carol", "persona": {"gender_presentation": "f",
+                                          "gender_confidence": 0.9}},
+        ])
+        carol_id = carol_rows[0]["id"]
+        second = db.ensure_voices(conn, work["id"], "test-model", presets,
+                                  voice_traits=traits)
+        profiles = {p["character_id"]: p for p in db.list_voice_profiles(conn, work["id"])}
+
+    assert profiles[alice_id]["preset_id"] == "f_voice"
+    assert profiles[bob_id]["preset_id"] == "m_voice"
+    assert profiles[alice_id]["id"] == first[alice_id]["id"]
+    assert profiles[bob_id]["id"] == first[bob_id]["id"]
+    assert profiles[carol_id]["preset_id"] == "f_voice"
+    assert second[carol_id]["id"] == profiles[carol_id]["id"]
+
+
+def test_reingest_refreshes_cast_persona_and_voice(engine) -> None:
+    traits = {
+        "f_voice": {"gender": "f", "accent": "us", "age": "adult"},
+        "m_voice": {"gender": "m", "accent": "gb", "age": "adult"},
+        "n_voice": {"gender": "unknown", "accent": "us", "age": "adult"},
+    }
+    presets = ["base", "f_voice", "m_voice", "n_voice"]
+    with engine.begin() as conn:
+        work = db.create_work(conn, title="Refresh", author=None, language="en",
+                              rights_basis="public_domain_us")
+        rows = db.insert_characters(conn, work["id"], [{
+            "name": "Alice",
+            "persona": {"gender_presentation": "m", "gender_confidence": 0.9,
+                        "verified_by": "llm", "origin": "cast"},
+        }])
+        alice_id = rows[0]["id"]
+        first = db.ensure_voices(conn, work["id"], "test-model", presets,
+                                 voice_traits=traits)
+        db.insert_characters(conn, work["id"], [{
+            "name": "Alice",
+            "persona": {"gender_presentation": "f", "gender_confidence": 0.9,
+                        "verified_by": "llm", "origin": "cast"},
+        }])
+        second = db.ensure_voices(conn, work["id"], "test-model", presets,
+                                  voice_traits=traits)
+        row = conn.execute(
+            sa.select(db.voice_profiles).where(
+                db.voice_profiles.c.id == first[alice_id]["id"])
+        ).mappings().first()
+    assert first[alice_id]["preset_id"] == "m_voice"
+    assert second[alice_id]["preset_id"] == "f_voice"
+    assert second[alice_id]["revision"] == first[alice_id]["revision"] + 1
+    assert row["persona"]["gender_presentation"] == "f"
+
+
+def test_force_recast_reassigns_every_profile_for_the_new_engine(engine) -> None:
+    with engine.begin() as conn:
+        work = db.create_work(conn, title="Recast", author=None, language="en",
+                              rights_basis="public_domain_us")
+        rows = db.insert_characters(conn, work["id"], [{
+            "name": "Alice",
+            "persona": {"gender_presentation": "f", "gender_confidence": 0.9,
+                        "verified_by": "llm", "origin": "manual"},
+        }])
+        alice_id = rows[0]["id"]
+        first = db.ensure_voices(conn, work["id"], "kokoro-82m",
+                                 ["af_heart", "af_bella", "am_adam"])
+        alice_before = conn.execute(
+            sa.select(db.voice_profiles).where(
+                db.voice_profiles.c.character_id == alice_id)).mappings().first()
+        assert alice_before["preset_id"] == "af_bella"
+
+        second = db.ensure_voices(
+            conn, work["id"], "supertonic-3", ["M1", "M2", "M3", "F1", "F2"],
+            voice_traits={
+                "M1": {"gender": "m"}, "M2": {"gender": "m"}, "M3": {"gender": "m"},
+                "F1": {"gender": "f"}, "F2": {"gender": "f"},
+            },
+            force=True)
+        alice_after = conn.execute(
+            sa.select(db.voice_profiles).where(
+                db.voice_profiles.c.character_id == alice_id)).mappings().first()
+        base = conn.execute(sa.select(db.voice_profiles).where(
+            db.voice_profiles.c.work_id == work["id"],
+            db.voice_profiles.c.character_id.is_(None))).mappings().first()
+
+    # Even a manual/locked character is recast, and only from the new engine's bank.
+    assert alice_after["preset_id"] in {"F1", "F2"}
+    assert alice_after["model_family"] == "supertonic-3"
+    assert alice_after["revision"] == alice_before["revision"] + 1
+    assert base["preset_id"] == "M1"
+    assert base["model_family"] == "supertonic-3"
+    assert second[alice_id]["preset_id"] == alice_after["preset_id"]
+    assert first["base"]["id"] == base["id"]
+
+
+def test_stale_cast_profiles_are_pruned_and_reactivated(engine) -> None:
+    with engine.begin() as conn:
+        work = db.create_work(conn, title="Prune", author=None, language="en",
+                              rights_basis="public_domain_us")
+        rows = db.insert_characters(conn, work["id"], [{"name": "Alice"}, {"name": "God"}])
+        god_id = next(row["id"] for row in rows if row["name"] == "God")
+        db.ensure_voices(conn, work["id"], "test-model",
+                         ["base", "voice_a", "voice_b"])
+        assert db.prune_stale_cast(conn, work["id"], ["Alice"]) == 1
+        names = {row["canonical_name"] or "Base voice"
+                 for row in db.list_voice_profiles(conn, work["id"])}
+        assert names == {"Base voice", "Alice"}
+        reactivated = db.insert_characters(conn, work["id"], [{"name": "God"}])
+        assert reactivated[0]["id"] == god_id
+        db.ensure_voices(conn, work["id"], "test-model",
+                         ["base", "voice_a", "voice_b"])
+        names = {row["canonical_name"] or "Base voice"
+                 for row in db.list_voice_profiles(conn, work["id"])}
+        assert names == {"Base voice", "Alice", "God"}
+
+
+def test_base_preset_is_reserved_from_characters(engine) -> None:
+    traits = {
+        "base": {"gender": "unknown", "accent": "us", "tags": []},
+        "m_gb": {"gender": "m", "accent": "gb", "tags": ["warm"]},
+        "m_us": {"gender": "m", "accent": "us", "tags": ["warm"]},
+    }
+    presets = ["base", "m_gb", "m_us"]
+    with engine.begin() as conn:
+        work = db.create_work(conn, title="Reserve", author=None, language="en",
+                              rights_basis="public_domain_us")
+        db.insert_characters(conn, work["id"], [{
+            "name": "Bob",
+            "persona": {"gender_presentation": "m", "gender_confidence": 0.9,
+                        "accent_hint": "gb"},
+        }])
+        db.ensure_voices(conn, work["id"], "test-model", presets, voice_traits=traits)
+        profiles = db.list_voice_profiles(conn, work["id"])
+    base = next(p for p in profiles if p["character_id"] is None)
+    bob = next(p for p in profiles if p["character_id"] is not None)
+    assert base["preset_id"] == "base"
+    assert bob["preset_id"] != base["preset_id"]
+    assert bob["preset_id"].startswith("m_")
+
+
+def test_exhausted_bank_prefers_least_used_preset() -> None:
+    traits = {
+        "f_one": {"gender": "f", "accent": "us", "tags": []},
+        "f_two": {"gender": "f", "accent": "us", "tags": []},
+    }
+    persona = {"gender_presentation": "f", "gender_confidence": 0.9}
+    preset, reused = db.pick_voice_preset(
+        persona, ["f_one", "f_two"], "chr_1", traits, {"f_one": 5, "f_two": 1})
+    assert preset == "f_two"
+    assert reused is True
+
+
+def test_only_llm_gender_hard_blocks_opposite_voice() -> None:
+    trait = {"gender": "f", "accent": "us", "tags": []}
+    verified = {"gender_presentation": "m", "gender_confidence": 0.9,
+                "gender_source": "llm"}
+    assert db._preset_score(verified, trait, "chr_1", "f_voice") is None
+    # Deterministic text cues are a hint only — on dual-POV prose they are too noisy.
+    heuristic = {**verified, "gender_source": "heuristic"}
+    assert db._preset_score(heuristic, trait, "chr_1", "f_voice") is not None
+    low_confidence = {**verified, "gender_confidence": 0.4}
+    assert db._preset_score(low_confidence, trait, "chr_1", "f_voice") is not None
+    unknown = {"gender_presentation": "unknown", "gender_confidence": 0.9,
+               "gender_source": "llm"}
+    assert db._preset_score(unknown, trait, "chr_1", "f_voice") is not None
+
+
+def test_same_gender_voice_is_reused_before_an_opposite_voice() -> None:
+    traits = {
+        "f_taken": {"gender": "f", "accent": "us", "tags": []},
+        "m_free": {"gender": "m", "accent": "us", "tags": []},
+    }
+    persona = {"gender_presentation": "f", "gender_confidence": 0.9,
+               "gender_source": "llm"}
+    preset, reused = db.pick_voice_preset(
+        persona, ["f_taken", "m_free"], "chr_1", traits, {"f_taken": 4})
+    assert preset == "f_taken"
+    assert reused is True
+
+
+def test_persona_voices_fall_back_to_rotation_without_traits(engine) -> None:
+    traits = {}
+    presets = ["base", "voice_a", "voice_b"]
+    with engine.begin() as conn:
+        work = db.create_work(conn, title="Rotation", author=None, language="en",
+                              rights_basis="public_domain_us")
+        db.insert_characters(conn, work["id"], [
+            {"name": "Alice"}, {"name": "Bob"},
+        ])
+        db.ensure_voices(conn, work["id"], "test-model", presets, voice_traits=traits)
+        presets_by_name = {
+            row["canonical_name"]: row["preset_id"]
+            for row in db.list_voice_profiles(conn, work["id"])
+        }
+    assert len(set(presets_by_name.values())) == len(presets_by_name)
+
+
+# Provider router ---------------------------------------------------------
+
+def test_provider_chain_default_is_fake(settings) -> None:
+    chain = build_provider_chain(settings)
+    assert chain
+    assert chain[0].model_id == "fake-formant"
+
+
+def test_provider_chain_auto_prefers_kokoro_but_falls_back(monkeypatch, settings) -> None:
+    monkeypatch.setenv("AAB_PROVIDER_CHAIN", "auto")
+    chain = build_provider_chain(settings)
+    assert chain
+    assert chain[0].model_id in {"kokoro-82m", "fake-formant"}
+
+
+def test_provider_router_synthesize_and_health() -> None:
+    provider = ProviderRouter([FakeProvider()])
+    assert len(provider) == 1
+    assert provider.model_id == "fake-formant"
+    parts = provider.synthesize(
+        [TTSLine(line_id="s1", text="Hello world.", seed=1)],
+        Voice(preset_id="base_warm", revision=1))
+    assert len(parts) == 1
+    assert provider.health()[0]["model_id"] == "fake-formant"
+
+
+# Worker QC integration ---------------------------------------------------
+
+def test_worker_marks_qc_status(settings, engine) -> None:
+    from aab_jobs import drain
+    from services.worker.worker.main import HANDLERS
+
+    client = TestClient(create_app(settings))
+    r = client.post("/api/v1/books",
+                    files={"file": ("sample.txt", SAMPLE.read_bytes())})
+    assert r.status_code == 201
+    book_id = r.json()["book_id"]
+
+    drain(engine, settings.worker_id, HANDLERS, settings)
+    chapter_id = client.get(f"/api/v1/books/{book_id}").json()["chapters"][0]["id"]
+
+    r = client.post(f"/api/v1/chapters/{chapter_id}/audio")
+    assert r.status_code == 202
+    drain(engine, settings.worker_id, HANDLERS, settings)
+
+    manifest = client.get(f"/api/v1/chapters/{chapter_id}/audio").json()
+    assert manifest["complete"]
+    assert all(s["qc_status"] == "passed" for s in manifest["segments"])
+
+    with engine.connect() as conn:
+        rows = db.chapter_segments(conn, chapter_id)
+    assert rows and all(row["attribution_state"] for row in rows)
+
+
+# Phase 7: multilingual voice pick (stub), cloning off by default
+
+
+def test_voice_for_language_stub() -> None:
+    provider = FakeProvider()
+    base = voice_for({"role": "base"}, provider, character_id="chr_1")
+    spanish = voice_for({"role": "base"}, provider, character_id="chr_1",
+                        language="es")
+    assert base.preset_id and spanish.preset_id
+    # Deterministic: same (persona, character, language) picks the same voice.
+    assert voice_for({"role": "base"}, provider, character_id="chr_1",
+                     language="es").preset_id == spanish.preset_id
+    # Without a language, the historical pick is unchanged.
+    assert voice_for({"role": "base"}, provider, character_id="chr_1").preset_id == base.preset_id
+
+
+def test_multilingual_flag_renders(settings, engine) -> None:
+    from aab_jobs import drain
+    from services.worker.worker.main import HANDLERS
+
+    client = TestClient(create_app(settings))
+    r = client.post("/api/v1/books", files={"file": ("sample.txt", SAMPLE.read_bytes())})
+    assert r.status_code == 201
+    book_id = r.json()["book_id"]
+    drain(engine, settings.worker_id, HANDLERS, settings)
+    chapter_id = client.get(f"/api/v1/books/{book_id}").json()["chapters"][0]["id"]
+
+    with engine.begin() as conn:
+        db.set_flag(conn, key="multilingual_enabled", value=True)
+    r = client.post(f"/api/v1/chapters/{chapter_id}/audio")
+    assert r.status_code == 202
+    drain(engine, settings.worker_id, HANDLERS, settings)
+    manifest = client.get(f"/api/v1/chapters/{chapter_id}/audio").json()
+    assert manifest["complete"]
+
+
+def test_cloning_off_by_default(settings, engine) -> None:
+    from aab_jobs import drain
+    from services.worker.worker.main import HANDLERS
+
+    client = TestClient(create_app(settings))
+    r = client.post("/api/v1/books", files={"file": ("sample.txt", SAMPLE.read_bytes())})
+    assert r.status_code == 201
+    book_id = r.json()["book_id"]
+    drain(engine, settings.worker_id, HANDLERS, settings)
+    chapters = client.get(f"/api/v1/books/{book_id}").json()["chapters"]
+    assert len(chapters) >= 2
+
+    with engine.begin() as conn:
+        assert db.get_flag_value(conn, "cloning_enabled") is None  # off by default
+        profiles = db.list_voice_profiles(conn, book_id)
+        base_id = next(p["id"] for p in profiles if p["character_id"] is None)
+        conn.execute(sa.update(db.voice_profiles)
+                     .where(db.voice_profiles.c.id == base_id)
+                     .values(source_type="clone"))
+
+    # Off: a clone-sourced profile renders via the base voice fallback.
+    r = client.post(f"/api/v1/chapters/{chapters[0]['id']}/audio")
+    assert r.status_code == 202
+    drain(engine, settings.worker_id, HANDLERS, settings)
+    assert client.get(f"/api/v1/chapters/{chapters[0]['id']}/audio").json()["complete"]
+
+    # On: the clone profile is used (renders complete here too — the bank is shared).
+    with engine.begin() as conn:
+        db.set_flag(conn, key="cloning_enabled", value=True)
+    r = client.post(f"/api/v1/chapters/{chapters[1]['id']}/audio")
+    assert r.status_code == 202
+    drain(engine, settings.worker_id, HANDLERS, settings)
+    assert client.get(f"/api/v1/chapters/{chapters[1]['id']}/audio").json()["complete"]

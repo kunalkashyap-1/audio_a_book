@@ -1,20 +1,28 @@
 @import "tailwindcss";
 
-/* Palette mirrors the zero-build player in apps/web/index.html. */
+/* Spotify-style dark palette. `mint-*` is the accent (Spotify green); `ink-*` the
+   surfaces; `mist-*` the text. */
 @theme {
-  --color-ink-950: #0f1115;
-  --color-ink-900: #161a21;
-  --color-ink-850: #1b2029;
-  --color-ink-800: #252b35;
-  --color-ink-700: #323a47;
-  --color-mist-100: #e8eaed;
-  --color-mist-300: #c3c9d2;
-  --color-mist-400: #9aa3af;
-  --color-mint-300: #a5dbc3;
-  --color-mint-400: #7cc4a4;
-  --color-mint-900: #2d4a3f;
-  --color-gold-400: #e0b366;
-  --color-rose-400: #ee8888;
+  --color-ink-950: #121212;   /* app background */
+  --color-ink-900: #181818;   /* panel / sidebar */
+  --color-ink-850: #1f1f1f;
+  --color-ink-800: #282828;   /* hover */
+  --color-ink-700: #333333;
+  --color-mist-100: #ffffff;
+  --color-mist-300: #b3b3b3;
+  --color-mist-400: #a7a7a7;
+  --color-mist-500: #6a6a6a;
+  --color-mint-300: #1ed760;   /* accent hover */
+  --color-mint-400: #1db954;   /* accent */
+  --color-mint-900: #0f4f24;   /* accent muted */
+  --color-gold-400: #ffc862;
+  --color-rose-400: #f15e6c;
+  --color-amber-400: #ffa42b;
+  --color-amber-200: #ffd58a;
+
+  /* Fluid type scale — sizes breathe with the viewport like Spotify's. */
+  --text-hero: clamp(1.5rem, 1.1rem + 1.6vw, 2.25rem);
+  --text-title: clamp(1.05rem, 0.95rem + 0.4vw, 1.25rem);
 }
 
 @layer base {
@@ -22,25 +30,56 @@
     color-scheme: dark;
   }
 
+  *:focus-visible {
+    outline: 2px solid var(--color-mint-300);
+    outline-offset: 2px;
+  }
+
   body {
     @apply bg-ink-950 text-mist-100 antialiased;
     font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+    -webkit-tap-highlight-color: transparent;
   }
 
   ::selection {
     background: var(--color-mint-900);
   }
+
+  /* Respect the device safe areas (notched phones) for the fixed player. */
+  .safe-bottom {
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
+  /* Ambient hero tint: --hero-hue is set per book/track; falls back to mint. */
+  .hero-tint {
+    background:
+      radial-gradient(
+        60% 50% at 15% -5%,
+        hsl(var(--hero-hue, 142) 55% 32% / 0.35),
+        transparent 70%
+      ),
+      radial-gradient(
+        45% 40% at 85% 0%,
+        hsl(calc(var(--hero-hue, 142) + 40) 50% 28% / 0.22),
+        transparent 70%
+      );
+  }
 }
 
 @layer components {
   .panel {
-    @apply rounded-xl border border-ink-800 bg-ink-900;
+    @apply rounded-xl border border-ink-800/60 bg-ink-900;
+  }
+
+  /* Spotify "elevated" card */
+  .card {
+    @apply rounded-lg bg-ink-850 transition-colors hover:bg-ink-800;
   }
 
   .btn {
-    @apply inline-flex items-center justify-center gap-2 rounded-lg bg-mint-400 px-3.5 py-2
-           text-sm font-semibold text-ink-950 transition-colors hover:bg-mint-300
-           disabled:cursor-not-allowed disabled:opacity-50;
+    @apply inline-flex items-center justify-center gap-2 rounded-full bg-mint-400 px-5 py-2.5
+           text-sm font-bold text-ink-950 transition-transform hover:scale-105 hover:bg-mint-300
+           active:scale-95 disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:scale-100;
   }
 
   .btn-ghost {
@@ -49,7 +88,9 @@
            hover:bg-ink-800 disabled:cursor-not-allowed disabled:opacity-50;
   }
 
-  .field {
+  .field,
+  /* `.input` is used throughout the admin page; keep it identical to `.field`. */
+  .input {
     @apply w-full rounded-lg border border-ink-800 bg-ink-950 px-3 py-2 text-sm text-mist-100
            outline-none placeholder:text-mist-400 focus:border-mint-900;
   }
@@ -68,6 +109,10 @@
     @apply bg-ink-700 text-mist-400;
   }
 
+  .badge-gold {
+    @apply bg-gold-400/15 text-gold-400;
+  }
+
   .link {
     @apply text-mint-400 underline-offset-4 hover:text-mint-300 hover:underline;
   }
@@ -76,4 +121,60 @@
     width: 100%;
     filter: invert(0.92) hue-rotate(180deg);
   }
+
+  /* Generative cover tile — gradient + initial, sized by the caller. */
+  .cover-tile {
+    @apply relative grid shrink-0 place-items-center overflow-hidden rounded-md
+           font-bold text-white shadow-md;
+    text-shadow: 0 1px 4px rgb(0 0 0 / 0.45);
+  }
+
+  /* Horizontal shelf rail (mobile catalogue). */
+  .rail {
+    @apply flex gap-3 overflow-x-auto overscroll-x-contain;
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+  }
+  .rail::-webkit-scrollbar { display: none; }
+
+  .no-scrollbar {
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+  }
+  .no-scrollbar::-webkit-scrollbar { display: none; }
+
+  /* Spotify-style thin seek bar with a hover-grow thumb. */
+  input[type="range"].seek {
+    @apply h-1 w-full cursor-pointer appearance-none rounded-full bg-ink-700 accent-mint-400;
+  }
+  input[type="range"].seek::-webkit-slider-thumb {
+    @apply h-3 w-3 appearance-none rounded-full bg-white transition-transform;
+  }
+  input[type="range"].seek:hover::-webkit-slider-thumb,
+  input[type="range"].seek:active::-webkit-slider-thumb {
+    transform: scale(1.35);
+  }
+  input[type="range"].seek::-moz-range-thumb {
+    @apply h-3 w-3 rounded-full border-0 bg-white transition-transform;
+  }
+  input[type="range"].seek:hover::-moz-range-thumb,
+  input[type="range"].seek:active::-moz-range-thumb {
+    transform: scale(1.35);
+  }
+
+  /* Pulsing "now rendering/playing" dot. */
+  .pulse-dot {
+    @apply inline-block h-1.5 w-1.5 rounded-full bg-mint-400;
+    animation: pulse-dot 1.6s ease-in-out infinite;
+  }
+  @keyframes pulse-dot {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.35; }
+  }
+
+  /* Scrollbars like Spotify */
+  ::-webkit-scrollbar { width: 12px; height: 12px; }
+  ::-webkit-scrollbar-thumb { background: #5a5a5a; border: 3px solid transparent; border-radius: 8px; background-clip: content-box; }
+  ::-webkit-scrollbar-thumb:hover { background: #a7a7a7; background-clip: content-box; }
+  ::-webkit-scrollbar-track { background: transparent; }
 }

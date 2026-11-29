@@ -7,18 +7,24 @@ opaque and stored only as SHA-256 digests, rotated on every refresh.
 
 from __future__ import annotations
 
+import logging
 import re
+import threading
+import time
+from collections import defaultdict, deque
 
 from sqlalchemy import Engine
 
 import aab_auth
 import aab_db as db
-from aab_core import InvalidInput, Settings, utcnow
+from aab_core import InvalidInput, Settings, TooManyRequests, utcnow
 from aab_auth import (
     ACCESS_TTL_MINUTES, AuthDisabled, InvalidCredentials, REFRESH_TTL_DAYS,
     create_access_token, create_refresh_token, expiry_from_now, hash_password,
     token_sha256, verify_password,
 )
+
+log = logging.getLogger("aab.auth")
 
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
@@ -26,6 +32,53 @@ EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 def _guard(settings: Settings) -> None:
     if not settings.jwt_secret:
         raise AuthDisabled("set AAB_JWT_SECRET to enable accounts")
+
+
+class LoginGuard:
+    """Sliding-window lockout for repeated failed logins, in memory per key.
+
+    Login routes check ``retry_after`` before verifying the password and call
+    ``record`` on the invalid path.
+    """
+
+    def __init__(self, max_attempts: int, window_s: float, lockout_s: float) -> None:
+        self.max_attempts = max_attempts
+        self.window_s = window_s
+        self.lockout_s = lockout_s
+        self._failures: dict[str, deque[float]] = defaultdict(deque)
+        self._lock = threading.Lock()
+
+    def _prune(self, key: str) -> deque[float]:
+        cutoff = time.monotonic() - self.window_s
+        failures = self._failures[key]
+        while failures and failures[0] <= cutoff:
+            failures.popleft()
+        return failures
+
+    def retry_after(self, key: str) -> float:
+        if self.max_attempts <= 0:
+            return 0.0
+        with self._lock:
+            failures = self._prune(key)
+            if not failures or len(failures) < self.max_attempts:
+                return 0.0
+            return max(0.0, self.lockout_s - (time.monotonic() - failures[-1]))
+
+    def record(self, key: str) -> None:
+        if self.max_attempts <= 0:
+            return
+        with self._lock:
+            self._prune(key)
+            self._failures[key].append(time.monotonic())
+
+    def clear(self, key: str) -> None:
+        with self._lock:
+            self._failures.pop(key, None)
+
+
+_login_guard = LoginGuard(
+    max_attempts=5, window_s=600.0, lockout_s=900.0,
+)
 
 
 def _validate_email(email: str) -> str:
@@ -61,24 +114,41 @@ def _tokens(settings: Settings, conn, user: dict) -> dict:
 def register(settings: Settings, engine: Engine, *, email: str, password: str) -> dict:
     _guard(settings)
     email = _validate_email(email)
-    if len(password) < 8:
-        raise InvalidInput("password must be at least 8 characters")
+    if len(password) < settings.min_password_length:
+        raise InvalidInput(
+            f"password must be at least {settings.min_password_length} characters")
     with engine.begin() as conn:
         first = db.count_users(conn) == 0
         user = db.create_user(conn, email=email, password_hash=hash_password(password),
                               role="admin" if first else "user")
-        return _tokens(settings, conn, user)
+        tokens = _tokens(settings, conn, user)
+        db.record_audit(conn, actor=email, action="user.register",
+                        target_type="user", target_id=user["id"])
+    return tokens
 
 
-def login(settings: Settings, engine: Engine, *, email: str, password: str) -> dict:
+def login(settings: Settings, engine: Engine, *, email: str, password: str,
+          client_ip: str | None = None) -> dict:
     _guard(settings)
     email = _validate_email(email)
+    key = f"login:{email}"
+    retry_after = _login_guard.retry_after(key)
+    if retry_after > 0:
+        log.warning("auth.login.locked", extra={"email": email, "ip": client_ip,
+                                                "retry_after": round(retry_after, 1)})
+        raise TooManyRequests("too many failed login attempts; try again later")
     with engine.connect() as conn:
         user = db.get_user_by_email(conn, email)
     if not user or not verify_password(user["password_hash"], password):
+        _login_guard.record(key)
+        log.warning("auth.login.failed", extra={"email": email, "ip": client_ip})
         raise InvalidCredentials("email or password is incorrect")
+    _login_guard.clear(key)
     with engine.begin() as conn:
-        return _tokens(settings, conn, user)
+        tokens = _tokens(settings, conn, user)
+        db.record_audit(conn, actor=email, action="user.login",
+                        target_type="user", target_id=user["id"])
+    return tokens
 
 
 def refresh(settings: Settings, engine: Engine, *, refresh_token: str | None) -> dict:
@@ -95,6 +165,8 @@ def refresh(settings: Settings, engine: Engine, *, refresh_token: str | None) ->
         new_refresh, new_digest = create_refresh_token()
         db.rotate_session(conn, session["id"], token_hash=new_digest,
                           expires_at=expiry_from_now())
+        db.record_audit(conn, actor=user["email"], action="user.refresh",
+                        target_type="user", target_id=user["id"])
     return {
         "access_token": _access(settings, user),
         "token_type": "bearer",
@@ -112,6 +184,9 @@ def logout(settings: Settings, engine: Engine, *, refresh_token: str | None) -> 
         session = db.get_session_by_hash(conn, token_sha256(refresh_token))
         if session:
             db.revoke_session(conn, session["id"])
+            db.record_audit(conn, actor=f"user:{session['user_id']}",
+                            action="user.logout", target_type="user",
+                            target_id=session["user_id"])
 
 
 def me(engine: Engine, user_id: str) -> dict:

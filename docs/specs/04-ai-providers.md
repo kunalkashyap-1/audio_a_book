@@ -414,7 +414,7 @@ quality gain nobody has measured.
 |---|---|---|---|---|---|---|
 | Qwen3-TTS 1.7B Base | Apache-2.0 | 3 s reference | 10 | ref + params | reference-quality | **Primary server model** |
 | Qwen3-TTS 0.6B Base | Apache-2.0 | 3 s reference | 10 | ref + params | slightly lower | bulk/curation, previews |
-| Qwen3-TTS CustomVoice | Apache-2.0 | 9 presets | 10 | preset + instruct | good | narrator auditions |
+| Qwen3-TTS CustomVoice | Apache-2.0 | 9 presets | 10 | preset + instruct | good | base-voice auditions |
 | Qwen3-TTS VoiceDesign | Apache-2.0 | text → voice | 10 | prompt | variable | **voice factory only** |
 | Kokoro-82M | Apache-2.0 | none | en (+limited) | preset | good for size | on-device, cheap fallback |
 | Chatterbox | MIT | yes | en-first | ref | good | alternate |

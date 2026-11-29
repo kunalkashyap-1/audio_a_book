@@ -490,8 +490,8 @@ flowchart LR
   WRITE --> STATUS["revision + work → ready"]
 ```
 
-Each narrator and character gets a distinct preset in `voice_profiles`; the character id is
-never part of a render key.
+Each character gets a distinct preset in `voice_profiles`, and the base profile supplies
+unattributed text; the character id is never part of a render key.
 
 ## 16. TTS render handler flow
 
@@ -523,7 +523,7 @@ synthesise the same key twice; expired claims are stolen on the next attempt.
 flowchart TD
   A["two books contain the same line"] --> B{"same text · phonemes · language · voice · model · performance · policy?"}
   B -- yes --> C["same rk1 key<br/>existing_render_keys hit<br/>0 new renders"]
-  B -- "no: voice profile revision changed" --> D["only that character's keys change<br/>other characters and narrator still cached"]
+  B -- "no: voice profile revision changed" --> D["only that character's keys change<br/>other characters and the base voice still cached"]
   B -- "no: model family / weights changed" --> E["new render set<br/>new keys under the new model identity"]
   C --> F["audio_renders row reused across books<br/>shareable flag from the work"]
   D --> G["new render set for the work; old audio remains immutable"]

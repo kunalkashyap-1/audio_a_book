@@ -28,7 +28,7 @@ first 60 seconds. Cannot be asked to configure anything.
 sounds different in book two. This persona is the reason the series identity registry exists,
 and the reason voice profiles attach to series characters rather than to books.
 
-**Self-publisher.** Uploads a manuscript, wants a proof-listen before hiring a human narrator.
+**Self-publisher.** Uploads a manuscript, wants a proof-listen before hiring a human reader.
 Cares about cast control and per-chapter re-rendering more than about voice cloning.
 
 **Curator (internal).** Approves catalogue imports, resolves uncertain attributions, merges
@@ -111,7 +111,7 @@ Priority: **M** must (MVP), **S** should (Phase 6–7), **C** could (later), **W
 ### Voice
 | ID | Requirement | P |
 |---|---|---|
-| V-1 | Narrator plus character voices from a system library | M |
+| V-1 | Base voice plus character voices from a system library | M |
 | V-2 | Per-character preview | M |
 | V-3 | Per-character lock and swap | M |
 | V-4 | Swap re-renders only that character's segments | M |
@@ -156,7 +156,7 @@ Priority: **M** must (MVP), **S** should (Phase 6–7), **C** could (later), **W
 ## 7. MVP boundary
 
 **In:** catalogue (Gutenberg + Standard Ebooks), uploads in five formats, BookBrain v1,
-chapter-scoped story analysis, narrator + 6–12 character voices, per-chapter audio with
+chapter-scoped story analysis, base voice + 6–12 character voices, per-chapter audio with
 segment checkpoints, shared cache, web app, minimal admin, English, one region.
 
 **Out:** Android, voice cloning, OCR, multilingual UI, payments, social, SFX/music,

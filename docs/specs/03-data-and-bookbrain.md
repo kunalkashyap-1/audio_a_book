@@ -281,7 +281,7 @@ create table shared.narration_segments (
   text_hash       bytea not null,
   phon_hash       bytea,                          -- after pronunciation lexicon
   language        text not null,                  -- BCP-47
-  speaker_kind    text not null check (speaker_kind in ('narrator','character')),
+  speaker_kind    text not null check (speaker_kind in ('unattributed','character')),
   character_id    text references shared.characters,
   dialogue_segment_id text references shared.dialogue_segments,
   char_count      int not null,
@@ -797,7 +797,7 @@ Abridged shapes:
     "job_ids": ["job_01JBA0C9"],
     "providers": [{"id": "modal", "model": "qwen3-tts-1.7b-base",
                    "weights_sha256": "9f86d0"}],
-    "voice_profile_ids": ["vp_01JB9Q2M", "vp_narrator_sys"],
+    "voice_profile_ids": ["vp_01JB9Q2M", "vp_base_sys"],
     "pipeline_version": "tts-0.4.2",
     "generated_at": "2026-11-17T10:41:00Z",
     "generated_by": "system",

@@ -1,0 +1,10 @@
+# Open Audio Book backup — daily at 02:00, persistent across reboots.
+[Unit]
+Description=Daily Open Audio Book backup
+
+[Timer]
+OnCalendar=02:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

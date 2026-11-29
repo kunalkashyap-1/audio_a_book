@@ -11,7 +11,7 @@ import json
 from sqlalchemy import Engine, text
 
 import aab_db as db
-from aab_core import AabError, NotFound, Settings
+from aab_core import AabError, Conflict, NotFound, Settings
 from aab_providers import TTSProvider
 from aab_tts import POLICY_VERSION
 
@@ -23,9 +23,25 @@ def chapter_work(engine: Engine, chapter_id: str) -> dict:
         return dict(db.work_for_chapter(conn, chapter_id))
 
 
-def request_render(engine: Engine, provider: TTSProvider, chapter_id: str) -> dict:
+def request_render(engine: Engine, provider: TTSProvider, chapter_id: str, *,
+                   force: bool = False, reason: str | None = None,
+                   actor: str = "system") -> dict:
+    """Queue a chapter render, optionally only when its voices actually changed.
+
+    ``force`` is a voice-staleness check, not a blind rebuild: when the render set's
+    stored voice hash already matches the chapter's current assignments, the ready audio
+    is returned and no job is created. A changed speaker, a re-picked voice or a new
+    profile revision starts a new generation.
+    """
     with engine.connect() as conn:
         chapter = db.get_chapter(conn, chapter_id)
+        # Chapters stream in before their body is parsed. Rendering one without
+        # narration segments would fail in the worker; answer clearly instead.
+        if db.chapter_segment_count(conn, chapter_id) == 0:
+            revision = db.get_revision(conn, chapter["revision_id"])
+            if revision["status"] not in {"ready", "failed"}:
+                raise Conflict("chapter is still being processed")
+            raise Conflict("chapter has no narration segments")
         render_set = db.active_render_set(conn, chapter_id)
         live_job = None
         if render_set and render_set["job_id"]:
@@ -33,17 +49,65 @@ def request_render(engine: Engine, provider: TTSProvider, chapter_id: str) -> di
                 live_job = db.get_job(conn, render_set["job_id"])
             except AabError:
                 live_job = None
+        current_hash = db.current_voice_hash(conn, chapter_id)
 
     if render_set:
-        if render_set["status"] in {"ready", "ready_with_gaps"}:
+        ready = render_set["status"] in {"ready", "ready_with_gaps"}
+        if ready and not force:
             return {
                 "job_id": render_set["job_id"], "status": render_set["status"],
                 "progress": render_set["progress"], "total": render_set["total"],
+                "render_generation": render_set.get("render_generation", 1),
+                "forced": False,
+            }
+        if force and ready and render_set.get("voice_hash") == current_hash:
+            return {
+                "job_id": render_set["job_id"], "status": render_set["status"],
+                "progress": render_set["progress"], "total": render_set["total"],
+                "render_generation": render_set.get("render_generation", 1),
+                "forced": False,
             }
         if live_job and live_job["state"] in {"queued", "running"}:
             return {
                 "job_id": live_job["id"], "status": "rendering",
                 "progress": render_set["progress"], "total": render_set["total"],
+                "render_generation": render_set.get("render_generation", 1),
+                "forced": False,
+            }
+        if force and ready:
+            # Voices changed: start a new generation. The old master and manifest
+            # stay in place until the worker atomically publishes the replacement.
+            with engine.begin() as conn:
+                generation = db.begin_forced_render(conn, render_set["id"])
+                if generation is None:
+                    live = (db.get_job(conn, render_set["job_id"])
+                            if render_set["job_id"] else None)
+                    return {
+                        "job_id": live["id"] if live else render_set["job_id"],
+                        "status": "rendering" if live else "queued",
+                        "progress": render_set["progress"], "total": render_set["total"],
+                        "render_generation": render_set.get("render_generation", 1),
+                        "forced": False,
+                    }
+                job_id, _created = db.enqueue(
+                    conn, kind="tts.chapter", target_type="render_set",
+                    target_id=render_set["id"], priority=10,
+                    idempotency_key=f"tts:{render_set['id']}:{generation}", total=0,
+                )
+                conn.execute(text("UPDATE render_sets SET job_id = :j WHERE id = :r"),
+                             {"j": job_id, "r": render_set["id"]})
+                db.record_audit(
+                    conn, actor=actor, action="chapter.rerender",
+                    target_type="chapter", target_id=chapter_id,
+                    before={"render_generation": render_set.get("render_generation", 1),
+                            "voice_hash": render_set.get("voice_hash")},
+                    after={"render_generation": generation,
+                           "voice_hash": current_hash},
+                    reason=reason or "voice assignment changed")
+            return {
+                "job_id": job_id, "status": "queued", "progress": 0,
+                "total": render_set["total"], "render_generation": generation,
+                "forced": True,
             }
         # A failed or dead job falls through and is requeued by enqueue().
 
@@ -55,11 +119,14 @@ def request_render(engine: Engine, provider: TTSProvider, chapter_id: str) -> di
         job_id, _created = db.enqueue(
             conn, kind="tts.chapter", target_type="render_set",
             target_id=render_set["id"], priority=10,
-            idempotency_key=f"tts:{render_set['id']}", total=0,
+            idempotency_key=f"tts:{render_set['id']}:"
+                            f"{render_set.get('render_generation', 1)}", total=0,
         )
         conn.execute(text("UPDATE render_sets SET job_id = :j WHERE id = :r"),
                      {"j": job_id, "r": render_set["id"]})
-    return {"job_id": job_id, "status": "queued"}
+    return {"job_id": job_id, "status": "queued",
+            "render_generation": render_set.get("render_generation", 1),
+            "forced": False}
 
 
 def render_status(settings: Settings, engine: Engine, chapter_id: str) -> tuple[int, dict]:
@@ -72,6 +139,8 @@ def render_status(settings: Settings, engine: Engine, chapter_id: str) -> tuple[
             "progress": render_set["progress"] if render_set else 0,
             "total": render_set["total"] if render_set else 0,
             "job_id": render_set["job_id"] if render_set else None,
+            "render_generation": (render_set.get("render_generation", 1)
+                                  if render_set else None),
         }
     manifest_file = settings.media_dir / render_set["manifest_path"]
     if not manifest_file.exists():
@@ -81,8 +150,15 @@ def render_status(settings: Settings, engine: Engine, chapter_id: str) -> tuple[
 
 def generate_book(engine: Engine, provider: TTSProvider, book_id: str) -> dict:
     with engine.connect() as conn:
-        chapters = db.list_chapters(conn, book_id)
         db.get_work(conn, book_id)
+        # Queue only chapters whose body has been ingested; a book may still be
+        # streaming in. The client can call again for the rest, and generate is
+        # idempotent, so nothing is queued twice.
+        revision = db.latest_revision(conn, book_id)
+        chapters = (db.list_chapters_for_revision(conn, revision["id"])
+                    if revision else [])
+        counts = db.chapter_segment_counts(conn, revision["id"]) if revision else {}
+    chapters = [chapter for chapter in chapters if counts.get(chapter["id"], 0) > 0]
     queued = 0
     for chapter in chapters:
         with engine.begin() as conn:
@@ -90,10 +166,13 @@ def generate_book(engine: Engine, provider: TTSProvider, book_id: str) -> dict:
                 conn, chapter_id=chapter["id"], revision_id=chapter["revision_id"],
                 policy_version=POLICY_VERSION, model_family=provider.model_id,
             )
+            if render_set["status"] in {"ready", "ready_with_gaps"}:
+                continue
             job_id, created = db.enqueue(
                 conn, kind="tts.chapter", target_type="render_set",
                 target_id=render_set["id"], priority=50,
-                idempotency_key=f"tts:{render_set['id']}",
+                idempotency_key=f"tts:{render_set['id']}:"
+                                f"{render_set.get('render_generation', 1)}",
             )
             conn.execute(text("UPDATE render_sets SET job_id = :j WHERE id = :r"),
                          {"j": job_id, "r": render_set["id"]})

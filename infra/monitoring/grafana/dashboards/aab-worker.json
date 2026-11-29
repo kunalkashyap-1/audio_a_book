@@ -1,0 +1,38 @@
+{
+  "uid": "aab-worker",
+  "title": "Open Audio Book — Worker",
+  "description": "Worker loop health and job throughput.",
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "15s",
+  "time": { "from": "now-6h", "to": "now" },
+  "panels": [
+    {
+      "id": 1, "type": "timeseries", "title": "Worker ticks per second",
+      "gridPos": { "h": 8, "w": 6, "x": 0, "y": 0 },
+      "targets": [{ "expr": "rate(aab_worker_ticks_total[1m])", "refId": "A" }]
+    },
+    {
+      "id": 2, "type": "timeseries", "title": "Worker loop errors (per 5m)",
+      "gridPos": { "h": 8, "w": 6, "x": 6, "y": 0 },
+      "targets": [{ "expr": "sum(rate(aab_worker_loop_errors_total[5m]))", "refId": "A" }]
+    },
+    {
+      "id": 3, "type": "timeseries", "title": "Jobs handled by kind (per 5m)",
+      "gridPos": { "h": 8, "w": 6, "x": 0, "y": 8 },
+      "targets": [{ "expr": "sum by (kind) (rate(aab_worker_jobs_handled_total[5m]))", "legendFormat": "{{kind}}", "refId": "A" }]
+    },
+    {
+      "id": 4, "type": "timeseries", "title": "Jobs by state",
+      "gridPos": { "h": 8, "w": 6, "x": 6, "y": 8 },
+      "targets": [{ "expr": "aab_jobs_by_state", "legendFormat": "{{state}}", "refId": "A" }]
+    },
+    {
+      "id": 5, "type": "stat", "title": "Media bytes",
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 16 },
+      "options": { "colorMode": "value", "graphMode": "none" },
+      "targets": [{ "expr": "aab_media_bytes", "refId": "A" }]
+    }
+  ]
+}

@@ -41,6 +41,8 @@ editions = sa.Table(
     sa.Column("source", sa.String(40), nullable=False, server_default="upload"),
     sa.Column("external_id", sa.String(120)),
     sa.Column("language", sa.String(12), nullable=False, server_default="en"),
+    sa.Column("rights_basis", sa.String(40), nullable=False, server_default="unknown"),
+    sa.Column("territories", sa.JSON),
 )
 
 revisions = sa.Table(
@@ -50,6 +52,7 @@ revisions = sa.Table(
     sa.Column("edition_id", sa.String(40), sa.ForeignKey("editions.id")),
     sa.Column("source_path", sa.String(500), nullable=False),
     sa.Column("text_sha256", sa.String(64)),
+    sa.Column("minhash_sig", sa.JSON),
     sa.Column("parser_version", sa.String(40), nullable=False, server_default="ingest-0.1"),
     sa.Column("language", sa.String(12), nullable=False, server_default="en"),
     sa.Column("word_count", sa.Integer, nullable=False, server_default="0"),
@@ -67,6 +70,12 @@ chapters = sa.Table(
     sa.Column("char_start", sa.Integer, nullable=False, server_default="0"),
     sa.Column("char_end", sa.Integer, nullable=False, server_default="0"),
     sa.Column("word_count", sa.Integer, nullable=False, server_default="0"),
+    sa.Column("confidence", sa.Float, nullable=False, server_default="0.5"),
+    # Document-derived structure hints. ``pov_label`` groups chapters that share a POV
+    # marker ("The Hunter", "Addie"); ``structure_source`` records how it was found.
+    sa.Column("pov_label", sa.String(200)),
+    sa.Column("part", sa.String(200)),
+    sa.Column("structure_source", sa.String(40)),
     sa.UniqueConstraint("revision_id", "ordinal", name="uq_chapter_ordinal"),
 )
 
@@ -90,6 +99,10 @@ characters = sa.Table(
     sa.Column("description", sa.Text),
     sa.Column("confidence", sa.Float, nullable=False, server_default="0"),
     sa.Column("status", sa.String(20), nullable=False, server_default="auto"),
+    sa.Column("aliases", sa.JSON),
+    sa.Column("evidence", sa.JSON),
+    # Verified voice-casting metadata, snapshotted into voice_profiles.persona at render.
+    sa.Column("persona", sa.JSON, nullable=False, server_default="{}"),
     sa.UniqueConstraint("work_id", "canonical_name", name="uq_character_name"),
 )
 
@@ -125,7 +138,32 @@ narration_segments = sa.Table(
     sa.Column("character_id", sa.String(40), sa.ForeignKey("characters.id")),
     sa.Column("char_count", sa.Integer, nullable=False, server_default="0"),
     sa.Column("gap_after_ms", sa.Integer, nullable=False, server_default="120"),
+    sa.Column("attribution_state", sa.String(20), nullable=True),
+    # Where the current speaker came from: manual correction, the LLM chapter pass, the
+    # deterministic ingest rules, or nothing. Lets a re-run override guesses without
+    # touching operator corrections.
+    sa.Column("attribution_source", sa.String(20), nullable=True),
     sa.UniqueConstraint("chapter_id", "ordinal", name="uq_segment_ordinal"),
+)
+
+# One cache/diagnostics row per chapter attribution pass. The assignments themselves live
+# on narration_segments; this table says whether the pass that produced them is still valid.
+chapter_attributions = sa.Table(
+    "chapter_attributions", metadata,
+    sa.Column("chapter_id", sa.String(40), sa.ForeignKey("chapters.id"), primary_key=True),
+    sa.Column("content_hash", sa.String(64), nullable=False),
+    sa.Column("cast_hash", sa.String(64), nullable=False),
+    sa.Column("prompt_version", sa.String(40), nullable=False),
+    sa.Column("route_stamp", sa.String(80), nullable=False),
+    sa.Column("provider_id", sa.String(40)),
+    sa.Column("model", sa.String(200)),
+    sa.Column("context_window", sa.Integer),
+    sa.Column("status", sa.String(20), nullable=False),
+    sa.Column("segments_total", sa.Integer, nullable=False, server_default="0"),
+    sa.Column("segments_attributed", sa.Integer, nullable=False, server_default="0"),
+    sa.Column("windows", sa.Integer, nullable=False, server_default="0"),
+    sa.Column("error", sa.Text),
+    sa.Column("updated_at", sa.DateTime, nullable=False),
 )
 
 performance_directives = sa.Table(
@@ -156,6 +194,12 @@ render_sets = sa.Table(
     sa.Column("job_id", sa.String(40)),
     sa.Column("master_path", sa.String(500)),
     sa.Column("manifest_path", sa.String(500)),
+    # A forced re-render keeps the same render set (the audio cache is shared) but needs a
+    # fresh job idempotency key and a fresh master URL. The generation is that epoch.
+    sa.Column("render_generation", sa.Integer, nullable=False, server_default="1"),
+    # Identity of the voice assignments used for the current master. When the selected
+    # profile or its revision changes, the API queues a new generation on request.
+    sa.Column("voice_hash", sa.String(64)),
     sa.Column("created_at", sa.DateTime, nullable=False),
     sa.UniqueConstraint("chapter_id", "policy_version", "model_family", name="uq_render_set"),
 )
@@ -237,7 +281,59 @@ uploads = sa.Table(
     sa.Column("size", sa.Integer, nullable=False, server_default="0"),
     sa.Column("status", sa.String(20), nullable=False, server_default="received"),
     sa.Column("work_id", sa.String(40), sa.ForeignKey("works.id")),
+    sa.Column("token_hash", sa.String(64)),
+    sa.Column("expires_at", sa.DateTime),
     sa.Column("error", sa.Text),
+    sa.Column("created_at", sa.DateTime, nullable=False),
+)
+
+duplicate_candidates = sa.Table(
+    "duplicate_candidates", metadata,
+    sa.Column("id", sa.String(40), primary_key=True),
+    sa.Column("revision_id", sa.String(40), sa.ForeignKey("revisions.id"), nullable=False),
+    sa.Column("candidate_id", sa.String(40), sa.ForeignKey("revisions.id"), nullable=False),
+    sa.Column("similarity", sa.Float, nullable=False, server_default="0"),
+    sa.Column("created_at", sa.DateTime, nullable=False),
+)
+
+catalogue_connectors = sa.Table(
+    "catalogue_connectors", metadata,
+    sa.Column("id", sa.String(40), primary_key=True),
+    sa.Column("adapter_id", sa.String(80), nullable=False, unique=True),
+    sa.Column("enabled", sa.Boolean, nullable=False, server_default=sa.true()),
+    sa.Column("health_status", sa.String(40)),
+    sa.Column("error", sa.Text),
+    sa.Column("last_run_at", sa.DateTime),
+    sa.Column("updated_at", sa.DateTime, nullable=False),
+)
+
+chapter_summaries = sa.Table(
+    "chapter_summaries", metadata,
+    sa.Column("id", sa.String(40), primary_key=True),
+    sa.Column("revision_id", sa.String(40), sa.ForeignKey("revisions.id"), nullable=False),
+    sa.Column("chapter_id", sa.String(40), sa.ForeignKey("chapters.id"), nullable=False),
+    sa.Column("text", sa.Text, nullable=False),
+    sa.Column("created_at", sa.DateTime, nullable=False),
+)
+
+scenes = sa.Table(
+    "scenes", metadata,
+    sa.Column("id", sa.String(40), primary_key=True),
+    sa.Column("revision_id", sa.String(40), sa.ForeignKey("revisions.id"), nullable=False),
+    sa.Column("chapter_id", sa.String(40), sa.ForeignKey("chapters.id"), nullable=False),
+    sa.Column("start_block", sa.Integer, nullable=False),
+    sa.Column("end_block", sa.Integer, nullable=False),
+    sa.Column("summary", sa.Text),
+    sa.Column("created_at", sa.DateTime, nullable=False),
+)
+
+dialogue_corrections = sa.Table(
+    "dialogue_corrections", metadata,
+    sa.Column("id", sa.String(40), primary_key=True),
+    sa.Column("work_id", sa.String(40), sa.ForeignKey("works.id"), nullable=False),
+    sa.Column("segment_text_hash", sa.String(64), nullable=False),
+    sa.Column("speaker_name", sa.String(300), nullable=False),
+    sa.Column("reason", sa.Text),
     sa.Column("created_at", sa.DateTime, nullable=False),
 )
 
@@ -255,6 +351,90 @@ feature_flags = sa.Table(
     sa.Column("key", sa.String(80), primary_key=True),
     sa.Column("value", sa.JSON, nullable=False),
     sa.Column("updated_at", sa.DateTime, nullable=False),
+)
+
+# Operator-managed LLM providers. Keys are Fernet ciphertext (see aab_core.secretbox) and
+# are decrypted only when a client is built, never returned by the API.
+llm_providers = sa.Table(
+    "llm_providers", metadata,
+    sa.Column("id", sa.String(40), primary_key=True),
+    sa.Column("name", sa.String(80), nullable=False, unique=True),
+    sa.Column("kind", sa.String(30), nullable=False, server_default="openai_compatible"),
+    sa.Column("base_url", sa.String(500), nullable=False),
+    sa.Column("default_model", sa.String(200), nullable=False),
+    sa.Column("api_key_enc", sa.Text),
+    sa.Column("capabilities", sa.JSON, nullable=False, server_default="{}"),
+    sa.Column("timeout_s", sa.Float, nullable=False, server_default="90"),
+    sa.Column("max_tokens", sa.Integer, nullable=False, server_default="1200"),
+    # Optional admin override. When NULL the runtime asks the provider (Ollama /api/show,
+    # llama.cpp /props, OpenAI-compatible /v1/models), then falls back to the model-name
+    # registry and finally Settings.attribution_context_tokens.
+    sa.Column("context_window", sa.Integer),
+    sa.Column("enabled", sa.Boolean, nullable=False, server_default=sa.true()),
+    sa.Column("created_at", sa.DateTime, nullable=False),
+    sa.Column("updated_at", sa.DateTime, nullable=False),
+)
+
+# Which provider serves each reasoning task. ``model`` overrides the provider default;
+# ``fallback_provider_id`` is opt-in, so a weak local model is never silently substituted
+# for the cast verification decision.
+# ---------------------------------------------------------------- TTS providers
+tts_providers = sa.Table(
+    "tts_providers", metadata,
+    sa.Column("id", sa.String(40), primary_key=True),
+    sa.Column("name", sa.String(80), nullable=False, unique=True),
+    # kokoro | supertonic3 | fake
+    sa.Column("kind", sa.String(40), nullable=False, server_default="kokoro"),
+    sa.Column("model_dir", sa.Text),
+    # NULL -> inherit (AAB_TTS_DEVICE/AAB_KOKORO_DEVICE, then prefer GPU when usable).
+    sa.Column("device", sa.String(20)),
+    sa.Column("total_steps", sa.Integer, nullable=False, server_default="8"),
+    sa.Column("enabled", sa.Boolean, nullable=False, server_default=sa.true()),
+    sa.Column("created_at", sa.DateTime, nullable=False),
+    sa.Column("updated_at", sa.DateTime, nullable=False),
+)
+
+tts_routes = sa.Table(
+    "tts_routes", metadata,
+    sa.Column("task", sa.String(40), primary_key=True),
+    sa.Column("provider_id", sa.String(40),
+              sa.ForeignKey("tts_providers.id"), nullable=False),
+    sa.Column("fallback_provider_id", sa.String(40),
+              sa.ForeignKey("tts_providers.id")),
+    sa.Column("updated_at", sa.DateTime, nullable=False),
+)
+
+llm_routes = sa.Table(
+    "llm_routes", metadata,
+    sa.Column("task", sa.String(20), primary_key=True),
+    sa.Column("provider_id", sa.String(40),
+              sa.ForeignKey("llm_providers.id"), nullable=False),
+    sa.Column("model", sa.String(200)),
+    sa.Column("fallback_provider_id", sa.String(40),
+              sa.ForeignKey("llm_providers.id")),
+    sa.Column("updated_at", sa.DateTime, nullable=False),
+)
+
+budgets = sa.Table(
+    "budgets", metadata,
+    sa.Column("id", sa.String(40), primary_key=True),
+    sa.Column("scope", sa.String(20), nullable=False),
+    sa.Column("entity_id", sa.String(80), nullable=False),
+    sa.Column("limit_ms", sa.Integer, nullable=False),
+    sa.Column("created_at", sa.DateTime, nullable=False),
+    sa.Column("updated_at", sa.DateTime, nullable=False),
+    sa.UniqueConstraint("scope", "entity_id", name="uq_budgets_scope_entity"),
+)
+
+spend_records = sa.Table(
+    "spend_records", metadata,
+    sa.Column("id", sa.String(40), primary_key=True),
+    sa.Column("scope", sa.String(20), nullable=False),
+    sa.Column("entity_id", sa.String(80), nullable=False),
+    sa.Column("quantity_ms", sa.Integer, nullable=False, server_default="0"),
+    sa.Column("cache_read", sa.Boolean, nullable=False, server_default=sa.false()),
+    sa.Column("created_at", sa.DateTime, nullable=False),
+    sa.Index("ix_spend_records_scope_entity", "scope", "entity_id"),
 )
 
 admin_audit = sa.Table(
@@ -300,4 +480,17 @@ playback_progress = sa.Table(
     sa.Column("duration_ms", sa.Integer),
     sa.Column("updated_at", sa.DateTime, nullable=False),
     sa.UniqueConstraint("user_id", "chapter_id", name="uq_progress_user_chapter"),
+)
+
+bookmarks = sa.Table(
+    "bookmarks", metadata,
+    sa.Column("id", sa.String(40), primary_key=True),
+    sa.Column("user_id", sa.String(40), sa.ForeignKey("users.id"), nullable=False),
+    sa.Column("work_id", sa.String(40), sa.ForeignKey("works.id"), nullable=False),
+    sa.Column("chapter_id", sa.String(40), sa.ForeignKey("chapters.id"), nullable=False),
+    sa.Column("position_ms", sa.Integer, nullable=False, server_default="0"),
+    sa.Column("label", sa.String(200)),
+    sa.Column("created_at", sa.DateTime, nullable=False),
+    sa.Column("updated_at", sa.DateTime, nullable=False),
+    sa.UniqueConstraint("user_id", "chapter_id", name="uq_bookmark_user_chapter"),
 )

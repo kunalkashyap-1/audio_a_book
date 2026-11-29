@@ -33,6 +33,11 @@ def _clear_refresh_cookie(response: Response) -> None:
     )
 
 
+def _client_ip(request: Request) -> str | None:
+    client = request.client
+    return client.host if client else None
+
+
 @router.post("/register", status_code=201, response_model=TokenPair)
 def register(response: Response, credentials: Credentials,
              settings: Settings = Depends(get_settings),
@@ -44,11 +49,12 @@ def register(response: Response, credentials: Credentials,
 
 
 @router.post("/login", response_model=TokenPair)
-def login(response: Response, credentials: Credentials,
+def login(response: Response, credentials: Credentials, request: Request,
           settings: Settings = Depends(get_settings),
           engine=Depends(get_engine)) -> dict:
     pair = auth_service.login(settings, engine, email=credentials.email,
-                              password=credentials.password)
+                              password=credentials.password,
+                              client_ip=_client_ip(request))
     _set_refresh_cookie(response, settings, pair["refresh_token"])
     return pair
 

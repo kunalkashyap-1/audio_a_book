@@ -1,6 +1,17 @@
 from __future__ import annotations
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+
+
+class RenderOptions(BaseModel):
+    """Optional body for ``POST /chapters/{id}/audio``.
+
+    ``force`` re-renders only when the chapter's voice assignments changed since the
+    current master was produced. An unchanged chapter returns its ready audio.
+    """
+
+    force: bool = False
+    reason: str | None = Field(default=None, max_length=500)
 
 
 class RenderRequest(BaseModel):
@@ -10,6 +21,8 @@ class RenderRequest(BaseModel):
     status: str
     progress: int | None = None
     total: int | None = None
+    render_generation: int | None = None
+    forced: bool = False
 
 
 class RenderPending(BaseModel):
@@ -19,6 +32,7 @@ class RenderPending(BaseModel):
     progress: int = 0
     total: int = 0
     job_id: str | None = None
+    render_generation: int | None = None
 
 
 class GenerateResult(BaseModel):
@@ -48,6 +62,8 @@ class ChapterManifest(BaseModel):
     chapter_ordinal: int
     work_id: str
     render_set_id: str
+    render_generation: int | None = None
+    voice_hash: str | None = None
     policy_version: str
     model_family: str
     duration_ms: int

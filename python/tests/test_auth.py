@@ -31,7 +31,7 @@ def make_client(settings) -> TestClient:
     return TestClient(create_app(settings))
 
 
-def register(client: TestClient, email: str, password: str = "password123") -> dict:
+def register(client: TestClient, email: str, password: str = "password1234") -> dict:
     r = client.post("/api/v1/auth/register", json={"email": email, "password": password})
     assert r.status_code == 201, r.text
     return r.json()
@@ -62,7 +62,7 @@ def test_routes_return_403_when_auth_disabled(settings) -> None:
     """Without AAB_JWT_SECRET, accounts are off — machine tokens keep working."""
     client = make_client(settings)
     assert client.get("/api/v1/health").json()["auth_required"] is False
-    r = client.post("/api/v1/auth/register", json={"email": "a@b.com", "password": "password123"})
+    r = client.post("/api/v1/auth/register", json={"email": "a@b.com", "password": "password1234"})
     assert r.status_code == 403
     assert r.json()["code"] == "auth_disabled"
     assert client.post("/api/v1/auth/login", json={"email": "a@b.com", "password": "x"}).status_code == 403
@@ -77,7 +77,7 @@ def test_register_first_user_is_admin_and_sets_cookie(auth_settings) -> None:
     assert body["user"]["email"] == "first@example.com"
     assert "aab_refresh" in client.cookies
     assert body["access_token"]
-    assert body["expires_in"] == 1800
+    assert body["expires_in"] == 86400  # 24 hours
     assert "refresh_token" not in body  # httpOnly cookie only
 
 
@@ -92,7 +92,7 @@ def test_duplicate_email_returns_409(auth_settings) -> None:
     client = make_client(auth_settings)
     register(client, "dup@example.com")
     r = client.post("/api/v1/auth/register",
-                    json={"email": "DUP@example.com", "password": "password123"})
+                    json={"email": "DUP@example.com", "password": "password1234"})
     assert r.status_code == 409
     assert r.json()["code"] == "conflict"
 
@@ -102,7 +102,7 @@ def test_weak_password_and_bad_email_return_422(auth_settings) -> None:
     assert client.post("/api/v1/auth/register",
                        json={"email": "a@b.com", "password": "short"}).status_code == 422
     assert client.post("/api/v1/auth/register",
-                       json={"email": "not-an-email", "password": "password123"}).status_code == 422
+                       json={"email": "not-an-email", "password": "password1234"}).status_code == 422
 
 
 def test_wrong_password_is_401(auth_settings) -> None:
@@ -118,7 +118,7 @@ def test_login_and_me(auth_settings) -> None:
     client = make_client(auth_settings)
     register(client, "me@example.com")
     r = client.post("/api/v1/auth/login",
-                    json={"email": "me@example.com", "password": "password123"})
+                    json={"email": "me@example.com", "password": "password1234"})
     assert r.status_code == 200
     token = r.json()["access_token"]
     me = client.get("/api/v1/auth/me", headers=auth_header(token))
@@ -252,6 +252,8 @@ def test_library_add_list_remove(auth_settings) -> None:
     bid = book["book_id"]
 
     assert client.get("/api/v1/library/", headers=h).json()["total"] == 0
+    # The Next.js proxy normalises away trailing slashes; the bare path must not 307.
+    assert client.get("/api/v1/library", headers=h).status_code == 200
     add = client.post(f"/api/v1/library/works/{bid}", headers=h)
     assert add.status_code == 201
     assert add.json()["work_id"] == bid

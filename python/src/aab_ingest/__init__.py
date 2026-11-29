@@ -1,7 +1,6 @@
 """Bytes in, structured chapters out. Pure functions: no database, no network.
 
-Supported at MVP: .txt, .md, .html, .epub. PDF and DOCX are deliberately absent rather
-than half-working; they arrive with a proper parser and a licence review.
+Supported: .txt, .md, .html, .epub, .docx, .pdf.
 """
 
 from __future__ import annotations
@@ -9,15 +8,23 @@ from __future__ import annotations
 import html
 import io
 import re
+import shutil
+import subprocess
+import unicodedata
 import zipfile
+import zlib
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import PurePosixPath
+from typing import TYPE_CHECKING
 from xml.etree import ElementTree as ET
 
 from aab_core import InvalidInput, normalise_text
 
-PARSER_VERSION = "ingest-0.2"
+if TYPE_CHECKING:
+    from aab_llm.characters import LLMCharacter
+
+PARSER_VERSION = "ingest-0.3"
 
 _HEADING = re.compile(
     r"^\s{0,3}((?:chapter|part|book|act|section|epilogue|prologue)\b[^\n]{0,80})\s*$",
@@ -32,6 +39,12 @@ _GUTENBERG_END = re.compile(r"\*\*\*\s*END OF (THE|THIS) PROJECT GUTENBERG.*?\*\
 class Chapter:
     title: str
     text: str
+    confidence: float = 0.5
+    # Document-derived structure hints. ``pov_label`` groups chapters that share a POV
+    # marker ("The Hunter", "Addie"); ``structure_source`` records how it was found.
+    pov_label: str | None = None
+    part: str | None = None
+    structure_source: str | None = None
 
 
 @dataclass(frozen=True)
@@ -40,6 +53,8 @@ class ParsedBook:
     language: str
     chapters: list[Chapter]
     parser_version: str = PARSER_VERSION
+    # Optional LLM-discovered cast (aab_llm), e.g. for scanned PDFs parsed via OCR.
+    characters: list["LLMCharacter"] | None = None
 
     @property
     def word_count(self) -> int:
@@ -48,11 +63,20 @@ class ParsedBook:
 
 def detect_format(filename: str, content: bytes) -> str:
     suffix = PurePosixPath(filename.lower()).suffix
-    if suffix in {".pdf", ".docx", ".mobi", ".azw", ".azw3"}:
-        raise InvalidInput(
-            f"{suffix} is not supported yet. Convert to EPUB or TXT.")
-    if content[:4] == b"PK\x03\x04" or suffix == ".epub":
+    if suffix in {".mobi", ".azw", ".azw3"}:
+        raise InvalidInput(f"{suffix} is not supported yet. Convert to EPUB or TXT.")
+    if suffix in {".epub", ".docx"} and content[:4] != b"PK\x03\x04":
+        raise InvalidInput(f"file is not a valid {suffix} archive")
+    if suffix == ".pdf" and not content.startswith(b"%PDF-"):
+        raise InvalidInput("file is not a PDF (missing %PDF- magic bytes)")
+    if content[:4] == b"PK\x03\x04" and suffix not in {".epub", ".docx"}:
+        raise InvalidInput(f"a ZIP archive is not a valid {suffix or 'book'}")
+    if suffix == ".epub":
         return "epub"
+    if suffix == ".docx":
+        return "docx"
+    if suffix == ".pdf":
+        return "pdf"
     if suffix in {".txt", ".md", ".markdown"}:
         return "text"
     if suffix in {".html", ".htm", ".xhtml"}:
@@ -64,6 +88,10 @@ def parse(filename: str, content: bytes, language: str = "en") -> ParsedBook:
     fmt = detect_format(filename, content)
     if fmt == "epub":
         return parse_epub(content, language)
+    if fmt == "docx":
+        return parse_docx(content, language)
+    if fmt == "pdf":
+        return parse_pdf(content, language)
     text = content.decode("utf-8", errors="replace")
     if fmt == "html":
         text = html_to_text(text)
@@ -93,12 +121,18 @@ def normalise(text: str) -> str:
 
 
 def is_heading(line: str) -> bool:
-    if _HEADING.match(line):
-        return True
-    m = _ALL_CAPS.match(line)
-    if m and len(line.strip()) <= 59 and not line.strip().endswith("."):
+    stripped = line.strip()
+    if _HEADING.match(stripped):
+        # "Part of me gets the feeling she made me wait on purpose, like a" is prose,
+        # not a heading: heading labels are short and do not end like a sentence.
+        if (len(stripped) <= 70 and len(stripped.split()) <= 10
+                and not stripped.endswith((".", ",", ";", ":", "!", "?"))):
+            return True
+        return False
+    m = _ALL_CAPS.match(stripped)
+    if m and len(stripped) <= 59 and not stripped.endswith("."):
         # Reject all-caps sentences: headings rarely contain more than six words.
-        return len(line.split()) <= 6
+        return len(stripped.split()) <= 6
     return False
 
 
@@ -138,8 +172,15 @@ def split_chapters(text: str) -> list[Chapter]:
             continue
         # A heading sits at a paragraph boundary: start of file or after a blank line.
         # Without this, "Chapter IV" inside a sentence becomes a spurious split.
-        if i == 0 or not lines[i - 1].strip():
-            marks.append((i, stripped))
+        if i != 0 and lines[i - 1].strip():
+            continue
+        # An ALL-CAPS line immediately after a chapter heading is usually a subtitle or a
+        # POV label ("ONE WEEK AGO", "THE DIAMOND"), not a chapter of its own. Keep real
+        # headings such as "PART TWO" / "CHAPTER I" (they carry a heading keyword).
+        if (_ALL_CAPS.match(stripped) and not _HEADING.match(stripped)
+                and marks and i - marks[-1][0] <= 5):
+            continue
+        marks.append((i, stripped))
 
     # Too many "headings" means we are matching chapter references inside prose.
     # One or two headings are common (short stories, novellas), so the bar is low.
@@ -150,12 +191,13 @@ def split_chapters(text: str) -> list[Chapter]:
             end = marks[idx + 1][0] if idx + 1 < len(marks) else len(lines)
             body = "\n".join(lines[line_no + 1:end]).strip()
             if len(body.split()) >= 12:
-                chapters.append(Chapter(title=display_title(title), text=body))
+                chapters.append(Chapter(title=display_title(title), text=body,
+                                        confidence=0.8))
         # Reject the split if it lost most of the book: a stray heading in the front
         # matter must not silently discard the body text.
         covered = sum(len(c.text.split()) for c in chapters)
         if chapters and covered >= 0.5 * len(text.split()):
-            return chapters
+            return _apply_structure_hints(chapters)
 
     # No reliable structure: chunk on paragraph boundaries at ~4,000 words.
     paragraphs = [p.strip() for p in text.split("\n\n") if p.strip()]
@@ -166,13 +208,137 @@ def split_chapters(text: str) -> list[Chapter]:
         buf.append(para)
         words += len(para.split())
         if words >= 4000:
-            chunks.append(Chapter(title=f"Part {len(chunks) + 1}", text="\n\n".join(buf)))
+            chunks.append(Chapter(title=f"Part {len(chunks) + 1}",
+                                  text="\n\n".join(buf), confidence=0.3))
             buf, words = [], 0
     if buf:
-        chunks.append(Chapter(title=f"Part {len(chunks) + 1}", text="\n\n".join(buf)))
+        chunks.append(Chapter(title=f"Part {len(chunks) + 1}",
+                              text="\n\n".join(buf), confidence=0.3))
     if not chunks:
         raise InvalidInput("no readable text found")
-    return chunks
+    return _apply_structure_hints(chunks)
+
+
+# ---------------------------------------------------------------- structure hints
+
+_GENERIC_TITLE = re.compile(
+    r"^(chapter|part|book|act|section|volume|prologue|epilogue|interlude|contents)\b", re.I)
+_TITLE_WORD = re.compile(r"^[A-Z][A-Za-z'’\-]*$")
+_ALLCAPS_LABEL = re.compile(r"^\s*([A-Z][A-Z0-9 '’\-]{2,40})\s*$")
+_PART_TITLE = re.compile(r"^(part|book|act|volume)\b", re.I)
+
+
+def _title_word(token: str) -> bool:
+    token = token.strip(".,;:!?\"'“”")
+    return bool(token) and bool(_TITLE_WORD.match(token))
+
+
+def _opening_prefixes(text: str) -> list[str]:
+    """Title-case prefixes at the start of a chapter that look like a merged POV label.
+
+    ``"The Diamond Smell, the first of my senses"`` yields ``["The Diamond"]``: the prefix
+    is Title Case, and the remainder still starts a sentence. This is derived from the
+    document, never from a list of known labels.
+    """
+    first = text.strip().split("\n", 1)[0].strip()
+    tokens = first.split()
+    out: list[str] = []
+    # A label on its own line ("The Diamond\n\nSmell, ..."): short, Title Case, and not a
+    # real heading. The repeated-prefix count below decides whether it is a label.
+    lines = [line.strip() for line in text.strip().split("\n") if line.strip()]
+    if (len(lines) > 1 and 1 <= len(tokens) <= 4
+            and all(_title_word(word) for word in tokens)
+            and not first.endswith((".", ",", ";", ":", "!", "?"))
+            and not is_heading(first)):
+        out.append(" ".join(word.strip(".,;:!?\"'“”") for word in tokens))
+    for count in range(2, min(4, len(tokens) - 1) + 1):
+        words, rest = tokens[:count], tokens[count:]
+        if not rest or not rest[0][:1].isupper():
+            continue
+        if all(_title_word(word) for word in words):
+            out.append(" ".join(word.strip(".,;:!?\"'“”") for word in words))
+    return out
+
+
+def _strip_prefix(text: str, prefix: str) -> str:
+    """Remove a repeated POV label from the start of a chapter.
+
+    A label on its own line is removed as a whole line, regardless of how the next line
+    starts. PDF extraction often drops the first letter of that line (drop caps), so the
+    old "remainder must start with a capital" guard left the label in the body: it then
+    became a spoken heading and the chapter lost its POV label.
+    """
+    stripped = text.lstrip()
+    if not stripped.casefold().startswith(prefix.casefold()):
+        return text
+    remainder = stripped[len(prefix):]
+    tail = remainder.lstrip(" \t")
+    if tail.startswith(("\n", "\r")):
+        rest = tail.lstrip("\r\n \t")
+        return rest if rest else text
+    remainder = remainder.lstrip(" \t\r\n,;:—-")
+    return remainder if remainder[:1].isupper() else text
+
+
+def _apply_structure_hints(chapters: list[Chapter]) -> list[Chapter]:
+    """Attach POV labels/parts and remove labels that would otherwise be read aloud.
+
+    Two document signals are used, both frequency/shape based:
+      - a repeated Title-Case prefix at the start of several chapters (PDF text often
+        merges the label into the first body sentence);
+      - a short all-caps subtitle line after a heading.
+    """
+    if not chapters:
+        return chapters
+    total = len(chapters)
+    counts: dict[str, int] = {}
+    for chapter in chapters:
+        for prefix in _opening_prefixes(chapter.text):
+            counts[prefix] = counts.get(prefix, 0) + 1
+    minimum = max(2, int(0.12 * total) + 1)
+    candidates = sorted(
+        (prefix for prefix, count in counts.items()
+         if minimum <= count < total and count <= 0.9 * total),
+        key=lambda prefix: (-len(prefix.split()), -counts[prefix]))
+    labels: list[str] = []
+    for prefix in candidates:
+        if any(prefix.startswith(other + " ") or other.startswith(prefix + " ")
+               for other in labels):
+            continue
+        labels.append(prefix)
+
+    repeated_titles: dict[str, int] = {}
+    for chapter in chapters:
+        if not _GENERIC_TITLE.match(chapter.title):
+            repeated_titles[chapter.title] = repeated_titles.get(chapter.title, 0) + 1
+    title_labels = {title for title, count in repeated_titles.items()
+                    if count >= minimum and count < total}
+
+    out: list[Chapter] = []
+    for chapter in chapters:
+        text, label, source = chapter.text, chapter.pov_label, chapter.structure_source
+        if not label:
+            for prefix in labels:
+                stripped = _strip_prefix(text, prefix)
+                if stripped is not text:
+                    text, label, source = stripped, prefix, "prefix"
+                    break
+        if not label:
+            first_line = text.strip().split("\n", 1)[0].strip()
+            match = _ALLCAPS_LABEL.match(first_line)
+            if match and len(match.group(1).split()) >= 2 and not is_heading(first_line):
+                rest = text.strip()[len(first_line):].lstrip()
+                if rest:
+                    text, label, source = rest, display_title(first_line), "subtitle"
+        if not label and chapter.title in title_labels:
+            label, source = chapter.title, "title"
+        part = chapter.part
+        if not part and _PART_TITLE.match(chapter.title):
+            part = chapter.title
+        out.append(Chapter(title=chapter.title, text=text, confidence=chapter.confidence,
+                           pov_label=label, part=part,
+                           structure_source=source or chapter.structure_source))
+    return out
 
 
 # ---------------------------------------------------------------- html
@@ -212,11 +378,23 @@ def html_to_text(markup: str) -> str:
 
 # ---------------------------------------------------------------- epub
 
+# Decompression caps: the source file is ≤25 MB, but a crafted archive may
+# expand far beyond that (the "zip bomb" class). Enforced on parse.
+MAX_EPUB_ENTRIES = 2000
+MAX_EPUB_UNCOMPRESSED = 32 * 1024 * 1024
+
+
 def parse_epub(content: bytes, language: str = "en") -> ParsedBook:
     try:
         archive = zipfile.ZipFile(io.BytesIO(content))
     except zipfile.BadZipFile as exc:
         raise InvalidInput("not a valid EPUB archive") from exc
+
+    infos = archive.infolist()
+    if len(infos) > MAX_EPUB_ENTRIES:
+        raise InvalidInput("EPUB archive has too many entries")
+    if sum(info.file_size for info in infos) > MAX_EPUB_UNCOMPRESSED:
+        raise InvalidInput("EPUB archive expands beyond the size cap")
 
     names = set(archive.namelist())
     if "META-INF/container.xml" not in names:
@@ -255,7 +433,8 @@ def parse_epub(content: bytes, language: str = "en") -> ParsedBook:
 
     if not chapters:
         raise InvalidInput("EPUB contains no readable chapters")
-    return ParsedBook(title=title, language=language, chapters=chapters)
+    return ParsedBook(title=title, language=language,
+                      chapters=_apply_structure_hints(chapters))
 
 
 def _first_attr(tree, tag: str, attr: str) -> str | None:
@@ -277,3 +456,239 @@ def _first_heading(markup: str) -> str | None:
         return None
     text = re.sub(r"<[^>]+>", "", m.group(1))
     return html.unescape(text).strip()[:200] or None
+
+
+# ---------------------------------------------------------------- docx
+
+def parse_docx(content: bytes, language: str = "en") -> ParsedBook:
+    """Minimal DOCX reader (stdlib): paragraphs from ``word/document.xml``.
+
+    Style-based headings are emitted as uppercased lines so ``split_chapters`` can see
+    them as chapter marks (all-caps short lines are chapter headings).
+    """
+    from xml.etree import ElementTree as ET
+    NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    try:
+        archive = zipfile.ZipFile(io.BytesIO(content))
+    except zipfile.BadZipFile as exc:
+        raise InvalidInput("not a valid DOCX archive") from exc
+    if "word/document.xml" not in archive.namelist():
+        raise InvalidInput("DOCX is missing word/document.xml")
+    try:
+        root = ET.fromstring(archive.read("word/document.xml"))
+    except ET.ParseError as exc:
+        raise InvalidInput("DOCX has an invalid document.xml") from exc
+
+    body = root.find(f"{NS}body")
+    if body is None:
+        body = root
+    lines: list[str] = []
+    for para in body.iter(f"{NS}p"):
+        parts: list[str] = []
+        for node in para.iter():
+            if node.tag == f"{NS}t":
+                parts.append(node.text or "")
+            elif node.tag == f"{NS}tab":
+                parts.append("\t")
+            elif node.tag in (f"{NS}br", f"{NS}cr"):
+                parts.append("\n")
+        text = "".join(parts).strip()
+        if not text:
+            continue
+        style = ""
+        pstyle = para.find(f"{NS}pPr/{NS}pStyle")
+        if pstyle is not None and pstyle.get("val"):
+            style = pstyle.get("val") or ""
+        if style.lower().startswith("heading"):
+            lines.append(text.upper())
+        else:
+            lines.append(text)
+    return ParsedBook(title=None, language=language,
+                      chapters=split_chapters("\n\n".join(lines)))
+
+
+# ---------------------------------------------------------------- pdf
+
+MAX_PDF_PAGES = 5000
+MAX_PDF_UNCOMPRESSED = 64 * 1024 * 1024
+# A single page-content stream that decompresses beyond this is not text we can use.
+MAX_PDF_STREAM = 16 * 1024 * 1024
+MAX_PDF_TEXT_BYTES = 32 * 1024 * 1024
+PDFTOTEXT_TIMEOUT_S = 120
+
+_PDF_STREAM_RE = re.compile(rb"stream\r?\n(.*?)\r?\nendstream", re.DOTALL)
+_PDF_STRING_RE = re.compile(rb"\((?:\\.|[^\\()])*\)", re.DOTALL)
+_PDF_LINE_OP_RE = re.compile(rb"(?:Td|TD|Tm|T\*)\b")
+_PDF_ESCAPES = {b"n": "\n", b"r": "\r", b"t": "\t", b"b": "\b", b"f": "\f"}
+# Images dominate the decompressed size of real-world PDFs and contain no book text.
+_PDF_IMAGE_RE = re.compile(rb"/Subtype\s*/Image\b")
+_PDF_NON_TEXT_FILTER_RE = re.compile(
+    rb"/(?:DCTDecode|JPXDecode|CCITTFaxDecode|JBIG2Decode|RunLengthDecode)\b")
+
+# Layout noise that must never reach the TTS: watermarks/domains, page numbers in the
+# header/footer, and running heads repeated on most pages.
+_DOMAIN_LINE = re.compile(
+    r"^\s*(?:https?://\S+|www\.\S+|\S+\.(?:com|net|org|info|io|co|me|ly|pdf))\s*$",
+    re.IGNORECASE)
+_PAGE_NUMBER_LINE = re.compile(r"^\s*\d{1,4}\s*$")
+_SENTENCE_END = (".", ",", ";", ":", "!", "?")
+_DROP_CAP_LINE = re.compile(r"^[A-Za-z]$")
+
+
+def parse_pdf(content: bytes, language: str = "en") -> ParsedBook:
+    """Extract PDF text, preferring poppler (CID/hex fonts) over the stdlib reader.
+
+    ``pdftotext`` reads the embedded text layer of a real digital PDF in ~1 s for a
+    whole book. The stdlib reader remains as a no-poppler fallback. When neither finds
+    usable text the caller falls back to OCR for scanned books.
+    """
+    pages = _pdftotext_pages(content)
+    if pages:
+        pages = _clean_pdf_pages(pages)
+        text_pages = sum(1 for page in pages if len(page.split()) >= 5)
+        # A handful of text pages in a scan is just a cover/copyright page. Treat the
+        # book as scanned so the caller can OCR the body instead of shipping fragments.
+        if text_pages < max(1, int(0.3 * len(pages))):
+            raise InvalidInput(_NO_PDF_TEXT)
+        return ParsedBook(title=None, language=language,
+                          chapters=split_chapters("\n\n".join(pages)))
+
+    pages = _pdf_page_texts(content)
+    if not pages:
+        raise InvalidInput(_NO_PDF_TEXT)
+    return ParsedBook(title=None, language=language,
+                      chapters=split_chapters("\n\n".join(pages)))
+
+
+_NO_PDF_TEXT = ("no readable text found in PDF; set AAB_LLM_PROVIDER to enable OCR "
+                "of scanned pages, or convert the scan to an image-free PDF")
+
+
+def _pdftotext_pages(content: bytes) -> list[str] | None:
+    """Page texts via poppler's ``pdftotext``; None when unavailable or unusable."""
+    exe = shutil.which("pdftotext")
+    if not exe:
+        return None
+    try:
+        proc = subprocess.run([exe, "-enc", "UTF-8", "-", "-"], input=content,
+                              capture_output=True, timeout=PDFTOTEXT_TIMEOUT_S)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0 or not proc.stdout or len(proc.stdout) > MAX_PDF_TEXT_BYTES:
+        return None
+    pages = proc.stdout.decode("utf-8", errors="replace").split("\f")
+    while pages and not pages[-1].strip():
+        pages.pop()
+    return pages or None
+
+
+def _clean_pdf_pages(pages: list[str]) -> list[str]:
+    """Strip layout noise and repair drop caps; all rules are layout/frequency based."""
+    total = max(1, len(pages))
+    frequency: dict[str, int] = {}
+    for page in pages:
+        for line in {l.strip() for l in page.splitlines() if l.strip()}:
+            frequency[line] = frequency.get(line, 0) + 1
+
+    cleaned: list[str] = []
+    for page in pages:
+        lines = page.splitlines()
+        nonempty = [i for i, line in enumerate(lines) if line.strip()]
+        # Running heads/footers live at the page edges; body lines are never dropped
+        # just because a sentence repeats elsewhere in the book.
+        edges = set(nonempty[:2] + nonempty[-2:])
+        kept: list[str] = []
+        for i, line in enumerate(lines):
+            stripped = line.strip()
+            if not stripped:
+                kept.append("")
+                continue
+            if _DOMAIN_LINE.match(stripped):
+                continue
+            if _PAGE_NUMBER_LINE.match(stripped) and i in edges:
+                continue
+            if (i in edges and 4 <= len(stripped) <= 60
+                    and frequency.get(stripped, 0) >= 0.25 * total
+                    and not stripped.endswith(_SENTENCE_END)):
+                continue
+            kept.append(line)
+        cleaned.append(_join_drop_caps(kept))
+    return cleaned
+
+
+def _join_drop_caps(lines: list[str]) -> str:
+    """``S`` / blank / ``mell,`` → ``Smell,`` (drop caps survive PDF extraction)."""
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        stripped = lines[i].strip()
+        if _DROP_CAP_LINE.match(stripped):
+            j = i + 1
+            while j < len(lines) and not lines[j].strip():
+                j += 1
+            if j < len(lines) and lines[j][:1].islower():
+                out.append(stripped + lines[j].strip())
+                i = j + 1
+                continue
+        out.append(lines[i])
+        i += 1
+    return "\n".join(out)
+
+
+def _pdf_page_texts(content: bytes) -> list[str]:
+    out: list[str] = []
+    total = 0
+    for stream in _PDF_STREAM_RE.finditer(content):
+        # Look at the stream dictionary: images (and JPEG/JPEG2000/CCITT payloads) are
+        # never page text. Skipping them keeps a photo-heavy book under the size cap.
+        header = content[max(0, stream.start() - 1024):stream.start()]
+        if _PDF_IMAGE_RE.search(header) or _PDF_NON_TEXT_FILTER_RE.search(header):
+            continue
+
+        data = stream.group(1)
+        try:
+            decompressor = zlib.decompressobj()
+            data = decompressor.decompress(data, MAX_PDF_STREAM)
+            if decompressor.unconsumed_tail:
+                # One oversized stream (typically an embedded asset) — not usable text.
+                continue
+        except zlib.error:
+            pass  # raw, uncompressed stream
+
+        total += len(data)
+        if total > MAX_PDF_UNCOMPRESSED:
+            raise InvalidInput("PDF text expands beyond the size cap")
+        text = _pdf_strings(data)
+        if text:
+            out.append(text)
+    if len(out) > MAX_PDF_PAGES:
+        raise InvalidInput("PDF has too many pages")
+    return out
+
+
+def _pdf_strings(data: bytes) -> str:
+    parts: list[str] = []
+    cursor = 0
+    for match in _PDF_STRING_RE.finditer(data):
+        if _PDF_LINE_OP_RE.search(data[cursor:match.start()]):
+            parts.append("\n")
+        parts.append(_pdf_unescape(match.group(0)[1:-1]))
+        cursor = match.end()
+    return "".join(parts)
+
+
+def _pdf_unescape(raw: bytes) -> str:
+    out: list[str] = []
+    i = 0
+    while i < len(raw):
+        if raw[i:i + 1] == b"\\" and i + 1 < len(raw):
+            nxt = raw[i + 1:i + 2]
+            if nxt in _PDF_ESCAPES:
+                out.append(_PDF_ESCAPES[nxt])
+            else:
+                out.append(nxt.decode("latin-1"))
+            i += 2
+        else:
+            out.append(raw[i:i + 1].decode("latin-1"))
+            i += 1
+    return "".join(out)

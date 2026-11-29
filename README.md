@@ -15,20 +15,23 @@ Kokoro-82M on CPU instead of serverless GPUs. See
 
 ## What is verified working
 
-- **Real speech, local**: Kokoro-82M int8 ONNX on CPU, one distinct preset per character.
-  A two-chapter sample book produced 36 s and 17 s masters (AAC 64 kbps mono, 24 kHz).
+- **Real speech, local**: Kokoro-82M int8 ONNX on CPU, with persona-matched presets per character,
+  a neutral base voice, and lazy per-chapter speaker attribution. A two-chapter sample book
+  produced 36 s and 17 s masters (AAC 64 kbps mono, 24 kHz).
 - **Cross-book cache reuse**: a second identical book rendered `14 unique, 14 cached,
   0 to render` in 0.9 s, against 12.1 s for the first render.
 - **Idempotency**: two consumers asking for the same chapter produce no additional audio
   rows; a duplicate enqueue is a no-op; a failed job is requeued rather than duplicated.
-- **Voice blast radius**: changing one character's voice profile re-renders only that
-  character's segments, not the narrator's.
+- **Voice blast radius**: changing one character's voice profile re-renders only the segments
+  that use it. Re-attributing a chapter changes only the lines whose speaker changed;
+  dialogue and narration keep independent voices.
 - **Rights enforcement**: non-public-domain uploads are invisible to anonymous callers —
   `404` on the book page, the manifest and the media — while the operator token sees all.
 - **HTTP surface**: upload, ingest polling, `202` → `200` generation, manifest with per
   segment render keys, range requests (`206`), admin-token `401`, unknown chapter `404`,
   and failed ingest marking the book `failed`.
-- **119 tests** covering the render key golden vector, ingestion, attribution, the pipeline,
+- **A full Python suite** (excluding optional live-request checks) covering the render key
+  golden vector, ingestion, cast verification, lazy chapter attribution, the pipeline,
   the cache, the invalidation rules, the public/private catalogue split, the HTTP API
   contract, local accounts, token rotation, owner-scoped user data, the admin plane and
   worker-kill recovery.
@@ -55,6 +58,95 @@ identical lines in another book are free.
 
 If you skip `setup_tts.sh`, the pipeline still runs using a deterministic formant synthesiser
 so the flow can be exercised without the download. `/api/health` reports which one is live.
+
+### Kokoro on CPU or GPU
+
+Kokoro runs on CPU by default. `AAB_KOKORO_DEVICE=auto` (the default) picks
+`CUDAExecutionProvider` when a GPU runtime is actually usable and falls back to CPU
+otherwise; `cpu` and `gpu` force the choice. The worker logs the selected provider at
+startup, and `/api/v1/meta` reports it under the provider capabilities.
+
+For NVIDIA hosts, the default image already ships `onnxruntime-gpu` (which also runs on
+CPU), so switching is a **runtime** choice — no rebuild:
+
+```bash
+docker compose up -d                              # CPU (no GPU passed)
+docker compose -f compose.yaml -f compose.gpu.yaml up -d   # GPU (gpus: all)
+```
+
+`compose.gpu.yaml` passes the GPU through (`gpus: all`) and sets `AAB_TTS_DEVICE=gpu`
+(worker); the API stays on CPU. It needs NVIDIA drivers plus the **NVIDIA Container
+Toolkit** on the host. On Arch/Omarchy:
+
+```bash
+sudo pacman -S nvidia-container-toolkit
+sudo nvidia-ctk runtime configure --runtime=docker
+sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml
+sudo systemctl restart docker
+# verify (a real image with nvidia-smi; `docker run --gpus all nvidia-smi` is wrong —
+# nvidia-smi would be treated as the image name):
+docker run --rm --gpus all nvidia/cuda:12.8.1-base-ubuntu24.04 nvidia-smi
+```
+
+If `docker run --gpus all` says `failed to discover GPU vendor from CDI`, the toolkit/CDI
+step above is missing and `compose.gpu.yaml` cannot start the worker. Until then use the
+CPU command.
+
+The image bundles the CUDA 12 runtime libraries (cuBLAS, cuDNN, cuFFT, cuRAND) and pins
+`onnxruntime-gpu>=1.20,<1.24` (CUDA 12) because the CUDA 13 wheels need `libcublas.so.13`,
+which is not published as a pip wheel. CUDA 12 apps run on CUDA 13 drivers. Set
+`AAB_TTS_DEVICE=auto` to prefer GPU only when a device is actually visible (`auto` checks
+both the registered execution provider and `/dev/nvidia*`/`nvidia-smi`), and `cpu` to
+force CPU. `gpu` falls back to CPU (with a warning) when no device is visible — this keeps
+the API container, which has no GPU, working even when the shared admin setting says GPU.
+To verify, check inside the worker that `onnxruntime.get_available_providers()` includes
+`CUDAExecutionProvider` and `/api/v1/admin/tts/config` reports `gpu_available`; the
+provider logs the providers it actually runs on. A slim CPU-only image can be built with
+`AAB_TTS_GPU=0`.
+
+### Choosing the TTS engine and device (Admin → Speech synthesis)
+
+Speech synthesis is a **dynamic registry mirroring the LLM one**: providers and the
+`render` route live in the database (`tts_providers`, `tts_routes`), are read per render —
+no restart — and can be managed in **Admin → Speech synthesis** or through
+`/api/v1/admin/tts/...`. Nothing is re-rendered automatically; changing engine or device
+re-keys renders, so request render again and old audio stays playable.
+
+- **Engines:** `supertonic3` (Supertonic 3,
+  Supertone, ~99M ONNX, **44.1 kHz**, 31 languages + `na`, ten built-in voices M1–M5/F1–F5
+  plus custom Voice Builder JSON; **the `supertonic` package and ~400 MB model assets are
+  auto-installed/downloaded once with a log line when missing** (`AAB_TTS_AUTO_INSTALL=off` disables runtime pip-install), optional quality
+  `total_steps` 5–12 default 8, `model_dir` can point at ready assets; `pip install
+  supertonic` also works), `kokoro` (Kokoro-82M, 24 kHz), `fake` (deterministic, no model),
+  `auto`. An unknown or unavailable engine degrades to
+  the next entry in the chain, then to `fake`. `AAB_TTS_PROVIDER` / `AAB_PROVIDER_CHAIN`
+  still set the default when the database has no route; the `fake` provider id remains
+  `local`.
+- **Device:** `auto` (default) prefers GPU only when a GPU execution provider is
+  registered **and** a device is visible, else CPU; `gpu` requests GPU; `cpu` forces CPU.
+  Per provider `device`, else `AAB_TTS_DEVICE`, else `AAB_KOKORO_DEVICE`, else `auto`.
+  **When nothing is selected, GPU is preferred.** The default Docker image ships
+  `onnxruntime-gpu` (also runs on CPU), so CPU/GPU is chosen per run with
+  `compose.gpu.yaml` (`gpus: all`) — no rebuild. `/api/v1/admin/tts/config` reports
+  `gpu_available` (a GPU execution provider is registered) vs `gpu_hardware` (hardware
+  detected), and the provider logs the providers it actually runs on.
+- **Fallback:** an explicit `fallback_provider_id`, then the chain, then `fake`.
+- **Voice banks:** cast allocation picks from `provider.presets` + `provider.voice_traits()`
+  of the *active* engine (Kokoro's `af_*`/`am_*`/`bf_*`/`bm_*`, Supertonic 3's
+  M1–M5/F1–F5, fake's `voice_*`), not a global hard-coded list; gender-verified characters
+  are constrained to the matching-gender voices. Assignment happens at ingest time.
+- **Recast voices (per book, operator-triggered):** switching engines does *not* recast
+  existing books. A profile keeps its old preset, and a preset this engine doesn't know is
+  silently rendered with its default voice — a book cast for another engine can collapse
+  to a single voice. **Admin → Books → Recast voices** re-assigns every character (base +
+  cast, including manual/locked rows) from the current engine's bank, bumps revisions so
+  render keys change, and audits the change. Nothing is recast automatically and no audio
+  is deleted; **re-render afterwards**. Supertonic 3 renders also carry a new
+  `model_version` and Supertonic pads output with silence, so Supertonic renders are
+  silence-trimmed and re-keyed. `POST /api/v1/admin/works/{id}/voices/recast`.
+- **Supertonic silence trim:** leading/trailing near-silence (~-50 dBFS, 20 ms frames,
+  60 ms lead / 100 ms tail kept) is trimmed so short dialogue has no dead air and does not
+  trip the QC silence check. All-silent output is kept as-is and flagged.
 
 ### Command line, no browser
 
@@ -99,18 +191,29 @@ curl -X POST http://localhost:8000/api/v1/auth/register \
   -d '{"email":"you@example.com","password":"a-long-password"}'
 ```
 
-Registration/login return a short-lived (30 min) bearer access token in the body and set a
-30-day `aab_refresh` cookie (HttpOnly, SameSite=lax, `/api/v1/auth` path, Secure on HTTPS).
-`POST /auth/refresh` rotates it — the old cookie stops working immediately — and
-`POST /auth/logout` revokes the session. Pass the access token as
-`Authorization: Bearer <token>` on write endpoints (or use the admin token). Uploads made by
-a signed-in user carry `owner_id`, so private works are visible to that owner, to admins and
-to the operator token, and to nobody else.
+Registration/login return a **24-hour** bearer access token in the body and set a
+**24-hour** `aab_refresh` cookie (HttpOnly, SameSite=lax, `/api/v1/auth` path, Secure on
+HTTPS). `ACCESS_TTL_MINUTES=1440`, `REFRESH_TTL_DAYS=1`. **Token expiration signs you
+out**: once a token expires and cannot be refreshed, the app returns you to `/login`.
+`POST /auth/refresh` **rotates** the refresh token (the old cookie stops working
+immediately) and issues a fresh 24h access token + 24h refresh token, resetting the
+window — so a live session stays signed in only if the token is refreshed before it
+expires. The web app does this automatically: any 401 triggers one silent refresh + retry,
+and a failed refresh logs out. `POST /auth/logout` revokes the session. Pass the access
+token as `Authorization: Bearer <token>`. Uploads made by a signed-in user carry
+`owner_id`, so private works are visible to that owner, to admins and to the operator
+token, and to nobody else.
+
+**Nothing is usable while signed out.** The Spotify-style web app gates every route behind
+login; the only public route is `/login`. `AAB_JWT_SECRET` (>= 32 bytes) is required for
+accounts; with no key the instance reports `403 auth_disabled`, offers no way to sign in,
+and renders nothing. The **public catalog** lists shareable public-domain works for any
+signed-in user (plus that user's own uploads); nothing is shown without a login.
 
 Signed-in users also get `/api/v1/library/` (their shelf) and `/api/v1/library/progress/…`
 (listening position per chapter), both scoped to the authenticated user. When
-`AAB_JWT_SECRET` is unset, these account routes return `403 auth_disabled` and the instance
-keeps its single-operator behavior.
+`AAB_JWT_SECRET` is unset, these account routes return `403 auth_disabled` and nothing is
+usable without signing in (the web app renders nothing until login).
 
 ### Next.js web app (optional build)
 
@@ -122,9 +225,9 @@ npm install                       # once; npm workspaces, no pnpm/corepack neede
 ./scripts/dev-web.sh              # starts API + worker if needed, then Next on :3000
 ```
 
-Open <http://localhost:3000>. The app has three screens: **Listen** (catalogue, cast, chapter
-generation, playback, upload), **Library** (your shelf with deep links back to the player) and
-**Admin** (tabbed overview, jobs, books, flags and providers). Next rewrites `/api/*` and
+Open <http://localhost:3000>. The app has three screens: **Listen** (catalogue, cast, base voice,
+chapter generation, playback, upload), **Library** (your shelf with deep links back to the
+player) and **Admin** (tabbed overview, jobs, books, flags and providers). Next rewrites `/api/*` and
 `/media/*` to `AAB_API_URL` (default `http://localhost:8000`), so the browser makes same-origin
 requests — the HttpOnly refresh cookie and `?token=` media links work unchanged.
 
@@ -160,14 +263,87 @@ cancellation in this version). Every mutation appends an `admin_audit` row with 
 after and reason in the same transaction. The web UI requires a typed reason for every
 mutation. Full audit browsing, budgets, provider routing and cast approval remain future work.
 
+## Production
+
+Step 0 of the roadmap: the operational base every deployment should have.
+
+### Monitoring and alerting
+
+The **monitoring profile** runs the monitoring stack the product already emits metrics for:
+Prometheus, Alertmanager and Grafana — all self-hosted and free, no external services:
+
+```bash
+docker compose --profile monitoring up -d
+```
+
+- **API metrics**: `GET /api/v1/metrics` (or the `/api` alias) — HTTP request counters and
+  duration histograms by route, plus DB gauges: jobs by state, job events by type, works by
+  status, users, media bytes.
+- **Worker metrics**: `:9100/metrics` — worker loop ticks, loop errors, jobs handled by kind.
+- **Dashboards**: Grafana at `:3001` (admin: `admin`/`admin` unless you set
+  `AAB_GRAFANA_ADMIN_PASSWORD`).
+- **Alert rules** in `infra/monitoring/prometheus/alerts.yml`: API down, p95 latency, 5xx rate,
+  job terminal failures, dead-letter, stuck queues, worker loop errors.
+- **Notifications**: configure SMTP in `infra/monitoring/alertmanager.yml` or a webhook to any
+  HTTPS endpoint you run (ntfy, your incident channel, …).
+
+Alert runbook: [docs/runbooks/monitoring-alerts.md](docs/runbooks/monitoring-alerts.md).
+
+### Security hardening
+
+- **Rate limits** (per user/IP): uploads 12/min, chapter renders 4/min, catalogue search 60/min,
+  auth 10/min, everything else 600/min. Tunable via `AAB_RATE_LIMIT_*`; `0` disables.
+- **Security headers** on every response (`X-Content-Type-Options: nosniff`, `X-Frame-Options:
+  DENY`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`, HSTS when
+  `AAB_PUBLIC_BASE_URL` is https).
+- **Upload validation**: magic-byte/suffix mismatches rejected, EPUB entry and decompressed-size
+  caps (the zip-bomb class), canonical `rights_basis` set, language and length caps.
+- **Account policy**: passwords ≥ 12 (`AAB_MIN_PASSWORD_LENGTH`), sliding-window login lockout
+  (5 attempts/15 min, `AAB_LOGIN_MAX_ATTEMPTS`/`AAB_LOGIN_LOCKOUT_SECONDS`).
+- **Audit log**: `admin_audit` covers admin mutations **and** `book.upload`, `user.register`,
+  `user.login`, `user.refresh`, `user.logout`.
+- **Log hygiene**: tokens never appear in logs; failed logins are logged by email + IP only.
+
+### Backups and restore
+
+```bash
+./scripts/backup.sh                    # DB snapshot (SQLite backup API — consistent while running) + media
+./scripts/backup.sh --keep 7           # keep newest 7 (AAB_BACKUP_KEEP)
+./scripts/backup.sh list               # list backups
+./scripts/backup.sh verify <dir>       # integrity check + row counts
+./scripts/restore.sh <backup-dir>      # stop → verify → restore → start; stack mode detected
+```
+
+- Backups land under `AAB_BACKUP_DIR` (default `$AAB_HOME/backups`).
+- Models are excluded by design (re-downloadable via `scripts/setup_tts.sh`).
+- Restore drill: take a backup, stop the stack, delete the live db+media,
+  `./scripts/restore.sh <dir>`, verify health + one chapter plays. Runbook:
+  [docs/runbooks/backup-restore.md](docs/runbooks/backup-restore.md).
+- `systemd/aab-backup.service` + `aab-backup.timer`: daily at 02:00, `Persistent=true`.
+
+### TLS front door (edge)
+
+```bash
+docker compose --profile edge up -d    # Caddy: :443 (TLS) + :80 (redirect)
+```
+
+Routes `/api/*` and `/media/*` to the API, `/*` to the web app. Set
+`AAB_PUBLIC_BASE_URL=https://…` — the refresh cookie becomes `Secure` and media auth tokens keep
+working through the proxy. Runbook: [docs/runbooks/edge-tls.md](docs/runbooks/edge-tls.md).
+
+### Native systemd hosting (one machine)
+
+Units for API, worker and the backup timer: [docs/runbooks/native-systemd.md](docs/runbooks/native-systemd.md).
+
 ## Docker (full stack)
 
 Everything — API, worker and the built Next.js web app — comes up with one command. Docker and
-Compose are the only requirements; no local Python, Node or model download is needed.
+Compose are the only requirements; no local Python or Node is needed (the Kokoro voice model is
+fetched into the data volume on first start).
 
 ```bash
 cp .env.example .env          # optional; the defaults work out of the box
-docker compose up --build -d
+docker compose up -d          # builds from source when it changed, then starts
 ```
 
 - Web: <http://localhost:3000> (typed Next.js app, proxies `/api/*` and `/media/*` to the API)
@@ -175,24 +351,145 @@ docker compose up --build -d
 - Data: named volume `aab-data` holds the SQLite DB, uploads, audio and models;
   `docker compose down -v` deletes it.
 
-The Python image defaults to the lean `dev` extras, so speech comes from the deterministic fake
-provider. For real local Kokoro voices, build with the model extras and run the one-shot
-download into the same volume:
+Kokoro is baked into the Python image and the first start downloads its ~116 MB of weights into
+the `aab-data` volume (the entrypoint does this before the API starts). Subsequent starts reuse
+them. If the download cannot happen (offline install), the provider chain falls back to the
+deterministic test voice so the rest of the pipeline still works.
 
-```bash
-AAB_PY_EXTRAS=kokoro,dev docker compose build --no-cache
-docker compose --profile models run --rm models
-docker compose up -d
-```
+Accounts are opt-in: set `AAB_JWT_SECRET` in `.env` to a long random value (≥ 32 bytes) to
+enable local email/password accounts and gate the admin panel. The default is empty, which runs
+in single-operator mode; no signing key is shipped.
 
-Only rights-cleared content should be uploaded to a publicly reachable instance: with no
-`AAB_JWT_SECRET` or `AAB_ADMIN_TOKEN`, write endpoints are open (single-operator mode). Set
-both in `.env` before exposing ports. `AAB_PUBLIC_BASE_URL` should match the browser-facing
-origin; the default assumes the web app on port 3000.
+Only rights-cleared content should be uploaded to a publicly reachable instance. Set
+`AAB_ADMIN_TOKEN` as well if you want a break-glass operator credential. `AAB_PUBLIC_BASE_URL`
+should match the browser-facing origin; the default assumes the web app on port 3000.
 
 `AAB_ROLE` selects the process inside the Python image (`api`, `worker`, `all`, `models`); a
 bare `docker run` defaults to `all`, starting API and worker together. CI builds both images and
 boots the stack on every push.
+
+Both processes run a startup preflight. An unwritable data/media/models directory, an
+unreachable database, or an unusable secrets master key aborts startup with a named check; a
+missing LLM route, an undecryptable provider key, a short auth secret, or a missing `ffmpeg`
+is logged as a warning and the documented fallback applies. A stop request gives the worker
+60 seconds (`stop_grace_period`) to requeue the in-flight job at its next chapter checkpoint
+instead of leaving it leased.
+
+## Scanned PDFs: LLM chapter detection + character discovery
+
+Some PDFs (especially scans) have no extractable text layer — or a broken one. The worker
+detects the weak rule-based parse of such books and upgrades them via a **local LLM**
+(`python/src/aab_llm/`):
+
+1. **OCR the pages** — the Ollama vision model (`lfm3-omni:2b`) reads page images rendered
+   by `pdftoppm` (~60 s/page; tesseract fallback via `AAB_OCR_PROVIDER`).
+2. **Identify chapters** — the text model lists chapter entries from OCR windows of 5 pages.
+   Start pages are resolved **deterministically**: the first standalone title line after the
+   Contents page (e.g. `Chapter 1\nThe Diamond` → page 13 in *Hunting Adeline*), not the
+   Contents page where the model tends to guess.
+3. **Character discovery** — the cast is read from the first pages of OCR text; if empty or
+   weak, a base set is built from web search (SearxNG → Bing → DuckDuckGo) and merged with the
+   model's findings.
+
+Budgets keep it from "running through the whole book after a few attempts": identification
+stops after `AAB_LLM_SCAN_MAX_EMPTY` consecutive empty windows or `AAB_LLM_SCAN_TIMEOUT_MIN`
+wall clock (default: give up after 2 empty windows), and OCR itself is still needed to build
+the book text. Fallbacks at every step: no provider → rules-only; JSON errors → retry, then
+rules; OCR failure → rules.
+
+**Every book** (not only scans) now passes its final cast through one strict verification
+call. The deterministic extractor supplies candidates with short context snippets, and the
+LLM decides which of them are actual story participants. That removes false positives like
+`God` from "even God would say ..." and `Fuck` from an exclamation, canonicalises names
+(`Darcy` → `Mr. Darcy`), and returns voice persona cues. Those cues select persona-matched
+Kokoro presets — a gender presentation cue, accent hint and style notes choose from the
+provider's tagged voice bank, with a stable hash tie-break. Distinct presets are preferred;
+if the bank is exhausted a small deterministic speed offset keeps repeated voices apart.
+Set `AAB_LLM_VERIFY_CAST=required` on unattended installs so a missing model fails loudly
+instead of silently restoring the old heuristic cast.
+
+**Chapter attribution** is lazy: it happens when a chapter is first rendered, not during
+ingest. The worker sends that chapter's ordered narration and dialogue lines to the dedicated
+`attribution` route together with the accepted cast. The reply is a compact
+`[[line, cast_index], ...]` map, where index `0` means the neutral base voice. The model
+chooses speakers only — it never chooses a voice preset. Heading lines and operator
+corrections never enter the pass. The answer is cached per chapter against the chapter
+content hash, the cast hash, the prompt version and the route, so re-renders cost nothing. The
+chapter title is given as context and prefixed onto the chapter's first line
+(`[CHAPTER TITLE: …]`), which improves first-line speaker decisions.
+
+Windows are sized from the provider's actual context budget **and** its output cap: a
+window never asks for more `[[line, cast_index]]` pairs than `max_tokens` can answer in
+one reply. A model that answers with a valid but empty list for a narration-only window
+has said "base voice"; that is accepted, not treated as a failure, and a window that
+keeps coming back empty is not split recursively. The cached-pass key includes the prompt
+version, and it is `attribution-2`, so older cached passes are re-attributed on next render.
+
+The budget is resolved from, in order: the provider's explicit `context_window` override, a runtime query to the endpoint
+(Ollama `/api/show` and `/api/ps`, llama.cpp `/props`, OpenAI-compatible `/v1/models`), a small
+model-family registry, and finally `AAB_ATTRIBUTION_CONTEXT_TOKENS`. Truncated or malformed
+windows shrink and retry instead of failing the chapter. Lines the model leaves unresolved
+keep their deterministic ingest guess; unresolved narration then goes through the rule-first
+first-person check, which requires an accepted cast name and verbatim evidence. A
+deterministic narration-mode check also strips any character voice the model assigns to
+third-person narration or speech tags such as "she said." No route, or
+`AAB_LLM_ATTRIBUTION=off`, runs the deterministic path alone; `required` fails the render
+instead.
+
+Dialogue attribution still starts with the deterministic ingest parser. This pass may
+override a low-confidence guess but never a manual correction, and a correction made after
+ingest is applied at the next render. Existing books pick up the new attribution on their next
+render; old audio remains playable and there is no bulk backfill.
+
+### Admin-managed LLM providers
+
+The LLM endpoints are configured at runtime in **Admin → Language models**, not in the
+environment. Providers and per-task routes live in the database (`llm_providers`,
+`llm_routes`); the API key is entered once in the admin page, encrypted at rest with Fernet
+(`AAB_SECRETS_KEY`, or a generated `0600` key file under the data directory), and decrypted
+only when a worker builds a client for a job. The API never returns the key — only `has_key`
+and the last four characters. Every mutation is audited without the key.
+
+Four tasks are routed independently:
+
+| Task | What it does | Safe default |
+|---|---|---|
+| `vision` | OCR of scanned pages | local Ollama |
+| `chapters` | Chapter-list detection when the Contents page fails | local Ollama or a fast route |
+| `cast` | Final cast verification and persona hints | a capable route |
+| `attribution` | Lazy per-chapter speaker attribution (dialogue + narration) | the `cast` route unless changed |
+
+A route has an optional, explicit fallback. `cast` **never** silently falls back to a different
+provider: a wrong voice is worse than the neutral base voice, so a failed call goes to the
+deterministic conservative path and the book is flagged for attention. Auth failures never
+trigger fallback. The adapter does not send `response_format` (routers reject or ignore it),
+requests JSON in the prompt, retries a truncated answer with a larger budget, and logs the
+served model, `X-Routed-Via`, usage and latency.
+
+Cast verification is batched (eight candidates per call). A truncated answer is split and
+retried, and a failed batch degrades only its own names. A small gender-and-alias follow-up
+runs for characters whose voice cue is still unknown; this LLM answer is the only evidence
+allowed to hard-block an opposite-gender voice, so noisy pronoun heuristics never assign a
+male voice to a female lead (or vice versa). Unknown gender stays deterministic and is
+marked unverified.
+
+Reasoning models can spend the output budget on hidden thinking. The **Test** button on a
+provider probes five known off-switches (`reasoning_effort`, `reasoning`, `thinking`, and
+`chat_template_kwargs` variants) and stores only a verified winner on the provider row;
+jobs send that one knob and never stack multiple vendor-specific fields.
+
+**Privacy:** a remote provider receives book text. The admin page warns when a provider is
+not on `localhost`, and `vision` defaults to the local model so scanned books are not sent
+off-machine unless you choose it. The bundled `freellmapi` router is a personal
+experimentation service; treat it as a third party, not as private infrastructure.
+
+`AAB_LLM_*` variables remain only as bootstrap values for the built-in local provider. Set
+`AAB_LLM_PROVIDER=none` for a rules-only deployment (a global kill switch that leaves the
+admin registry intact).
+
+Validated against the real book: OCR of pages 1–5 returns the full chapter list
+(`1. The Diamond`, `2. The Hunter`, …), and the deterministic start resolution maps
+*The Diamond* to page 13, where the body line `The Diamond` appears.
 
 ## Configuration
 
@@ -202,11 +499,45 @@ boots the stack on every push.
 | `AAB_DATABASE_URL` | `sqlite:///$AAB_HOME/aab.db` | Any SQLAlchemy URL; Postgres for scale |
 | `AAB_MEDIA_DIR` | `$AAB_HOME/media` | Segment WAVs, chapter masters, manifests, uploads |
 | `AAB_MODELS_DIR` | `$AAB_HOME/models` | Kokoro ONNX weights and voice bank |
-| `AAB_TTS_PROVIDER` | `auto` | `auto`, `kokoro` or `fake`; `auto` uses Kokoro when present |
+| `AAB_TTS_PROVIDER` | `auto` | `auto`, `supertonic3`, `kokoro` or `fake`; `auto` prefers Supertonic 3, then Kokoro, then `fake`. Admin DB routing wins |
+| `AAB_KOKORO_DEVICE` | `auto` | Kokoro ONNX device: `auto` prefers CUDA when usable, `gpu` requires CUDA, `cpu` forces CPU |
+| `AAB_TTS_DEVICE` | `auto` | Device for local TTS engines: `auto` (prefer GPU when usable, else CPU), `gpu`, `cpu`. Per-provider admin override wins |
+| `AAB_LLM_PROVIDER` | `ollama` | Bootstrap LLM mode: `ollama`, `llama_server`, `auto`, or `none` (rules-only kill switch) |
+| `AAB_OLLAMA_BASE_URL` / `AAB_LLM_MODEL` | `http://127.0.0.1:11434` / `lfm3-omni:2b` | Bootstrap local provider and model (admin-managed routes take over at runtime) |
+| `AAB_OLLAMA_TIMEOUT` | `600` | Per-call timeout (vision OCR is slow) |
+| `AAB_LLM_BASE_URL` / `AAB_LLM_MODEL` / `AAB_LLM_API_KEY` | — | Legacy bootstrap for `llama_server`; prefer **Admin → Language models** (keys are encrypted at rest) |
+| `AAB_OCR_PROVIDER` | `auto` | `auto`, `ollama` (vision) or `tesseract` |
+| `AAB_SEARCH_URL` / `AAB_SEARCH_LIMIT` | — / `5` | SearxNG endpoint for the character base set (else DuckDuckGo HTML) |
+| `AAB_LLM_SCAN_WINDOW` / `AAB_LLM_SCAN_FULL` | `5` / `0` | Pages per LLM call; `1` scans to the end of the book |
+| `AAB_LLM_SCAN_MAX_EMPTY` / `AAB_LLM_SCAN_TIMEOUT_MIN` | `2` / `10` | Identification budgets — stop early instead of running the whole book |
+| `AAB_CHARACTER_SEARCH_LIMIT` | `10` | Pages of OCR text used for the LLM character scan |
+| `AAB_LLM_VERIFY_CAST` | `auto` | Final cast verification and the narration fallback: `auto` uses the LLM when configured and falls back conservatively, `required` fails on an unverified cast or an unresolved first-person speaker, `off` restores heuristic-only casting and the base voice |
+| `AAB_CAST_VERIFY_LIMIT` / `AAB_CAST_CONTEXT_SNIPPETS` | `24` / `2` | Max candidates per verification call; context windows per candidate |
+| `AAB_LLM_ATTRIBUTION` | `auto` | Chapter attribution: `auto` uses the `attribution` route and falls back to the deterministic rules, `required` fails the render instead, `off` skips the LLM pass entirely |
+| `AAB_ATTRIBUTION_CONTEXT_TOKENS` | `4096` | Last-resort input context when the provider exposes no window and the model registry has no hint |
+| `AAB_ATTRIBUTION_MAX_WINDOWS` | `40` | Hard cap on model calls/windows per chapter, so a bad chapter cannot loop |
+| `AAB_PERSONA_VOICES` | `on` | Choose Kokoro presets from verified voice persona (gender cue, accent, style) instead of alphabetical rotation |
 | `AAB_ADMIN_TOKEN` | empty | Shared token for write endpoints; empty means open |
-| `AAB_JWT_SECRET` | empty | Enables local accounts when set (use ≥ 32 bytes); empty = single-operator |
+| `AAB_JWT_SECRET` | empty | Enables local accounts when set (use ≥ 32 bytes); empty = single-operator; no default key is shipped |
+| `AAB_SECRETS_KEY` | empty | Master key for LLM provider keys stored in the database; empty generates a `0600` key file under `AAB_HOME` |
 | `AAB_PUBLIC_BASE_URL` | `http://localhost:8000` | Used when building absolute URLs; HTTPS makes the refresh cookie Secure |
 | `AAB_API_URL` | `http://localhost:8000` | Where the Next.js dev server proxies `/api/*` and `/media/*` |
+| `AAB_RATE_LIMIT_DEFAULT` | `600/60` | Sliding-window limit for the rest of the API; `capacity/window_seconds`; `0` disables |
+| `AAB_RATE_LIMIT_SEARCH` | `60/60` | Catalogue search (`GET /books`) |
+| `AAB_RATE_LIMIT_UPLOAD` | `12/60` | Upload intent (`POST /books`) |
+| `AAB_RATE_LIMIT_GENERATE` | `4/60` | Chapter render requests (`POST .../audio`) |
+| `AAB_RATE_LIMIT_AUTH` | `10/60` | Login/register/refresh |
+| `AAB_MIN_PASSWORD_LENGTH` | `12` | Minimum account password length |
+| `AAB_LOGIN_MAX_ATTEMPTS` | `5` | Failed logins per window before lockout |
+| `AAB_LOGIN_LOCKOUT_SECONDS` | `900` | Lockout duration after the threshold |
+| `AAB_WORKER_METRICS_PORT` | `9100` | Worker Prometheus metrics port; `0` disables |
+| `AAB_BACKUP_DIR` | `$AAB_HOME/backups` | Backup destination (`scripts/backup.sh`) |
+| `AAB_BACKUP_KEEP` | `7` | Backups retained by `make --keep` |
+| `AAB_PROMETHEUS_PORT` | `9090` | Prometheus (monitoring profile) |
+| `AAB_ALERTMANAGER_PORT` | `9093` | Alertmanager (monitoring profile) |
+| `AAB_GRAFANA_PORT` | `3001` | Grafana (monitoring profile) |
+| `AAB_GRAFANA_ADMIN_USER` / `AAB_GRAFANA_ADMIN_PASSWORD` | `admin` | Grafana (monitoring profile) |
+| `AAB_EDGE_HTTPS_PORT` / `AAB_EDGE_HTTP_PORT` | `443` / `80` | Edge TLS front door (edge profile) |
 | `HOST` / `PORT` | `0.0.0.0` / `8000` | Bind address for `scripts/dev.sh` |
 
 ## How the audio is keyed
@@ -219,7 +550,16 @@ The speaker slot is the *voice*, never a per-book character id. That is what all
 line, spoken by the same voice, to be reused across two different books: in the verified run
 the second book paid for nothing. A character's identity is a voice-preset binding
 (`characters` → `voice_profiles`), so changing one character's voice invalidates only that
-character's segments.
+character's segments. Both dialogue and narration are attributed per segment at render time;
+a line with no accepted speaker stays unattributed and uses the base voice.
+
+`POST /chapters/{id}/audio` with `{"force": true}` re-renders only when the chapter's voice
+assignments changed since the current master was built. The render set stores a voice hash
+and a generation counter: an unchanged chapter returns its ready audio, while a changed one
+queues a fresh generation under a new job idempotency key. Masters are written under
+`master-gN`, and the manifest is atomically replaced only when the new audio is complete, so
+old audio keeps playing until the replacement is ready. Book detail and Admin mark chapters
+whose audio is stale; no blind "rebuild everything" endpoint exists.
 
 ## Layout
 

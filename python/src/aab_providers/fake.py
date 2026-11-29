@@ -11,9 +11,9 @@ import hashlib
 import math
 from array import array
 
-from . import AudioPart, TTSLine, TTSProvider, Voice
+from aab_core import Settings
 
-_FRAME = 1.0 / 60.0
+from . import AudioPart, TTSLine, TTSProvider, Voice
 
 
 class FakeProvider(TTSProvider):
@@ -23,9 +23,14 @@ class FakeProvider(TTSProvider):
     weights_sha256 = "0" * 64
     max_chars_per_line = 320
     presets = [
-        "narrator_warm", "voice_a", "voice_b", "voice_c", "voice_d",
+        "base_warm", "voice_a", "voice_b", "voice_c", "voice_d",
         "voice_e", "voice_f", "voice_g", "voice_h",
     ]
+
+    def __init__(self, settings: Settings | None = None) -> None:
+        # Settings are unused by the fake provider; the chain calls every
+        # provider with the same signature.
+        _ = settings
 
     def synthesize(self, lines: list[TTSLine], voice: Voice) -> list[AudioPart]:
         parts = []
@@ -34,7 +39,7 @@ class FakeProvider(TTSProvider):
             duration = max(0.45, len(line.text) / 14.5) / rate
             parts.append(AudioPart(
                 line_id=line.line_id,
-                pcm=self._render(line.text, voice.preset_id or "narrator_warm", duration,
+                pcm=self._render(line.text, voice.preset_id or "base_warm", duration,
                                  line.emotion),
                 sample_rate=self.sample_rate,
                 duration_ms=int(duration * 1000),

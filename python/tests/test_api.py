@@ -100,10 +100,10 @@ def test_upload_creates_book_and_ingests(settings) -> None:
     detail = client.get(f"/api/v1/books/{result['book_id']}").json()
     assert detail["work"]["status"] == "ready"
     assert [c["title"] for c in detail["chapters"]] == ["Chapter I", "Chapter II"]
-    assert any(member["name"] == "Narrator" for member in detail["cast"])
+    assert any(member["name"] == "Base voice" for member in detail["cast"])
     assert {c["status"] for c in detail["chapters"]} == {"not_started"}
-    assert {"id", "ordinal", "title", "word_count", "status", "progress", "total"} == \
-        set(detail["chapters"][0])
+    assert {"id", "ordinal", "title", "word_count", "pov_label", "status", "progress",
+            "total", "rendering", "audio_stale"} == set(detail["chapters"][0])
 
 
 def test_v1_catalogue_is_paginated_legacy_is_bare(settings) -> None:
@@ -129,18 +129,76 @@ def test_upload_rejects_unsupported_format_with_envelope(settings) -> None:
     client = make_client(settings)
     response = client.post(
         "/api/v1/books",
-        files={"file": ("book.pdf", b"%PDF-1.7 fake", "application/pdf")},
+        files={"file": ("book.mobi", b"MZ....", "application/x-mobipocket")},
         data={"title": "Nope"},
     )
     assert response.status_code == 422
     body = response.json()
     assert body["code"] == "invalid_input"
-    assert "pdf" in body["message"].lower()
+    assert "mobi" in body["message"].lower()
+
+
+def test_pdf_and_docx_uploads_accepted_at_upload_time(settings) -> None:
+    client = make_client(settings)
+    r1 = client.post(
+        "/api/v1/books",
+        files={"file": ("book.pdf", b"%PDF-1.7 fake", "application/pdf")},
+        data={"title": "PDF"},
+    )
+    assert r1.status_code == 201, r1.text
+    r2 = client.post(
+        "/api/v1/books",
+        files={"file": ("book.docx", b"PK\x03\x04word", "application/zip")},
+        data={"title": "DOCX"},
+    )
+    assert r2.status_code == 201, r2.text
+
+
+def test_presigned_upload_flow(token_settings) -> None:
+    client = make_client(token_settings)
+    admin = {"x-admin-token": "secret"}
+    r = client.post("/api/v1/books/presign", headers=admin,
+                    data={"filename": "sample.txt", "title": "Presigned Book"})
+    assert r.status_code == 201, r.text
+    body = r.json()
+    assert body["book_id"].startswith("bk_")
+    assert body["upload_url"].startswith("/media/uploads/")
+    assert body["upload_token"]
+    assert body["expires_at"]
+
+    r2 = client.put(f"{body['upload_url']}?token={body['upload_token']}",
+                    files={"file": ("sample.txt", SAMPLE.read_bytes())})
+    assert r2.status_code == 202, r2.text
+
+    run_jobs(client)
+    detail = client.get(f"/api/v1/books/{body['book_id']}", headers=admin).json()
+    assert detail["work"]["status"] == "ready"
+
+
+def test_presigned_upload_rejects_bad_token(token_settings) -> None:
+    client = make_client(token_settings)
+    r = client.post("/api/v1/books/presign",
+                    headers={"x-admin-token": "secret"},
+                    data={"filename": "sample.txt"})
+    assert r.status_code == 201
+    body = r.json()
+    r2 = client.put(f"{body['upload_url']}?token=wrong-token",
+                    files={"file": ("sample.txt", b"anything")})
+    assert r2.status_code == 404
+
+
+def test_presigned_upload_requires_secret(settings) -> None:
+    client = make_client(settings)  # open instance: no token, no JWT secret
+    r = client.post("/api/v1/books/presign", data={"filename": "sample.txt"})
+    # Forbidden is 404 by design: it never confirms what exists.
+    assert r.status_code == 404
+    assert r.json()["code"] == "forbidden"
+    assert "AAB_ADMIN_TOKEN" in r.json()["message"]
 
 
 def test_upload_rejects_oversize(settings) -> None:
     client = make_client(settings)
-    big = b"x" * (25 * 1024 * 1024 + 1)
+    big = b"x" * (30 * 1024 * 1024 + 1)
     response = client.post(
         "/api/v1/books",
         files={"file": ("big.txt", big, "text/plain")},
@@ -204,6 +262,51 @@ def test_request_render_poll_render_download(settings) -> None:
     assert manifest["master_url"].startswith("/media/")
     assert all(s["render_key"].startswith("rk1:") for s in manifest["segments"])
     assert {"Elizabeth", "Darcy"} <= {s["speaker"] for s in manifest["segments"]}
+
+
+def test_force_render_is_gated_by_the_voice_hash(settings) -> None:
+    client = make_client(settings)
+    book_id = upload(client)["book_id"]
+    run_jobs(client)
+    detail = client.get(f"/api/v1/books/{book_id}").json()
+    chapter_id = detail["chapters"][0]["id"]
+    character = next(member for member in detail["cast"]
+                     if member["character_id"] and member["name"] == "Elizabeth")
+
+    client.post(f"/api/v1/chapters/{chapter_id}/audio")
+    run_jobs(client)
+    first = client.post(f"/api/v1/chapters/{chapter_id}/audio", json={"force": True})
+    assert first.status_code == 202
+    assert first.json()["forced"] is False
+    assert first.json()["render_generation"] == 1
+
+    with client.app.state.engine.begin() as conn:
+        db.assign_narration_speaker(conn, chapter_id, character["character_id"])
+
+    changed = client.post(f"/api/v1/chapters/{chapter_id}/audio",
+                          json={"force": True, "reason": "voice changed"})
+    assert changed.status_code == 202
+    assert changed.json()["forced"] is True
+    assert changed.json()["render_generation"] == 2
+    run_jobs(client)
+
+    manifest = client.get(f"/api/v1/chapters/{chapter_id}/audio").json()
+    assert manifest["render_generation"] == 2
+    assert "master-g2" in manifest["master_url"]
+    assert manifest["voice_hash"]
+
+    # The replacement is now current: another force is a no-op.
+    again = client.post(f"/api/v1/chapters/{chapter_id}/audio", json={"force": True})
+    assert again.status_code == 202
+    assert again.json()["forced"] is False
+    assert again.json()["render_generation"] == 2
+
+    with client.app.state.engine.connect() as conn:
+        audit = conn.execute(
+            db.admin_audit.select()
+            .where(db.admin_audit.c.action == "chapter.rerender")
+        ).mappings().all()
+    assert len(audit) == 1
 
 
 def test_pending_chapter_returns_202(settings) -> None:
@@ -273,6 +376,86 @@ def test_generate_book_enqueues_every_chapter(settings) -> None:
     run_jobs(client)
     detail = client.get(f"/api/v1/books/{book_id}").json()
     assert {c["status"] for c in detail["chapters"]} == {"ready"}
+
+
+def _drop_chapter_body(client: TestClient, chapter_id: str, *, status: str = "parsing") -> None:
+    """Mimic progressive ingest: chapter row exists, body not stored yet."""
+    with client.app.state.engine.begin() as conn:
+        revision_id = conn.execute(
+            sa.select(db.chapters.c.revision_id).where(db.chapters.c.id == chapter_id)
+        ).scalar_one()
+        segment_ids = sa.select(db.narration_segments.c.id).where(
+            db.narration_segments.c.chapter_id == chapter_id)
+        conn.execute(sa.delete(db.performance_directives).where(
+            db.performance_directives.c.segment_id.in_(segment_ids)))
+        conn.execute(sa.delete(db.narration_segments).where(
+            db.narration_segments.c.chapter_id == chapter_id))
+        conn.execute(sa.delete(db.blocks).where(db.blocks.c.chapter_id == chapter_id))
+        db.set_revision_status(conn, revision_id, status)
+
+
+def test_book_detail_surfaces_chapters_while_parsing(settings) -> None:
+    client = make_client(settings)
+    book_id = upload(client)["book_id"]
+    run_jobs(client)
+    chapters = client.get(f"/api/v1/books/{book_id}").json()["chapters"]
+    _drop_chapter_body(client, chapters[1]["id"])
+
+    detail = client.get(f"/api/v1/books/{book_id}").json()
+    by_id = {chapter["id"]: chapter for chapter in detail["chapters"]}
+    assert by_id[chapters[0]["id"]]["status"] == "not_started"
+    assert by_id[chapters[1]["id"]]["status"] == "processing"
+
+    # A chapter whose body has not streamed in yet answers 409, not a worker failure.
+    response = client.post(f"/api/v1/chapters/{chapters[1]['id']}/audio")
+    assert response.status_code == 409
+    assert response.json()["code"] == "conflict"
+    assert "still being processed" in response.json()["message"]
+
+
+def test_book_detail_flags_fallback_voices(settings) -> None:
+    client = make_client(settings)
+    book_id = upload(client)["book_id"]
+    run_jobs(client)
+    assert client.get(f"/api/v1/books/{book_id}").json()["needs_attention"] is True
+
+    # Without a model, every voice is a deterministic fallback. Marking all decisions
+    # verified must clear the flag; no book-specific state is involved.
+    with client.app.state.engine.begin() as conn:
+        for table in (db.voice_profiles, db.characters):
+            rows = conn.execute(sa.select(table.c.id, table.c.persona).where(
+                table.c.work_id == book_id)).mappings().all()
+            for row in rows:
+                persona = dict(row["persona"] or {})
+                persona["verified_by"] = "llm"
+                conn.execute(sa.update(table).where(table.c.id == row["id"]).values(
+                    persona=persona))
+    assert client.get(f"/api/v1/books/{book_id}").json()["needs_attention"] is False
+
+
+def test_chapter_without_segments_is_rejected_after_ingest(settings) -> None:
+    client = make_client(settings)
+    book_id = upload(client)["book_id"]
+    run_jobs(client)
+    chapters = client.get(f"/api/v1/books/{book_id}").json()["chapters"]
+    _drop_chapter_body(client, chapters[1]["id"], status="ready")
+
+    detail = client.get(f"/api/v1/books/{book_id}").json()
+    assert {c["id"]: c["status"] for c in detail["chapters"]}[chapters[1]["id"]] == "empty"
+    response = client.post(f"/api/v1/chapters/{chapters[1]['id']}/audio")
+    assert response.status_code == 409
+    assert "no narration segments" in response.json()["message"]
+
+
+def test_generate_book_skips_chapters_still_processing(settings) -> None:
+    client = make_client(settings)
+    book_id = upload(client)["book_id"]
+    run_jobs(client)
+    chapters = client.get(f"/api/v1/books/{book_id}").json()["chapters"]
+    _drop_chapter_body(client, chapters[1]["id"])
+
+    body = client.post(f"/api/v1/books/{book_id}/generate").json()
+    assert body == {"chapters": 1, "jobs_created": 1}
 
 
 # ---------------------------------------------------------------- auth and privacy
@@ -384,3 +567,94 @@ def test_index_serves_player(settings) -> None:
     response = client.get("/")
     assert response.status_code == 200
     assert "Open Audio Book" in response.text
+
+
+# ---------------------------------------------------------------- bookbrain (phase 3)
+
+def test_phase3_bookbrain_recorded(settings) -> None:
+    client = make_client(settings)
+    book_id = upload(client)["book_id"]
+    run_jobs(client)
+    detail = client.get(f"/api/v1/books/{book_id}").json()
+    assert detail["work"]["status"] == "ready"
+
+    # Characters carry aliases + dialogue evidence.
+    chars = client.get("/api/v1/admin/characters").json()["characters"]
+    assert chars
+    assert all({"id", "name", "aliases", "evidence"} <= set(c) for c in chars)
+
+    # Segments carry attribution states; the segments endpoint exposes text hashes.
+    chapter_id = detail["chapters"][0]["id"]
+    with client.app.state.engine.connect() as conn:
+        rows = db.chapter_segments(conn, chapter_id)
+    assert rows and all(row["attribution_state"] for row in rows)
+    r = client.get(f"/api/v1/chapters/{chapter_id}/segments")
+    assert r.status_code == 200
+    assert all(s["text_hash"] for s in r.json()["segments"])
+
+    # Scenes and chapter summaries are recorded.
+    with client.app.state.engine.connect() as conn:
+        scenes = db.list_scenes(conn, chapter_id=chapter_id)
+    assert scenes and all(s["start_block"] <= s["end_block"] for s in scenes)
+    summary = client.get(f"/api/v1/chapters/{chapter_id}/summary").json()
+    assert isinstance(summary["summary"], str) and summary["summary"]
+
+
+def test_chapter_summary_endpoint(settings) -> None:
+    client = make_client(settings)
+    book_id = upload(client)["book_id"]
+    run_jobs(client)
+    chapter_id = first_chapter(client, book_id)
+    r = client.get(f"/api/v1/chapters/{chapter_id}/summary")
+    assert r.status_code == 200
+    assert r.json()["chapter_id"] == chapter_id
+    assert r.json()["summary"]
+    assert client.get("/api/v1/chapters/ch_missing/summary").status_code == 404
+
+
+def test_dialogue_correction_applies_on_reprocess(settings) -> None:
+    client = make_client(settings)
+    book_id = upload(client)["book_id"]
+    run_jobs(client)
+    chapter_id = first_chapter(client, book_id)
+    with client.app.state.engine.connect() as conn:
+        rows = db.chapter_segments(conn, chapter_id)
+    dialogue = next((r for r in rows if r["kind"] == "dialogue"
+                     and r["speaker_kind"] == "character"), None)
+    assert dialogue is not None
+
+    r = client.post(f"/api/v1/admin/chapters/{chapter_id}/corrections",
+                    json={"segment_text_hash": dialogue["text_hash"],
+                          "speaker_name": "Corrected Speaker", "reason": "re-voice"})
+    assert r.status_code == 201, r.text
+    trail = client.get("/api/v1/admin/dialogue-corrections").json()["corrections"]
+    assert trail[0]["speaker_name"] == "Corrected Speaker"
+
+    # Reprocess the revision: wipe the derived rows (the overlay is the test subject)
+    # and re-run ingest.
+    with client.app.state.engine.begin() as conn:
+        revision_id = db.get_chapter(conn, chapter_id)["revision_id"]
+        work_id = db.get_revision(conn, revision_id)["work_id"]
+        chapter_ids = [c["id"] for c in db.list_chapters(conn, work_id)]
+        conn.execute(sa.delete(db.blocks).where(db.blocks.c.chapter_id.in_(chapter_ids)))
+        conn.execute(sa.delete(db.performance_directives).where(
+            db.performance_directives.c.segment_id.in_(
+                sa.select(db.narration_segments.c.id)
+                .where(db.narration_segments.c.chapter_id.in_(chapter_ids)))))
+        conn.execute(sa.delete(db.narration_segments).where(
+            db.narration_segments.c.chapter_id.in_(chapter_ids)))
+        for table in (db.chapter_summaries, db.scenes):
+            conn.execute(sa.delete(table).where(table.c.revision_id == revision_id))
+        conn.execute(sa.delete(db.chapters).where(db.chapters.c.revision_id == revision_id))
+        conn.execute(sa.update(db.jobs).where(db.jobs.c.state == "succeeded")
+                     .values(state="queued"))
+    run_jobs(client)
+
+    chapter_id = client.get(f"/api/v1/books/{book_id}").json()["chapters"][0]["id"]
+    with client.app.state.engine.connect() as conn:
+        rows = db.chapter_segments(conn, chapter_id)
+    corrected = [r for r in rows
+                 if r["kind"] == "dialogue" and r["text_hash"] == dialogue["text_hash"]]
+    assert corrected
+    assert corrected[0]["speaker_kind"] == "character"
+    assert corrected[0]["attribution_state"] == "certain"

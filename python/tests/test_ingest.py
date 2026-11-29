@@ -6,8 +6,8 @@ import zipfile
 import pytest
 
 from aab_core import InvalidInput
-from aab_ingest import (detect_format, display_title, html_to_text, parse, split_chapters,
-                        strip_gutenberg)
+from aab_ingest import (detect_format, display_title, html_to_text, parse, parse_docx,
+                        parse_pdf, split_chapters, strip_gutenberg)
 
 SAMPLE = """CHAPTER I
 
@@ -26,10 +26,16 @@ def test_detects_formats(tmp_path) -> None:
     assert detect_format("book.md", b"# hi") == "text"
     assert detect_format("book.html", b"<p>hi</p>") == "html"
     assert detect_format("book.epub", b"PK\x03\x04rest") == "epub"
+    assert detect_format("book.pdf", b"%PDF-1.7") == "pdf"
+    assert detect_format("book.docx", b"PK\x03\x04word") == "docx"
     with pytest.raises(InvalidInput):
-        detect_format("book.pdf", b"%PDF-1.7")
+        detect_format("book.mobi", b"MZ....")
     with pytest.raises(InvalidInput):
-        detect_format("book.docx", b"PK\x03\x04word")
+        detect_format("book.epub", b"nope")
+    with pytest.raises(InvalidInput):
+        detect_format("book.docx", b"not a zip")
+    with pytest.raises(InvalidInput):
+        detect_format("book.pdf", b"nope")
 
 
 def test_chapters_from_headings() -> None:
@@ -55,6 +61,106 @@ def test_chapter_reference_inside_prose_is_not_a_heading() -> None:
     chapters = split_chapters(text)
     assert len(chapters) == 1
     assert "Chapter IV had been removed" in chapters[0].text
+
+
+def test_chapter_confidence() -> None:
+    chapters = split_chapters(SAMPLE)
+    assert all(chapter.confidence == 0.8 for chapter in chapters)
+    plain = split_chapters("Just some words here. More words follow.")
+    assert plain[0].confidence == 0.3
+
+
+def _docx_bytes(paragraphs: list[tuple[str, str | None]]) -> bytes:
+    """Minimal DOCX archive: ``word/document.xml`` with ``(text, style)`` paragraphs."""
+    import zipfile
+    from xml.etree import ElementTree as ET
+    NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    document = ET.Element(f"{{{NS}}}document")
+    body = ET.SubElement(document, f"{{{NS}}}body")
+    for text, style in paragraphs:
+        paragraph = ET.SubElement(body, f"{{{NS}}}p")
+        if style:
+            pPr = ET.SubElement(paragraph, f"{{{NS}}}pPr")
+            pStyle = ET.SubElement(pPr, f"{{{NS}}}pStyle")
+            pStyle.set("val", style)
+        run = ET.SubElement(paragraph, f"{{{NS}}}r")
+        node = ET.SubElement(run, f"{{{NS}}}t")
+        node.text = text
+    buffer = io.BytesIO()
+    ET.ElementTree(document).write(buffer, encoding="utf-8")
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as archive:
+        archive.writestr("word/document.xml", buffer.getvalue())
+    return out.getvalue()
+
+
+def test_docx_parse_with_headings() -> None:
+    book = parse_docx(_docx_bytes([
+        ("CHAPTER ONE", "Heading1"),
+        ("It was a bright cold day in April, and the clocks were striking thirteen.", None),
+        ("CHAPTER TWO", "Heading1"),
+        ("The road ran north for three miles before it turned by the old stone bridge, "
+         "where she paused to look back at the town below the hill.", None),
+    ]))
+    assert [chapter.title for chapter in book.chapters] == ["Chapter One", "Chapter Two"]
+    assert all(chapter.confidence == 0.8 for chapter in book.chapters)
+
+
+def test_docx_parse_plain_text() -> None:
+    book = parse_docx(_docx_bytes([("Just some text here. More text.", None)]))
+    assert len(book.chapters) == 1
+    assert book.chapters[0].confidence == 0.3
+
+
+def _pdf_bytes(text: str) -> bytes:
+    """Minimal one-page PDF: a Flate-compressed content stream with one ``Tj`` string."""
+    import zlib
+    stream = zlib.compress(f"BT /F1 12 Tf 50 700 Td ({text}) Tj ET".encode())
+    objs = [
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>\nendobj\n",
+        b"4 0 obj\n<< /Length %d /Filter /FlateDecode >>\nstream\n%s\nendstream\nendobj\n"
+        % (len(stream), stream),
+    ]
+    out = io.BytesIO()
+    out.write(b"%PDF-1.4\n")
+    offsets = []
+    for obj in objs:
+        offsets.append(out.tell())
+        out.write(obj)
+    xref = out.tell()
+    out.write(b"xref\n0 %d\n" % (len(objs) + 1))
+    out.write(b"0000000000 65535 f \n")
+    for offset in offsets:
+        out.write(b"%010d 00000 n \n" % offset)
+    out.write(b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n"
+              % (len(objs) + 1, xref))
+    return out.getvalue()
+
+
+def test_pdf_parse() -> None:
+    book = parse_pdf(_pdf_bytes("This is a simple PDF test page with some words."))
+    assert book.chapters
+    assert "simple PDF test page" in book.chapters[0].text
+
+
+def test_pdf_skips_large_image_streams() -> None:
+    """A photo-heavy PDF must not fail the text-size cap on its embedded images."""
+    import zlib
+
+    image = zlib.compress(b"\x00" * (40 * 1024 * 1024), 9)
+    text = zlib.compress(b"BT /F1 12 Tf 50 700 Td (Text survives a photo-heavy PDF.) Tj ET")
+    pdf = (
+        b"%PDF-1.4\n"
+        b"1 0 obj\n<< /Type /XObject /Subtype /Image /Width 4000 /Height 4000 "
+        b"/Filter /FlateDecode >>\nstream\n" + image + b"\nendstream\nendobj\n"
+        b"2 0 obj\n<< /Length " + str(len(text)).encode() + b" /Filter /FlateDecode >>\n"
+        b"stream\n" + text + b"\nendstream\nendobj\n%%EOF\n"
+    )
+    book = parse_pdf(pdf)
+    assert book.chapters
+    assert "photo-heavy PDF" in book.chapters[0].text
 
 
 def test_gutenberg_boilerplate_is_stripped() -> None:
@@ -161,3 +267,53 @@ def test_display_title(raw: str, expected: str) -> None:
 def test_strip_gutenberg_is_idempotent() -> None:
     text = "body only"
     assert strip_gutenberg(strip_gutenberg(text)) == text
+
+
+def test_scanned_pdf_is_rejected() -> None:
+    # A PDF with no text-layer strings looks scanned: OCR is a Phase 7 feature,
+    # so the upload is rejected with a clear message.
+    with pytest.raises(InvalidInput, match="OCR"):
+        parse_pdf(b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n")
+
+
+# ---------------------------------------------------------------- text-layer PDFs
+
+def test_heading_rejects_prose_and_accepts_labels() -> None:
+    from aab_ingest import is_heading
+
+    assert not is_heading("Part of me gets the feeling she made me wait on purpose, like a")
+    assert not is_heading("Chapter IV had been removed by the censor, which annoyed everyone.")
+    assert is_heading("Part I")
+    assert is_heading("Chapter 12")
+    assert is_heading("EPILOGUE")
+
+
+def test_all_caps_subtitle_is_not_its_own_chapter() -> None:
+    text = (
+        "CHAPTER 1\n\nThe Diamond. She woke and the sunlight fell across the small room.\n\n"
+        "ONE WEEK AGO\n\nShe remembered the night that changed everything.\n\n"
+        "CHAPTER 2\n\nThe rain had stopped and the gardening men came down the lane.\n"
+    )
+    chapters = split_chapters(text)
+    assert [chapter.title for chapter in chapters] == ["Chapter 1", "Chapter 2"]
+    assert "ONE WEEK AGO" in chapters[0].text
+
+
+def test_clean_pdf_pages_strips_watermarks_and_joins_drop_caps() -> None:
+    from aab_ingest import _clean_pdf_pages
+
+    pages = [
+        "OceanofPDF.com\n\nS\n\nmell, the first of my senses.\n\n12",
+        "OceanofPDF.com\n\nIt was a dark night and the rain fell hard.\n\n13",
+    ]
+    cleaned = _clean_pdf_pages(pages)
+    joined = "\n".join(cleaned)
+    assert "OceanofPDF" not in joined
+    assert "Smell, the first of my senses." in joined
+    assert not any(line.strip() == "12" for line in cleaned[0].splitlines())
+
+
+def test_normalise_folds_ligatures() -> None:
+    from aab_core import normalise_text
+
+    assert normalise_text("ﬁrst ﬂow") == "first flow"

@@ -38,7 +38,7 @@ def make_client(settings) -> TestClient:
 
 
 def register(client: TestClient, email: str) -> dict:
-    r = client.post("/api/v1/auth/register", json={"email": email, "password": "password123"})
+    r = client.post("/api/v1/auth/register", json={"email": email, "password": "password1234"})
     assert r.status_code == 201, r.text
     return r.json()
 
@@ -235,6 +235,85 @@ def test_admin_job_missing_is_404(settings) -> None:
     assert client.post("/api/v1/admin/jobs/job_missing/retry").status_code == 404
 
 
+# ---------------------------------------------------------------- catalogue
+
+def test_admin_catalogue_lists_connectors(settings) -> None:
+    client = make_client(settings)
+    body = client.get("/api/v1/admin/catalogue").json()
+    assert {c["adapter_id"] for c in body["connectors"]} == {"gutendex", "standardebooks"}
+    assert all(c["enabled"] is True for c in body["connectors"])
+    assert all(c["health_status"] is None for c in body["connectors"])
+
+
+def test_admin_connector_toggle_audits(settings) -> None:
+    client = make_client(settings)
+    r = client.put("/api/v1/admin/catalogue/gutendex/enabled",
+                   json={"enabled": False, "reason": "test"})
+    assert r.status_code == 200
+    assert r.json() == {"adapter_id": "gutendex", "enabled": False}
+    r = client.put("/api/v1/admin/catalogue/gutendex/enabled",
+                   json={"enabled": True, "reason": "test"})
+    assert r.json()["enabled"] is True
+    trail = actions(client.app.state.engine)
+    assert [a["action"] for a in trail] == ["catalogue.connector.set_enabled",
+                                            "catalogue.connector.set_enabled"]
+    # Newest first: the re-enable, then the disable.
+    assert trail[0]["before"] == {"enabled": False}
+    assert trail[0]["after"] == {"enabled": True}
+    assert trail[1]["before"] == {"enabled": True}
+    assert trail[1]["after"] == {"enabled": False}
+
+
+def test_admin_catalogue_import_requires_known_adapter(settings) -> None:
+    client = make_client(settings)
+    r = client.post("/api/v1/admin/catalogue/import",
+                    json={"adapter_id": "nope", "identifier": "1"})
+    assert r.status_code == 404
+
+
+def test_admin_catalogue_import_enqueues_job(settings) -> None:
+    client = make_client(settings)
+    r = client.post("/api/v1/admin/catalogue/import",
+                    json={"adapter_id": "gutendex", "identifier": "123"})
+    assert r.status_code == 200
+    assert r.json()["job_id"].startswith("job_")
+    assert r.json()["created"] is True
+    trail = actions(client.app.state.engine)
+    assert trail[0]["action"] == "catalogue.import"
+
+
+def test_admin_duplicates_empty(settings) -> None:
+    client = make_client(settings)
+    assert client.get("/api/v1/admin/duplicates").json() == {"duplicates": []}
+
+
+def run_jobs(client) -> None:
+    from aab_jobs import drain
+    from services.worker.worker.main import HANDLERS
+    state = client.app.state
+    drain(state.engine, "w_test", HANDLERS, state.settings)
+
+
+def test_admin_retitle_chapter(settings) -> None:
+    client = make_client(settings)
+    book_id = upload(client, "")
+    run_jobs(client)
+
+    chapter_id = client.get(f"/api/v1/books/{book_id}").json()["chapters"][0]["id"]
+    r = client.put(f"/api/v1/admin/chapters/{chapter_id}",
+                   json={"title": "Custom Title", "confidence": 0.9,
+                         "reason": "curator correction"})
+    assert r.status_code == 200
+    assert r.json() == {"chapter_id": chapter_id, "title": "Custom Title",
+                        "confidence": 0.9}
+
+    trail = actions(client.app.state.engine)
+    assert trail[0]["action"] == "chapter.retitle"
+    assert trail[0]["reason"] == "curator correction"
+    assert trail[0]["before"]["title"] != "Custom Title"
+    assert trail[0]["after"]["title"] == "Custom Title"
+
+
 # ---------------------------------------------------------------- works
 
 def test_admin_works_include_private_books_and_audit_updates(auth_settings) -> None:
@@ -266,12 +345,14 @@ def test_admin_works_include_private_books_and_audit_updates(auth_settings) -> N
     assert client.get(f"/api/v1/books/{bid}").status_code == 200
 
     trail = actions(client.app.state.engine)
-    assert len(trail) == 1
-    assert trail[0]["action"] == "work.update"
-    assert trail[0]["before"] == {"shareable": False, "status": "new"}
-    assert trail[0]["after"] == {"shareable": True, "status": "ready"}
-    assert trail[0]["reason"] == "rights confirmed"
-    assert trail[0]["actor"] == "operator"
+    updates = [a for a in trail if a["action"] == "work.update"]
+    assert len(updates) == 1
+    assert updates[0]["before"] == {"shareable": False, "status": "new"}
+    assert updates[0]["after"] == {"shareable": True, "status": "ready"}
+    assert updates[0]["reason"] == "rights confirmed"
+    assert updates[0]["actor"] == "operator"
+    # The upload and the account creation are audited too.
+    assert {a["action"] for a in trail} >= {"user.register", "book.upload", "work.update"}
 
 
 def test_admin_work_update_missing_is_404(settings) -> None:
@@ -345,5 +426,160 @@ def test_admin_overview_reports_counts_and_recent_actions(auth_settings) -> None
     assert body["jobs_by_state"].get("queued", 0) >= 1
     assert body["works_by_status"].get("new", 0) == 1
     assert body["provider"]["active"] is True
-    assert len(body["recent_actions"]) == 1
+    # The retry is the newest audit row; upload + registration are also present.
     assert body["recent_actions"][0]["action"] == "job.retry"
+    assert "user.register" in {a["action"] for a in body["recent_actions"]}
+    assert "book.upload" in {a["action"] for a in body["recent_actions"]}
+
+
+# ---------------------------------------------------------------- bookbrain (phase 3)
+
+def test_admin_characters_crud(settings) -> None:
+    client = make_client(settings)
+    book_id = upload(client, "")
+    r = client.post("/api/v1/admin/characters",
+                    json={"work_id": book_id, "name": "Marginalia", "role": "character",
+                          "reason": "new character"})
+    assert r.status_code == 201, r.text
+    assert r.json()["characters"][-1]["name"] == "Marginalia"
+    cast = client.get(f"/api/v1/books/{book_id}").json()["cast"]
+    assert any(char["name"] == "Marginalia" for char in cast)
+    r2 = client.post("/api/v1/admin/characters",
+                     json={"work_id": book_id, "name": "Marginalia", "reason": "dupe"})
+    assert r2.status_code == 409
+    trail = actions(client.app.state.engine)
+    assert any(a["action"] == "character.create" for a in trail)
+
+
+def test_admin_dialogue_corrections(settings) -> None:
+    client = make_client(settings)
+    book_id = upload(client, "")
+    run_jobs(client)
+    chapter_id = client.get(f"/api/v1/books/{book_id}").json()["chapters"][0]["id"]
+    r = client.post(f"/api/v1/admin/chapters/{chapter_id}/corrections",
+                    json={"segment_text_hash": "a" * 64, "speaker_name": "Zed",
+                          "reason": "test"})
+    assert r.status_code == 201, r.text
+    corrections = client.get("/api/v1/admin/dialogue-corrections").json()["corrections"]
+    assert corrections[0]["speaker_name"] == "Zed"
+    trail = actions(client.app.state.engine)
+    assert trail[0]["action"] == "dialogue.correction"
+
+
+# ---------------------------------------------------------------- audit browsing (Phase 6)
+
+
+def test_audit_browse(auth_settings) -> None:
+    client = make_client(auth_settings)
+    user = register(client, "auditor@example.com")
+    h = auth_header(user["access_token"])
+    upload(client, user["access_token"])
+
+    r = client.get("/api/v1/admin/audit", headers=h)
+    assert r.status_code == 200
+    body = r.json()
+    assert body["total"] >= 2
+    assert "user.register" in {a["action"] for a in body["items"]}
+    assert all({"id", "actor", "action", "target_type", "target_id", "created_at"} <= set(a)
+               for a in body["items"])
+
+    # Filters.
+    by_actor = client.get("/api/v1/admin/audit", headers=h,
+                          params={"actor": user["user"]["email"]}).json()
+    assert by_actor["total"] >= 1
+    assert all(a["actor"] == user["user"]["email"] for a in by_actor["items"])
+    assert client.get("/api/v1/admin/audit", headers=h,
+                      params={"action": "does.not.exist"}).json()["total"] == 0
+    assert client.get("/api/v1/admin/audit", headers=h,
+                      params={"target_type": "user",
+                              "target_id": user["user"]["id"]}).json()["total"] >= 1
+
+    # Pagination, newest first.
+    page = client.get("/api/v1/admin/audit", headers=h, params={"limit": 2}).json()
+    assert len(page["items"]) == 2 and page["total"] >= 2
+    assert client.get("/api/v1/admin/audit", headers=h,
+                      params={"limit": 0}).status_code == 422
+    times = [a["created_at"] for a in page["items"]]
+    assert times == sorted(times, reverse=True)
+
+
+# ---------------------------------------------------------------- budgets (Phase 6)
+
+
+def test_budget_crud_and_audit(settings) -> None:
+    client = make_client(settings)
+    assert client.get("/api/v1/admin/budgets").json()["items"] == []
+
+    r = client.put("/api/v1/admin/budgets",
+                   json={"scope": "book", "entity_id": "bk_test", "limit_ms": 60_000})
+    assert r.status_code == 200
+    assert r.json()["limit_ms"] == 60_000
+    assert r.json()["scope"] == "book"
+
+    # Upsert: setting again replaces the limit.
+    r = client.put("/api/v1/admin/budgets",
+                   json={"scope": "book", "entity_id": "bk_test", "limit_ms": 30_000})
+    assert r.status_code == 200
+    assert r.json()["limit_ms"] == 30_000
+
+    listed = client.get("/api/v1/admin/budgets").json()["items"]
+    assert [b["entity_id"] for b in listed] == ["bk_test"]
+
+    # Every budget mutation is audited.
+    trail = actions(client.app.state.engine)
+    assert any(a["action"] == "budget.set" and a["target_id"] == "book:bk_test"
+               for a in trail)
+
+    assert client.delete("/api/v1/admin/budgets",
+                         params={"scope": "book", "entity_id": "bk_test"}).status_code == 204
+    assert client.get("/api/v1/admin/budgets").json()["items"] == []
+    assert any(a["action"] == "budget.delete" and a["target_id"] == "book:bk_test"
+               for a in actions(client.app.state.engine))
+
+
+def test_spend_recording(engine) -> None:
+    with engine.begin() as conn:
+        db.record_spend(conn, scope="book", entity_id="bk_x", quantity_ms=1000)
+        db.record_spend(conn, scope="book", entity_id="bk_x",
+                        quantity_ms=500, cache_read=True)
+        db.set_budget(conn, scope="book", entity_id="bk_x", limit_ms=1000)
+    with engine.connect() as conn:
+        # Cache reads do not count against the budget.
+        assert db.spend_total_ms(conn, scope="book", entity_id="bk_x") == 1000
+        assert db.exceeds_budget(conn, scope="book", entity_id="bk_x") is True
+    with engine.begin() as conn:
+        assert db.delete_budget(conn, scope="book", entity_id="bk_x") is True
+    with engine.connect() as conn:
+        assert db.get_budget(conn, scope="book", entity_id="bk_x") is None
+        assert db.exceeds_budget(conn, scope="book", entity_id="bk_x") is False
+
+
+def test_book_budget_stops_render(settings, engine) -> None:
+    from aab_jobs import drain
+    from services.worker.worker.main import HANDLERS
+
+    client = make_client(settings)
+    book_id = upload(client, "")
+    run_jobs(client)
+    chapters = client.get(f"/api/v1/books/{book_id}").json()["chapters"]
+    assert len(chapters) >= 2
+
+    # Render chapter 1: new-generation time is recorded per book.
+    chapter_id = chapters[0]["id"]
+    r = client.post(f"/api/v1/chapters/{chapter_id}/audio")
+    assert r.status_code == 202
+    drain(engine, settings.worker_id, HANDLERS, client.app.state.settings)
+    with engine.begin() as conn:
+        assert db.spend_total_ms(conn, scope="book", entity_id=book_id) > 0
+        assert db.exceeds_budget(conn, scope="book", entity_id=book_id) is False
+        db.set_budget(conn, scope="book", entity_id=book_id, limit_ms=0)
+        assert db.exceeds_budget(conn, scope="book", entity_id=book_id) is True
+
+    # Chapter 2 is unrendered: the tts job fails with budget_exceeded before rendering.
+    r = client.post(f"/api/v1/chapters/{chapters[1]['id']}/audio")
+    assert r.status_code == 202
+    drain(engine, settings.worker_id, HANDLERS, client.app.state.settings)
+    with engine.connect() as conn:
+        job = db.get_job(conn, r.json()["job_id"])
+    assert job["state"] == "failed"
+    assert job["error"]["code"] == "budget_exceeded"

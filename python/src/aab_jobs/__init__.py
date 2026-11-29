@@ -3,23 +3,66 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from typing import Callable
 
 import sqlalchemy as sa
 
+import aab_metrics
 from aab_core import AabError, Settings, utcnow
-from aab_db import claim_job, fail_job, finish_job, get_job, requeue_stale
+from aab_db import (claim_job, fail_job, finish_job, get_job, renew_job,
+                    requeue_job, requeue_stale)
 from aab_providers import ProviderError
 
 log = logging.getLogger("aab.jobs")
 
 Handler = Callable[[sa.Engine, dict, Settings], None]
 
+# A job's lease is renewed from a daemon thread while the handler runs, so a multi-hour
+# ingest is never requeued underneath itself. A stop request is cooperative: handlers call
+# ``check_cancelled()`` between chapters and the job is requeued instead of being failed.
+_LEASE_SECONDS = 60
+_STOP = threading.Event()
+
+
+class JobCancelled(Exception):
+    """Raised inside a handler when the worker has been asked to stop."""
+
+
+def request_stop() -> None:
+    _STOP.set()
+
+
+def stop_requested() -> bool:
+    return _STOP.is_set()
+
+
+def check_cancelled() -> None:
+    if _STOP.is_set():
+        raise JobCancelled("worker shutdown requested")
+
+
+def _start_heartbeat(engine: sa.Engine, job_id: str, worker_id: str,
+                     stop: threading.Event) -> threading.Thread:
+    def loop() -> None:
+        while not stop.wait(_LEASE_SECONDS):
+            try:
+                with engine.begin() as conn:
+                    renew_job(conn, job_id, worker_id)
+            except Exception:  # pragma: no cover - a lost lease is reported by requeue_stale
+                log.debug("lease renewal failed for %s", job_id, exc_info=True)
+
+    thread = threading.Thread(target=loop, name=f"lease-{job_id}", daemon=True)
+    thread.start()
+    return thread
+
 
 def run_once(engine: sa.Engine, worker_id: str, handlers: dict[str, Handler],
              settings: Settings) -> bool:
     """Claim and execute one job. Returns False when the queue is empty."""
+    if _STOP.is_set():
+        return False
     with engine.begin() as conn:
         requeue_stale(conn)
         job = claim_job(conn, worker_id)
@@ -33,10 +76,18 @@ def run_once(engine: sa.Engine, worker_id: str, handlers: dict[str, Handler],
                      message=f"no handler for {job['kind']}", retryable=False)
         return True
 
+    aab_metrics.inc("aab_worker_jobs_handled_total", {"kind": job["kind"]},
+                    help_text="Jobs handled by the worker, by kind")
     started = time.monotonic()
     log.info("start  %s %s", job["kind"], job["id"])
+    heartbeat_stop = threading.Event()
+    _start_heartbeat(engine, job["id"], worker_id, heartbeat_stop)
     try:
         handler(engine, job, settings)
+    except JobCancelled:
+        with engine.begin() as conn:
+            requeue_job(conn, job["id"], reason="worker shutdown")
+        log.info("requeue %s %s (shutdown)", job["kind"], job["id"])
     except (AabError, ProviderError) as exc:
         code = getattr(exc, "code", "unknown")
         retryable = getattr(exc, "retryable", False)
@@ -54,6 +105,8 @@ def run_once(engine: sa.Engine, worker_id: str, handlers: dict[str, Handler],
             finish_job(conn, job["id"])
         log.info("done   %s %s in %.1fs", job["kind"], job["id"],
                  time.monotonic() - started)
+    finally:
+        heartbeat_stop.set()
     return True
 
 

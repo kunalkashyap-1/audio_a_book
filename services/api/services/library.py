@@ -41,6 +41,31 @@ def get_progress(engine: Engine, user_id: str, chapter_id: str) -> dict | None:
         return db.get_progress(conn, user_id=user_id, chapter_id=chapter_id)
 
 
+def set_bookmark(engine: Engine, user_id: str, chapter_id: str, *,
+                 position_ms: int, label: str | None = None) -> dict:
+    with engine.begin() as conn:
+        db.get_chapter(conn, chapter_id)    # 404 for an unknown id
+        work = db.work_for_chapter(conn, chapter_id)
+        return db.upsert_bookmark(
+            conn, user_id=user_id, work_id=work["id"], chapter_id=chapter_id,
+            position_ms=max(0, min(position_ms, 86400000)),
+            label=(label or "").strip()[:200] or None)
+
+
+def list_bookmarks(engine: Engine, user_id: str) -> list[dict]:
+    with engine.connect() as conn:
+        return db.list_bookmarks(conn, user_id)
+
+
+def delete_bookmark(engine: Engine, user_id: str, chapter_id: str) -> None:
+    with engine.begin() as conn:
+        db.get_chapter(conn, chapter_id)    # 404 for an unknown id
+        bookmark = db.get_bookmark(conn, user_id=user_id, chapter_id=chapter_id)
+        if bookmark is None:
+            raise NotFound("no bookmark")
+        db.delete_bookmark(conn, bookmark["id"])
+
+
 def book_progress(engine: Engine, user_id: str, book_id: str) -> dict:
     """Per-chapter progress plus the row to resume from (most recently played)."""
     with engine.begin() as conn:

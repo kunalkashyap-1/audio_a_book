@@ -1,0 +1,25 @@
+# Alertmanager routes alerts to a notifier. Edit at least one receiver below —
+# email via your SMTP relay, or a webhook to any HTTPS endpoint you operate
+# (ntfy, your incident channel, ...). Alertmanager's other receivers (PagerDuty,
+# Slack, ...) work here the same way; see
+# https://prometheus.io/docs/alerting/latest/configuration/
+
+route:
+  receiver: default
+  group_by: ["alertname"]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+
+receivers:
+  - name: default
+    email_configs:
+      - to: "ops@example.com"                     # EDIT: your operator inbox
+        from: "alertmanager@example.com"          # EDIT: envelope sender
+        smarthost: "smtp.example.com:587"         # EDIT: your SMTP relay
+        auth_username: "alertmanager@example.com"
+        auth_password: "EDIT-ME"
+        require_tls: true
+    webhook_configs:
+      # Alternative path: POST each firing alert to a listener you run:
+      # - url: "https://ntfy.sh/aab-alerts"       # EDIT: any HTTPS webhook

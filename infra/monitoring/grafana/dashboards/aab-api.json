@@ -1,0 +1,65 @@
+{
+  "uid": "aab-api",
+  "title": "Open Audio Book — API",
+  "description": "HTTP traffic, route latencies and errors, job activity, catalogue, users, media.",
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "time": { "from": "now-6h", "to": "now" },
+  "panels": [
+    {
+      "id": 1, "type": "timeseries", "title": "HTTP requests by status",
+      "gridPos": { "h": 8, "w": 6, "x": 0, "y": 0 },
+      "targets": [{ "expr": "sum by (status) (rate(aab_http_requests_total[5m]))", "legendFormat": "{{status}}", "refId": "A" }]
+    },
+    {
+      "id": 2, "type": "timeseries", "title": "HTTP p95 latency by route",
+      "gridPos": { "h": 8, "w": 6, "x": 6, "y": 0 },
+      "targets": [{ "expr": "histogram_quantile(0.95, sum by (le, route) (rate(aab_http_request_duration_seconds_bucket[5m])))", "legendFormat": "{{route}}", "refId": "A" }]
+    },
+    {
+      "id": 3, "type": "timeseries", "title": "5xx rate by route",
+      "gridPos": { "h": 8, "w": 6, "x": 12, "y": 0 },
+      "targets": [{ "expr": "sum by (route) (rate(aab_http_requests_total{status=~\"5..\"}[5m]))", "legendFormat": "{{route}}", "refId": "A" }]
+    },
+    {
+      "id": 4, "type": "timeseries", "title": "Jobs by state",
+      "gridPos": { "h": 8, "w": 6, "x": 0, "y": 8 },
+      "targets": [{ "expr": "aab_jobs_by_state", "legendFormat": "{{state}}", "refId": "A" }]
+    },
+    {
+      "id": 5, "type": "timeseries", "title": "Job events (cumulative)",
+      "gridPos": { "h": 8, "w": 6, "x": 6, "y": 8 },
+      "targets": [{ "expr": "sum by (event) (aab_job_events_total)", "legendFormat": "{{event}}", "refId": "A" }]
+    },
+    {
+      "id": 6, "type": "timeseries", "title": "Works by status",
+      "gridPos": { "h": 8, "w": 6, "x": 12, "y": 8 },
+      "targets": [{ "expr": "aab_works_by_status", "legendFormat": "{{status}}", "refId": "A" }]
+    },
+    {
+      "id": 7, "type": "stat", "title": "Media bytes",
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 16 },
+      "options": { "colorMode": "value", "graphMode": "none" },
+      "targets": [{ "expr": "aab_media_bytes", "refId": "A" }]
+    },
+    {
+      "id": 8, "type": "stat", "title": "Users",
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 16 },
+      "options": { "colorMode": "value", "graphMode": "none" },
+      "targets": [{ "expr": "aab_users_total", "refId": "A" }]
+    },
+    {
+      "id": 9, "type": "stat", "title": "API up",
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 16 },
+      "options": { "colorMode": "value", "graphMode": "none" },
+      "targets": [{ "expr": "up{job=\"aab-api\"}", "refId": "A" }]
+    },
+    {
+      "id": 10, "type": "timeseries", "title": "Avg latency by route",
+      "gridPos": { "h": 8, "w": 6, "x": 0, "y": 20 },
+      "targets": [{ "expr": "avg by (route) (rate(aab_http_request_duration_seconds_sum[5m]) / rate(aab_http_request_duration_seconds_count[5m]))", "legendFormat": "{{route}}", "refId": "A" }]
+    }
+  ]
+}
