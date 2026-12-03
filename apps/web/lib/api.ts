@@ -6,11 +6,17 @@
  * which also keeps the HttpOnly refresh cookie on its `/api/v1/auth` path.
  */
 import type {
+  AdminBudget,
+  AdminBudgetPage,
+  AdminBudgetSet,
   AdminCharacter,
   AdminJob,
   AdminJobDetail,
   AdminJobPage,
   AdminOverview,
+  AdminSeries,
+  AdminSeriesDetail,
+  AdminSeriesPage,
   AdminWork,
   AdminWorkPage,
   BookDetail,
@@ -20,24 +26,17 @@ import type {
   BookmarkList,
   BookmarkOut,
   ChapterManifest,
+  ChapterNarrationResult,
+  ChapterNarrationSet,
   Credentials,
   FeatureFlag,
   FlagValue,
   GenerateResult,
   Health,
+  HiddenBookPage,
   JobAction,
   JobStatus,
-  LibraryEntry,
-  LibraryPage,
-  ProgressState,
-  ProgressUpdate,
-  ProviderInfo,
-  RenderPending,
-  RenderRequest,
-  TokenPair,
-  UploadResult,
-  UserOut,
-  WorkUpdate,
+  KillSwitch,
   LLMConfigPage,
   LLMModelsPage,
   LLMProbeResult,
@@ -46,14 +45,26 @@ import type {
   LLMProviderUpdate,
   LLMRouteInfo,
   LLMRouteSet,
+  LibraryEntry,
+  LibraryPage,
+  ProgressState,
+  ProgressUpdate,
+  PasswordChange,
+  ProviderInfo,
+  RenderPending,
+  RenderRequest,
   TTSConfigPage,
   TTSProviderCreate,
   TTSProviderInfo,
   TTSProviderUpdate,
   TTSRouteInfo,
   TTSRouteSet,
+  TokenPair,
+  UploadResult,
+  UserOut,
   VoiceRecastPayload,
   VoiceRecastResult,
+  WorkUpdate,
 } from "@aab/contracts";
 
 export class ApiError extends Error {
@@ -195,6 +206,11 @@ const jsonBody = (body: unknown): RequestInit => ({
 export const api = {
   health: () => call<Health>("/api/v1/health"),
 
+  changePassword: (payload: PasswordChange) =>
+    call<void>("/api/v1/auth/password", { method: "POST", ...jsonBody(payload) }),
+
+  exportAccount: () => call<Record<string, unknown>>("/api/v1/auth/export"),
+
   books: (offset = 0, limit = 100) =>
     call<BookPage>(
       `/api/v1/books?${new URLSearchParams({ offset: String(offset), limit: String(limit) })}`,
@@ -246,6 +262,18 @@ export const api = {
 
   libraryRemove: (workId: string) =>
     call<void>(`/api/v1/library/works/${encodeURIComponent(workId)}`, { method: "DELETE" }),
+
+  hiddenBooks: () => call<HiddenBookPage>("/api/v1/library/hidden"),
+
+  hideBook: (workId: string) =>
+    call<void>(`/api/v1/library/works/${encodeURIComponent(workId)}/hide`, {
+      method: "POST",
+    }),
+
+  unhideBook: (workId: string) =>
+    call<void>(`/api/v1/library/works/${encodeURIComponent(workId)}/hide`, {
+      method: "DELETE",
+    }),
 
   progress: (chapterId: string) =>
     call<ProgressState | null>(`/api/v1/library/progress/${encodeURIComponent(chapterId)}`),
@@ -312,6 +340,49 @@ export const api = {
     call<AdminWork>(`/api/v1/admin/works/${encodeURIComponent(workId)}`, {
       method: "PATCH",
       ...jsonBody(update),
+    }),
+
+  /** Pin or clear the voice that reads one chapter's prose. Null clears the override. */
+  adminSetChapterNarration: (chapterId: string, payload: ChapterNarrationSet) =>
+    call<ChapterNarrationResult>(
+      `/api/v1/admin/chapters/${encodeURIComponent(chapterId)}/narration`,
+      { method: "PUT", ...jsonBody(payload) },
+    ),
+
+  adminBudgets: () => call<AdminBudgetPage>("/api/v1/admin/budgets"),
+
+  adminSetBudget: (payload: AdminBudgetSet) =>
+    call<AdminBudget>("/api/v1/admin/budgets", {
+      method: "PUT",
+      ...jsonBody(payload),
+    }),
+
+  adminDeleteBudget: (scope: string, entityId: string) =>
+    call<void>(
+      `/api/v1/admin/budgets?${new URLSearchParams({ scope, entity_id: entityId })}`,
+      { method: "DELETE" },
+    ),
+
+  adminSeries: () => call<AdminSeriesPage>("/api/v1/admin/series"),
+
+  adminSeriesDetail: (seriesId: string) =>
+    call<AdminSeriesDetail>(`/api/v1/admin/series/${encodeURIComponent(seriesId)}`),
+
+  adminSetWorkSeries: (
+    workId: string,
+    payload: { title?: string | null; author?: string | null; position?: number | null; reason?: string | null },
+  ) =>
+    call<AdminWork>(`/api/v1/admin/works/${encodeURIComponent(workId)}/series`, {
+      method: "PUT",
+      ...jsonBody(payload),
+    }),
+
+  adminKillSwitch: () => call<KillSwitch>("/api/v1/admin/kill-switch"),
+
+  adminSetKillSwitch: (mode: KillSwitch["mode"], reason?: string | null) =>
+    call<KillSwitch>("/api/v1/admin/kill-switch", {
+      method: "PUT",
+      ...jsonBody({ mode, reason: reason || null }),
     }),
 
   adminFlags: () => call<FeatureFlag[]>("/api/v1/admin/flags"),

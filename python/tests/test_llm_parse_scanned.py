@@ -28,7 +28,7 @@ class FakeClient:
 
 
 def _patched(monkeypatch):
-    monkeypatch.setattr("aab_llm.parse_scanned.ocr_provider_from_settings", lambda s: True)
+    monkeypatch.setattr("aab_llm.parse_scanned.ocr_provider_from_settings", lambda s, **kwargs: True)
     monkeypatch.setattr("aab_llm.parse_scanned.page_count", lambda p: PAGES)
     monkeypatch.setattr("aab_llm.parse_scanned.ocr_pages", fake_ocr_pages)
 
@@ -104,7 +104,7 @@ def test_parse_scanned_pdf_characters_from_web_base(settings, monkeypatch):
 
 
 def test_parse_scanned_pdf_no_ocr_provider(settings, monkeypatch):
-    monkeypatch.setattr("aab_llm.parse_scanned.ocr_provider_from_settings", lambda s: None)
+    monkeypatch.setattr("aab_llm.parse_scanned.ocr_provider_from_settings", lambda s, **kwargs: None)
     assert parse_scanned_pdf("/fake.pdf", settings, FakeClient([])) is None
 
 
@@ -144,7 +144,7 @@ def _structure_ocr(monkeypatch, pages: dict[int, str], total: int):
 
     monkeypatch.setattr("aab_llm.parse_scanned.ocr_pages", fake_ocr)
     monkeypatch.setattr("aab_llm.parse_scanned.page_count", lambda p: total)
-    monkeypatch.setattr("aab_llm.parse_scanned.ocr_provider_from_settings", lambda s: True)
+    monkeypatch.setattr("aab_llm.parse_scanned.ocr_provider_from_settings", lambda s, **kwargs: True)
     return calls
 
 

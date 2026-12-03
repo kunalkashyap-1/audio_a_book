@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from aab_ingest import Chapter
-from aab_llm.chapters import (ChapterOut, chapters_are_weak, chapters_from_rules,
+from aab_llm.chapters import (CHAPTERS_PROMPT, ChapterOut, chapters_are_weak,
+                              chapters_from_rules, chapters_prompt,
                               fill_chapter_ranges, identify_chapters)
 from aab_llm.ocr import OcrPage
 from aab_llm.provider import LLMError
@@ -71,6 +72,18 @@ def test_chapters_are_weak():
     assert chapters_are_weak([])
     assert chapters_are_weak([Chapter("Part 1", "x", 0.3)])
     assert not chapters_are_weak([Chapter("Chapter One", "x", 0.8)])
+
+
+def test_chapter_prompt_follows_the_book_language():
+    assert chapters_prompt("en") == CHAPTERS_PROMPT
+    assert "Capítulo" in chapters_prompt("es")
+    assert "Chapitre" in chapters_prompt("fr-FR")
+    assert "第1章" in chapters_prompt("zh") or "第一章" in chapters_prompt("zh")
+    assert "Chapter" in chapters_prompt("xx")  # unknown language keeps the base prompt
+
+    client = FakeClient([[{"title": "Chapitre 1", "start_page": 1}]])
+    identify_chapters(window(1, 2), client, None, language="fr")
+    assert "Chapitre" in client.calls[0]
 
 
 def test_chapters_from_rules_finds_real_chapters():

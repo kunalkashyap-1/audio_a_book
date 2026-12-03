@@ -4,6 +4,8 @@ from datetime import datetime
 
 from pydantic import BaseModel
 
+from services.api.schemas.books import BookSummary
+
 
 class ProgressUpdate(BaseModel):
     position_ms: int = 0
@@ -57,9 +59,23 @@ class LibraryItem(BaseModel):
     language: str
     status: str
     rights_basis: str
+    description: str | None = None
+    cover_url: str | None = None
+    word_count: int = 0
+    chapters: int = 0
+    series_id: str | None = None
+    series_title: str | None = None
+    series_position: int | None = None
     added_at: datetime
 
 
 class LibraryPage(BaseModel):
     items: list[LibraryItem]
+    total: int
+
+
+class HiddenBookPage(BaseModel):
+    """Books the caller removed from their own view; still present for everyone else."""
+
+    items: list[BookSummary]
     total: int

@@ -12,6 +12,7 @@ from aab_core import Settings
 from aab_db import init_db, make_engine, requeue_stale
 from aab_jobs import drain, request_stop, run_once
 
+from . import killswitch
 from .jobs import catalogue, export, ingest, tts
 from .metrics_server import start_metrics_server
 
@@ -61,9 +62,22 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGTERM, _stop)
 
     log.info("worker.ready", extra={"worker": settings.worker_id})
+    last_mode = "normal"
     while not stopping:
         aab_metrics.inc("aab_worker_ticks_total",
                         help_text="Worker loop iterations")
+        # The 5-second gate: poll the operator brake every loop but never claim new work
+        # while it is engaged. In-flight handlers raise ``Paused`` at their next check.
+        current = killswitch.mode(engine, refresh=True)
+        if current != "normal":
+            if current != last_mode:
+                log.warning("kill switch %s: provider calls paused", current)
+                last_mode = current
+            time.sleep(1.0)
+            continue
+        if last_mode != "normal":
+            log.info("kill switch normal: resuming")
+            last_mode = "normal"
         try:
             worked = run_once(engine, settings.worker_id, HANDLERS, settings)
         except Exception:

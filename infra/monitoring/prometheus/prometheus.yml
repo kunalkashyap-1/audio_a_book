@@ -9,9 +9,15 @@ rule_files:
 scrape_configs:
   - job_name: aab-api
     metrics_path: /api/v1/metrics
+    authorization:
+      type: Bearer
+      credentials: ${AAB_METRICS_TOKEN}
     static_configs:
       - targets: ["api:8000"]
   - job_name: aab-worker
     metrics_path: /metrics
+    authorization:
+      type: Bearer
+      credentials: ${AAB_METRICS_TOKEN}
     static_configs:
       - targets: ["worker:9100"]

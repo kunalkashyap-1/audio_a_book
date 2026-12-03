@@ -50,5 +50,6 @@ Metric families to know (all from `aab_metrics` + `aab_db.metric_samples`):
 - `aab_works_by_status{status}`, `aab_users_total`, `aab_media_bytes` — gauges
 - `aab_worker_ticks_total`, `aab_worker_loop_errors_total`, `aab_worker_jobs_handled_total{kind}`
 
-Raw metrics: `curl -s http://api:8000/api/v1/metrics` (from inside the network) and
-`curl -s http://worker:9100/metrics`.
+Raw metrics: `curl -s -H "Authorization: Bearer $AAB_METRICS_TOKEN" http://api:8000/api/v1/metrics`
+(from inside the network) and the same header for `http://worker:9100/metrics`. Prometheus
+reads `AAB_METRICS_TOKEN` from its environment and sends it to both targets.

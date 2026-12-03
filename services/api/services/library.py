@@ -6,6 +6,7 @@ from sqlalchemy import Engine
 
 import aab_db as db
 from aab_core import NotFound
+from services.api.services import books as books_service
 
 
 def list_library(engine: Engine, user_id: str) -> list[dict]:
@@ -23,6 +24,23 @@ def remove_from_library(engine: Engine, user_id: str, book_id: str) -> None:
     with engine.begin() as conn:
         db.get_work(conn, book_id)
         db.remove_library_entry(conn, user_id=user_id, work_id=book_id)
+
+
+def hide_book(engine: Engine, user_id: str, book_id: str) -> None:
+    """Remove a book from this user's home and shelf; the work itself is untouched."""
+    with engine.begin() as conn:
+        db.get_work(conn, book_id)          # 404 for an unknown id
+        db.hide_work(conn, user_id=user_id, work_id=book_id)
+
+
+def unhide_book(engine: Engine, user_id: str, book_id: str) -> None:
+    with engine.begin() as conn:
+        db.get_work(conn, book_id)          # 404 for an unknown id
+        db.unhide_work(conn, user_id=user_id, work_id=book_id)
+
+
+def list_hidden(engine: Engine, user_id: str) -> list[dict]:
+    return books_service.list_hidden_books(engine, user_id)
 
 
 def set_progress(engine: Engine, user_id: str, chapter_id: str, *,

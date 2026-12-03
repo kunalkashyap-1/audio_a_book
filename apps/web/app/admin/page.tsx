@@ -5,9 +5,12 @@
  * always require a typed reason and are recorded in the server's append-only audit trail.
  */
 import Link from "next/link";
+import { ArrowRight, X } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import type {
   AdminAction,
+  AdminBudget,
+  AdminBudgetPage,
   AdminCharacter,
   AdminJob,
   AdminOverview,
@@ -15,6 +18,7 @@ import type {
   BookDetail,
   FeatureFlag,
   JobEvent,
+  KillSwitch,
   LLMConfigPage,
   LLMProbeResult,
   TTSConfigPage,
@@ -26,12 +30,13 @@ import { useAuth } from "@/lib/auth";
 import { shortDate } from "@/lib/format";
 import { useHealth } from "@/lib/useHealth";
 
-type Tab = "overview" | "jobs" | "books" | "flags" | "providers" | "models" | "speech";
+type Tab = "overview" | "jobs" | "books" | "spend" | "flags" | "providers" | "models" | "speech";
 
 const TABS: Array<{ id: Tab; label: string }> = [
   { id: "overview", label: "Overview" },
   { id: "jobs", label: "Jobs" },
   { id: "books", label: "Books" },
+  { id: "spend", label: "Spend" },
   { id: "flags", label: "Flags" },
   { id: "providers", label: "Providers" },
   { id: "models", label: "Language models" },
@@ -136,6 +141,114 @@ function Counts({ label, counts }: { label: string; counts: Record<string, numbe
 
 // ---------------------------------------------------------------- overview
 
+const KILL_MODES: { id: KillSwitch["mode"]; label: string; hint: string }[] = [
+  { id: "normal", label: "Normal", hint: "Everything runs" },
+  { id: "cache_only", label: "Cache only", hint: "No provider calls; queued jobs pause" },
+  { id: "hard_stop", label: "Hard stop", hint: "Also cancels in-flight batches" },
+];
+
+const KILL_STYLES: Record<KillSwitch["mode"], string> = {
+  normal: "bg-mint-400/15 text-mint-300",
+  cache_only: "bg-amber-400/15 text-amber-200",
+  hard_stop: "bg-rose-400/15 text-rose-300",
+};
+
+function KillSwitchCard() {
+  const [state, setState] = useState<KillSwitch | null>(null);
+  const [reason, setReason] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  const load = useCallback(async () => {
+    try {
+      setState(await api.adminKillSwitch());
+    } catch (err) {
+      setError(messageOf(err));
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+    const timer = setInterval(() => void load(), 5000);
+    return () => clearInterval(timer);
+  }, [load]);
+
+  const apply = async (mode: KillSwitch["mode"]) => {
+    const label = KILL_MODES.find((item) => item.id === mode)?.label ?? mode;
+    if (mode !== "normal" && !window.confirm(
+      `Engage “${label}”? New TTS/LLM provider calls stop within 5 seconds. ` +
+      "Queued jobs pause and playback of cached audio continues.",
+    )) return;
+    setBusy(true);
+    setError("");
+    try {
+      setState(await api.adminSetKillSwitch(mode, reason.trim() || null));
+      setReason("");
+    } catch (err) {
+      setError(messageOf(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="panel p-5">
+      <div className="flex flex-wrap items-center gap-2">
+        <h3 className="text-sm font-semibold">Provider kill switch</h3>
+        <span className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+          state ? KILL_STYLES[state.mode] : "bg-ink-800 text-mist-400"
+        }`}>
+          {state?.mode ?? "loading…"}
+        </span>
+        <span className="ml-auto text-[11px] text-mist-500">5 s gate</span>
+      </div>
+      <p className="mt-1 text-xs text-mist-400">
+        One brake for every TTS and LLM call. Workers re-check it before each request;
+        cached playback is unaffected.
+      </p>
+      <div className="mt-3 grid gap-2 sm:grid-cols-3">
+        {KILL_MODES.map((item) => {
+          const active = state?.mode === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              disabled={busy || active}
+              aria-pressed={active}
+              onClick={() => void apply(item.id)}
+              className={`rounded-lg border p-3 text-left transition-colors disabled:cursor-default ${
+                active
+                  ? "border-mint-400/50 bg-ink-800"
+                  : "border-ink-700 hover:border-mist-500 hover:bg-ink-800/60"
+              }`}
+            >
+              <span className="block text-sm font-semibold">{item.label}</span>
+              <span className="mt-0.5 block text-[11px] leading-snug text-mist-400">
+                {item.hint}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        <input
+          className="field flex-1"
+          placeholder="Reason (optional, audited)"
+          maxLength={500}
+          value={reason}
+          onChange={(event) => setReason(event.target.value)}
+        />
+        {state?.updated_at && (
+          <span className="text-[11px] text-mist-500">
+            changed {shortDate(state.updated_at)}
+          </span>
+        )}
+      </div>
+      {error && <p className="mt-2 text-xs text-rose-400">{error}</p>}
+    </div>
+  );
+}
+
 function OverviewTab() {
   const [overview, setOverview] = useState<AdminOverview | null>(null);
   const [error, setError] = useState("");
@@ -167,6 +280,8 @@ function OverviewTab() {
           <p className="mt-1 text-xs text-mist-400">registered users</p>
         </div>
       </div>
+
+      <KillSwitchCard />
 
       <div className="panel p-5">
         <h3 className="text-sm font-semibold">Active provider</h3>
@@ -366,8 +481,8 @@ function JobsTab() {
           <div className="flex items-center justify-between gap-4">
             <h3 className="text-sm font-semibold">Timeline · {detailId}</h3>
             <button type="button" className="text-mist-400 hover:text-mist-100"
-                    onClick={() => setDetailId(null)}>
-              ✕
+                    aria-label="Close timeline" onClick={() => setDetailId(null)}>
+              <X className="h-4 w-4" aria-hidden />
             </button>
           </div>
           {events.length === 0 ? (
@@ -391,9 +506,39 @@ function JobsTab() {
 
 // ---------------------------------------------------------------- audio refresh
 
+type ChapterRow = BookDetail["chapters"][number];
+
+/** One-line description of who reads a chapter's non-dialogue prose. */
+function narrationLabel(chapter: ChapterRow): string {
+  if (chapter.narration_override_character) {
+    return `Override: ${chapter.narration_override_character}`;
+  }
+  const state = chapter.narration_state;
+  if (!state) return "Not analysed yet";
+  if (state.startsWith("shadow:")) {
+    const inner = state.slice("shadow:".length);
+    if (inner === "bound") return `Shadow: would use ${chapter.narration_character ?? "a POV"}`;
+    if (inner === "third_person") return "Shadow: base narrator";
+    return `Shadow: ${inner}`;
+  }
+  if (state === "bound" || state === "manual") {
+    return `POV: ${chapter.narration_character ?? "a cast member"}`;
+  }
+  if (state === "third_person") return "Base narrator";
+  return `Needs review (${state})`;
+}
+
+function isReviewState(chapter: ChapterRow): boolean {
+  return ["unresolved", "mixed", "unclear"].includes(
+    (chapter.narration_state ?? "").replace(/^shadow:/, ""),
+  );
+}
+
 function StaleAudioControls({ work }: { work: AdminWork }) {
   const [detail, setDetail] = useState<BookDetail | null>(null);
   const [busy, setBusy] = useState(false);
+  const [busyChapter, setBusyChapter] = useState<string | null>(null);
+  const [showVoices, setShowVoices] = useState(false);
   const [error, setError] = useState("");
 
   const load = useCallback(async () => {
@@ -407,7 +552,14 @@ function StaleAudioControls({ work }: { work: AdminWork }) {
 
   useEffect(() => { void load(); }, [load]);
 
-  const stale = detail?.chapters.filter((chapter) => chapter.audio_stale) ?? [];
+  const chapters = detail?.chapters ?? [];
+  const stale = chapters.filter((chapter) => chapter.audio_stale);
+  const cast = (detail?.cast ?? []).flatMap((member) =>
+    member.character_id ? [{ id: member.character_id, name: member.name }] : []);
+  const reviewCount = chapters.filter(isReviewState).length;
+  const overrideCount = chapters.filter(
+    (chapter) => chapter.narration_override_character).length;
+
   const regenerate = async (chapterId: string) => {
     setBusy(true);
     setError("");
@@ -424,33 +576,206 @@ function StaleAudioControls({ work }: { work: AdminWork }) {
     }
   };
 
-  if (stale.length === 0) return null;
+  const setVoice = async (chapter: ChapterRow, characterId: string) => {
+    const name = cast.find((member) => member.id === characterId)?.name;
+    const reason = window.prompt(
+      `Reason for setting "${chapter.title || `Chapter ${chapter.ordinal + 1}`}" ` +
+      `to ${name ?? "automatic narration voice"}?\n\n` +
+      "It applies on the next render; existing audio is left untouched.",
+      "Narrative voice correction",
+    );
+    if (!reason || !reason.trim()) return;
+    setBusyChapter(chapter.id);
+    setError("");
+    try {
+      await api.adminSetChapterNarration(chapter.id, {
+        character_id: characterId || null,
+        reason: reason.trim(),
+      });
+      await load();
+    } catch (err) {
+      setError(messageOf(err));
+    } finally {
+      setBusyChapter(null);
+    }
+  };
+
+  if (!detail || chapters.length === 0) return null;
   return (
-    <div className="mt-3 rounded-lg border border-amber-400/30 bg-amber-400/5 p-3">
-      <p className="text-xs text-amber-200">
-        {stale.length} chapter{stale.length === 1 ? "" : "s"} need an audio refresh after a
-        voice change.
-      </p>
-      <Notice error={error} />
-      <div className="mt-2 flex flex-wrap gap-2">
-        {stale.map((chapter) => (
+    <>
+      {stale.length > 0 && (
+        <div className="mt-3 rounded-lg border border-amber-400/30 bg-amber-400/5 p-3">
+          <p className="text-xs text-amber-200">
+            {stale.length} chapter{stale.length === 1 ? "" : "s"} need an audio refresh
+            after a voice change.
+          </p>
+          <Notice error={error} />
+          <div className="mt-2 flex flex-wrap gap-2">
+            {stale.map((chapter) => (
+              <button
+                key={chapter.id}
+                type="button"
+                className="btn-ghost !py-1 !text-xs !text-amber-200"
+                disabled={busy || chapter.rendering}
+                onClick={() => void regenerate(chapter.id)}
+              >
+                {chapter.title || `Chapter ${chapter.ordinal + 1}`}
+                {chapter.rendering ? " · rendering…" : " · regenerate"}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+      <div className="mt-3 rounded-lg border border-ink-700 p-3">
+        <div className="flex flex-wrap items-center gap-2">
           <button
-            key={chapter.id}
             type="button"
-            className="btn-ghost !py-1 !text-xs !text-amber-200"
-            disabled={busy || chapter.rendering}
-            onClick={() => void regenerate(chapter.id)}
+            className="btn-ghost !py-1 !text-xs"
+            aria-expanded={showVoices}
+            onClick={() => setShowVoices((value) => !value)}
           >
-            {chapter.title || `Chapter ${chapter.ordinal + 1}`}
-            {chapter.rendering ? " · rendering…" : " · regenerate"}
+            {showVoices ? "Hide" : "Show"} chapter narration voices
           </button>
-        ))}
+          <span className="text-xs text-mist-400">
+            {overrideCount} override{overrideCount === 1 ? "" : "s"}
+            {reviewCount > 0 && <> · {reviewCount} need review</>}
+          </span>
+        </div>
+        <Notice error={error} />
+        {showVoices && (
+          <ul className="mt-3 space-y-2">
+            {chapters.map((chapter) => (
+              <li key={chapter.id}
+                  className="flex flex-wrap items-center gap-2 text-xs">
+                <span className="min-w-40 flex-1 text-mist-200">
+                  {chapter.title || `Chapter ${chapter.ordinal + 1}`}
+                </span>
+                <span className={
+                  isReviewState(chapter) ? "text-amber-200"
+                    : chapter.narration_state === "bound" ? "text-mint-300"
+                      : "text-mist-400"
+                }>
+                  {narrationLabel(chapter)}
+                </span>
+                <select
+                  className="field !w-44 !py-1"
+                  value={chapter.narration_override_character_id ?? ""}
+                  disabled={busyChapter === chapter.id}
+                  aria-label={`Narration voice for ${chapter.title || `chapter ${chapter.ordinal + 1}`}`}
+                  onChange={(event) => {
+                    const value = event.target.value;
+                    // Controlled select: if the operator cancels the reason prompt, snap
+                    // back to the value the server actually has.
+                    event.target.value = chapter.narration_override_character_id ?? "";
+                    void setVoice(chapter, value);
+                  }}
+                >
+                  <option value="">Automatic (model POV)</option>
+                  {cast.map((member) => (
+                    <option key={member.id} value={member.id}>{member.name}</option>
+                  ))}
+                </select>
+              </li>
+            ))}
+          </ul>
+        )}
       </div>
-    </div>
+    </>
   );
 }
 
 // ---------------------------------------------------------------- books
+
+function SeriesEditor({ work, onSaved }: { work: AdminWork; onSaved: () => Promise<void> }) {
+  const [open, setOpen] = useState(false);
+  const [title, setTitle] = useState(work.series_title ?? "");
+  const [position, setPosition] = useState(
+    work.series_position === null || work.series_position === undefined
+      ? "" : String(work.series_position),
+  );
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  const save = async (unlink = false) => {
+    setBusy(true);
+    setError("");
+    try {
+      await api.adminSetWorkSeries(work.id, {
+        title: unlink ? null : title.trim() || null,
+        author: work.author,
+        position: unlink || !position.trim() ? null : Number(position),
+        reason: unlink ? "unlink from series" : "admin series link",
+      });
+      setOpen(false);
+      await onSaved();
+    } catch (err) {
+      setError(messageOf(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="mt-2">
+      <button
+        type="button"
+        className="btn-ghost !py-1 !text-xs"
+        onClick={() => setOpen((value) => !value)}
+      >
+        {work.series_title ? `Series: ${work.series_title}` : "Link series"}
+        {work.series_position ? ` · Book ${work.series_position}` : ""}
+      </button>
+      {open && (
+        <div className="mt-2 rounded-lg border border-ink-700 bg-ink-900/60 p-3">
+          <p className="text-[11px] leading-relaxed text-mist-400">
+            Characters with the same name or alias share one voice across every book in
+            the series. Linking re-matches this cast immediately.
+          </p>
+          <div className="mt-2 flex flex-wrap items-end gap-2">
+            <label className="grid flex-1 gap-1 text-xs text-mist-400">
+              Series title
+              <input
+                className="field !py-1"
+                placeholder="e.g. Pride and Prejudice"
+                value={title}
+                onChange={(event) => setTitle(event.target.value)}
+              />
+            </label>
+            <label className="grid w-24 gap-1 text-xs text-mist-400">
+              Book #
+              <input
+                className="field !py-1"
+                type="number"
+                min="0"
+                value={position}
+                onChange={(event) => setPosition(event.target.value)}
+              />
+            </label>
+            <button
+              type="button"
+              className="btn !py-1 !text-xs"
+              disabled={busy || !title.trim()}
+              onClick={() => void save(false)}
+            >
+              Link
+            </button>
+            {work.series_title && (
+              <button
+                type="button"
+                className="btn-ghost !py-1 !text-xs"
+                disabled={busy}
+                onClick={() => void save(true)}
+              >
+                Unlink
+              </button>
+            )}
+          </div>
+          {error && <p className="mt-2 text-xs text-rose-400">{error}</p>}
+        </div>
+      )}
+    </div>
+  );
+}
 
 function BooksTab() {
   const [works, setWorks] = useState<AdminWork[]>([]);
@@ -567,6 +892,7 @@ function BooksTab() {
                   {shortDate(work.created_at)}
                   {work.voice_count > 0 && <> · {work.voice_count} voice profile(s)</>}
                   {work.voice_model_family && <> · cast for <span className="font-mono">{work.voice_model_family}</span></>}
+                  {work.series_title && <> · series <span className="text-mist-200">{work.series_title}</span>{work.series_position ? ` #${work.series_position}` : ""}</>}
                 </p>
                 {voiceEngineMismatch(work) && (
                   <p className="mt-2 rounded border border-amber-400/30 bg-amber-400/5 px-3 py-2 text-xs text-amber-300">
@@ -586,6 +912,7 @@ function BooksTab() {
                   >
                     Recast voices
                   </button>
+                  <SeriesEditor work={work} onSaved={load} />
                 </div>
                 <div className="mt-3 flex flex-wrap items-end gap-3">
                   <label className="flex items-center gap-2 text-sm">
@@ -634,6 +961,186 @@ function BooksTab() {
           })}
         </ul>
       )}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------- spend / budgets
+
+function budgetLabel(ms: number): string {
+  if (ms <= 0) return "unlimited";
+  if (ms >= 3_600_000) return `${(ms / 3_600_000).toFixed(1)} h`;
+  return `${Math.round(ms / 60_000)} min`;
+}
+
+function spentLabel(ms: number): string {
+  if (ms <= 0) return "0 min";
+  if (ms >= 3_600_000) return `${(ms / 3_600_000).toFixed(1)} h`;
+  return `${Math.round(ms / 60_000)} min`;
+}
+
+function SpendTab() {
+  const [page, setPage] = useState<AdminBudgetPage | null>(null);
+  const [scope, setScope] = useState<"book" | "global">("book");
+  const [entityId, setEntityId] = useState("");
+  const [hours, setHours] = useState("1");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(true);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError("");
+    try {
+      setPage(await api.adminBudgets());
+    } catch (err) {
+      setError(messageOf(err));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => { void load(); }, [load]);
+
+  const save = async () => {
+    const value = Number(hours);
+    if (!Number.isFinite(value) || value <= 0) {
+      setError("Enter a positive limit in hours.");
+      return;
+    }
+    if (scope === "book" && !entityId.trim()) {
+      setError("A per-book budget needs a work id (bk_…).");
+      return;
+    }
+    setBusy(true);
+    setError("");
+    try {
+      await api.adminSetBudget({
+        scope,
+        entity_id: scope === "global" ? "" : entityId.trim(),
+        limit_ms: Math.round(value * 3_600_000),
+      });
+      setEntityId("");
+      await load();
+    } catch (err) {
+      setError(messageOf(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const remove = async (budget: AdminBudget) => {
+    if (!window.confirm(
+      `Delete the ${budget.scope} budget for “${budget.entity_id || "everyone"}”?`,
+    )) return;
+    setBusy(true);
+    setError("");
+    try {
+      await api.adminDeleteBudget(budget.scope, budget.entity_id);
+      await load();
+    } catch (err) {
+      setError(messageOf(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="mt-6 space-y-4">
+      <div className="panel p-5">
+        <h3 className="text-sm font-semibold">Spend caps</h3>
+        <p className="mt-1 text-xs leading-relaxed text-mist-400">
+          A render stops with <span className="font-mono text-[11px]">budget_exceeded</span> once
+          a book — or the whole instance — has spent its allowance. Cached segments are
+          reused, so a raised cap resumes where the last run stopped.
+        </p>
+        <div className="mt-4 grid gap-3 sm:grid-cols-[150px_1fr_140px_auto] sm:items-end">
+          <label className="grid gap-1 text-xs text-mist-400">
+            Scope
+            <select
+              className="field"
+              value={scope}
+              onChange={(event) => setScope(event.target.value as "book" | "global")}
+            >
+              <option value="book">Per book</option>
+              <option value="global">Global</option>
+            </select>
+          </label>
+          <label className="grid gap-1 text-xs text-mist-400">
+            Work id
+            <input
+              className="field"
+              placeholder={scope === "global" ? "— (global)" : "bk_…"}
+              disabled={scope === "global"}
+              value={scope === "global" ? "" : entityId}
+              onChange={(event) => setEntityId(event.target.value)}
+            />
+          </label>
+          <label className="grid gap-1 text-xs text-mist-400">
+            Limit (hours)
+            <input
+              className="field"
+              type="number"
+              min="0.1"
+              step="0.1"
+              value={hours}
+              onChange={(event) => setHours(event.target.value)}
+            />
+          </label>
+          <button type="button" className="btn" disabled={busy} onClick={() => void save()}>
+            Save cap
+          </button>
+        </div>
+        {error && <p className="mt-3 text-xs text-rose-400">{error}</p>}
+      </div>
+
+      <div className="panel divide-y divide-ink-800 px-5">
+        <h3 className="py-4 text-sm font-semibold">Active caps</h3>
+        {loading && !page ? (
+          <p className="py-4 text-sm text-mist-400">Loading budgets…</p>
+        ) : !page || page.items.length === 0 ? (
+          <p className="py-4 text-sm text-mist-400">
+            No caps set. Rendering is unbounded by spend.
+          </p>
+        ) : (
+          page.items.map((budget) => (
+            <div key={`${budget.scope}:${budget.entity_id}`}
+                 className="flex flex-wrap items-center gap-3 py-3 text-sm">
+              <span className="chip">{budget.scope}</span>
+              <span className="min-w-0 flex-1 truncate font-mono text-xs text-mist-300">
+                {budget.entity_id || "everyone"}
+              </span>
+              <span className="tabular-nums text-mist-200">
+                {spentLabel(budget.used_ms)} used / {budgetLabel(budget.limit_ms)}
+              </span>
+              <span className="h-1.5 w-24 overflow-hidden rounded-full bg-ink-800">
+                <span
+                  className={`block h-full ${
+                    budget.limit_ms > 0 && budget.used_ms / budget.limit_ms >= 1
+                      ? "bg-rose-400"
+                      : budget.limit_ms > 0 && budget.used_ms / budget.limit_ms >= 0.8
+                        ? "bg-amber-400"
+                        : "bg-mint-400"
+                  }`}
+                  style={{
+                    width: budget.limit_ms > 0
+                      ? `${Math.min(100, Math.round((budget.used_ms / budget.limit_ms) * 100))}%`
+                      : "0%",
+                  }}
+                />
+              </span>
+              <button
+                type="button"
+                className="btn-ghost !px-2 !py-1 !text-xs"
+                disabled={busy}
+                onClick={() => void remove(budget)}
+              >
+                Delete
+              </button>
+            </div>
+          ))
+        )}
+      </div>
     </div>
   );
 }
@@ -1278,6 +1785,7 @@ export default function AdminPage() {
             {tab === "overview" && <OverviewTab />}
             {tab === "jobs" && <JobsTab />}
             {tab === "books" && <BooksTab />}
+            {tab === "spend" && <SpendTab />}
             {tab === "flags" && <FlagsTab />}
             {tab === "providers" && <ProvidersTab />}
             {tab === "models" && <LanguageModelsTab />}
@@ -1285,8 +1793,9 @@ export default function AdminPage() {
           </>
         )}
 
-        <Link href="/" className="link mt-8 inline-block text-sm">
-          Back to the catalogue →
+        <Link href="/" className="link mt-8 inline-flex items-center gap-1 text-sm">
+          Back to the catalogue
+          <ArrowRight className="h-3 w-3" aria-hidden />
         </Link>
       </main>
     </div>

@@ -122,3 +122,12 @@ def test_ollama_ocr_provider_sends_image_and_returns_text(settings, tmp_path):
     text = OllamaOcrProvider(provider).ocr_page(str(pdf), 1)
     assert text == "OCR TEXT"
     assert provider.calls[0][0]["images"]
+
+
+def test_tesseract_uses_the_book_language_traineddata():
+    assert TesseractOcrProvider()._language == "eng"
+    assert TesseractOcrProvider(language="es")._language == "spa"
+    assert TesseractOcrProvider(language="zh-Hans")._language == "chi_sim"
+    assert TesseractOcrProvider(language="ru")._language == "rus"
+    # Unknown languages fall back to English traineddata rather than crashing.
+    assert TesseractOcrProvider(language="xx")._language == "eng"

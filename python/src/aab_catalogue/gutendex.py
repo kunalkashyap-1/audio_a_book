@@ -49,6 +49,11 @@ class Gutendex(CatalogueAdapter):
             if key.startswith("text/plain") or key.endswith(".txt"):
                 source_url = url
                 break
+        formats = book.get("formats") or {}
+        cover_url = formats.get("image/jpeg")
+        if not cover_url:
+            cover_url = next((url for key, url in formats.items()
+                              if key.startswith("image/") and url), None)
         return EditionRecord(
             identifier=identifier,
             title=book.get("title") or "Untitled",
@@ -58,4 +63,5 @@ class Gutendex(CatalogueAdapter):
             description=book.get("summary"),
             source_url=source_url,
             source_extension=".txt",
+            cover_url=cover_url,
         )

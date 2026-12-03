@@ -20,6 +20,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Sequence
 
+from aab_core import Paused
 from aab_llm.client import ChatClient
 from .provider import LLMAuthError, LLMTruncated
 
@@ -591,6 +592,8 @@ def _verify_batch(candidates: Sequence[CastCandidate], client: ChatClient,
                               retry_missing=retry_missing)
         return (left[0] + right[0], left[1] + right[1], left[2] or right[2],
                 left[3] + right[3])
+    except Paused:
+        raise
     except Exception as exc:
         log.warning("cast verification failed (%s); %s", exc,
                     "using heuristic candidates" if allow_fallback
@@ -850,6 +853,8 @@ def _fill_missing_genders(characters: list[LLMCharacter],
             else:
                 log.info("gender pass truncated for one name; keeping it unknown")
             continue
+        except Paused:
+            raise
         except Exception as exc:
             log.info("gender pass failed (%s); keeping unknown gender", exc)
             continue

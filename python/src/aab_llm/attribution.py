@@ -23,13 +23,15 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Sequence
 
+from aab_core import Paused
+
 from .client import ChatClient
 from .narration import detect_narration_mode
 from .provider import LLMError, LLMTruncated
 
 log = logging.getLogger("aab.llm.attribution")
 
-PROMPT_VERSION = "attribution-2"
+PROMPT_VERSION = "attribution-3"
 
 # Displayed line numbers start at 1 so they cannot be confused with cast index 0 (base).
 LINE_BASE = 1
@@ -449,6 +451,8 @@ def attribute_chapter(*, client: ChatClient, context_tokens: int, output_tokens:
                        strict_narration=not first_person)
     try:
         solved = session.solve(lines, lines, context_tokens)
+    except Paused:
+        raise
     except Exception as exc:  # a chapter must never block a render by itself
         log.warning("attribution pass failed: %s", exc)
         outcome.status = "failed"

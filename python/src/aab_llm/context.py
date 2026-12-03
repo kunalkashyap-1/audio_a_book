@@ -66,12 +66,14 @@ def _hint(model: str) -> int | None:
     return None
 
 
-def _cached(key: tuple[str, str], probe) -> int | None:
+def _cached(key: tuple[str, str], probe, guard=None) -> int | None:
     now = time.monotonic()
     hit = _CACHE.get(key)
     if hit and now - hit[0] < _PROBE_TTL:
         return hit[1]
     try:
+        if guard is not None:
+            guard()
         value = _clamp(probe())
     except Exception as exc:  # discovery is best effort, never fatal
         log.debug("context probe %s failed: %s", key, exc)
@@ -81,7 +83,7 @@ def _cached(key: tuple[str, str], probe) -> int | None:
 
 
 def resolve_context_window(row: dict, provider: Any, settings: Settings,
-                           model: str | None = None) -> tuple[int, str]:
+                           model: str | None = None, guard=None) -> tuple[int, str]:
     """Return ``(tokens, source)`` for the provider that will serve this call."""
     override = _clamp(row.get("context_window"))
     if override:
@@ -90,7 +92,8 @@ def resolve_context_window(row: dict, provider: Any, settings: Settings,
     model_name = model or str(row.get("default_model") or "")
     key = (str(row.get("id") or ""), model_name)
     discovered = _cached(
-        key, lambda: provider.context_window() if hasattr(provider, "context_window") else None)
+        key, lambda: provider.context_window() if hasattr(provider, "context_window") else None,
+        guard=guard)
     if discovered:
         return discovered, "provider"
 

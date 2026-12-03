@@ -103,7 +103,10 @@ def test_upload_creates_book_and_ingests(settings) -> None:
     assert any(member["name"] == "Base voice" for member in detail["cast"])
     assert {c["status"] for c in detail["chapters"]} == {"not_started"}
     assert {"id", "ordinal", "title", "word_count", "pov_label", "status", "progress",
-            "total", "rendering", "audio_stale"} == set(detail["chapters"][0])
+            "total", "rendering", "audio_stale", "narration_mode", "narration_state",
+            "narration_character", "narration_confidence",
+            "narration_override_character_id",
+            "narration_override_character"} == set(detail["chapters"][0])
 
 
 def test_v1_catalogue_is_paginated_legacy_is_bare(settings) -> None:
@@ -116,12 +119,17 @@ def test_v1_catalogue_is_paginated_legacy_is_bare(settings) -> None:
     assert page["limit"] == 1
     assert page["offset"] == 1
     assert len(page["items"]) == 1
-    assert {"id", "title", "author", "language", "status", "chapters"} == \
+    assert {"id", "title", "author", "language", "status", "chapters",
+            "rights_basis", "word_count", "description", "cover_url",
+            "series_id", "series_title", "series_position", "created_at"} == \
         set(page["items"][0])
 
     legacy = client.get("/api/books").json()
     assert isinstance(legacy, list) and len(legacy) == 2
-    assert {"id", "title", "author", "language", "status", "chapters"} == set(legacy[0])
+    assert {"id", "title", "author", "language", "status", "chapters",
+            "rights_basis", "word_count", "description", "cover_url",
+            "series_id", "series_title", "series_position", "created_at"} == \
+        set(legacy[0])
     assert {b["title"] for b in legacy} == {"Book A", "Book B"}
 
 
@@ -322,6 +330,40 @@ def test_pending_chapter_returns_202(settings) -> None:
     assert body["progress"] == 0
 
 
+def test_failed_render_surfaces_the_job_error_and_requeues(settings) -> None:
+    """A failed render must not look like a slow one.
+
+    Clients used to poll a chapter whose worker had already stopped until their own
+    timeout, because the pending payload only carried the render-set status. The job
+    state and message now travel with it, and requesting the chapter again requeues it.
+    """
+    client = make_client(settings)
+    book_id = upload(client)["book_id"]
+    run_jobs(client)
+    chapter_id = first_chapter(client, book_id)
+
+    queued = client.post(f"/api/v1/chapters/{chapter_id}/audio")
+    assert queued.status_code == 202
+    job_id = queued.json()["job_id"]
+
+    with client.app.state.engine.begin() as conn:
+        db.fail_job(conn, job_id, code="provider_unavailable",
+                    message="no speech engine configured", retryable=False)
+
+    failed = client.get(f"/api/v1/chapters/{chapter_id}/audio")
+    assert failed.status_code == 202
+    body = failed.json()
+    assert body["status"] == "failed"
+    assert body["job_state"] == "failed"
+    assert body["job_error"] == "no speech engine configured"
+
+    retry = client.post(f"/api/v1/chapters/{chapter_id}/audio")
+    assert retry.status_code == 202
+    assert retry.json()["status"] == "queued"
+    run_jobs(client)
+    assert client.get(f"/api/v1/chapters/{chapter_id}/audio").status_code == 200
+
+
 def test_audio_delivery_with_ranges(settings) -> None:
     client = make_client(settings)
     book_id = upload(client)["book_id"]
@@ -433,6 +475,40 @@ def test_book_detail_flags_fallback_voices(settings) -> None:
     assert client.get(f"/api/v1/books/{book_id}").json()["needs_attention"] is False
 
 
+def test_chapter_narration_override_roundtrip(settings) -> None:
+    client = make_client(settings)
+    book_id = upload(client)["book_id"]
+    run_jobs(client)
+    detail = client.get(f"/api/v1/books/{book_id}").json()
+    chapter_id = detail["chapters"][0]["id"]
+    cast = [member for member in detail["cast"] if member["character_id"]]
+    assert cast
+    character_id = cast[0]["character_id"]
+
+    response = client.put(f"/api/v1/admin/chapters/{chapter_id}/narration",
+                          json={"character_id": character_id, "reason": "POV fix"})
+    assert response.status_code == 200, response.text
+    assert response.json()["override_character_id"] == character_id
+    assert response.json()["cleared"] is False
+
+    def chapter() -> dict:
+        rows = client.get(f"/api/v1/books/{book_id}").json()["chapters"]
+        return next(row for row in rows if row["id"] == chapter_id)
+
+    assert chapter()["narration_override_character_id"] == character_id
+    assert chapter()["narration_override_character"] == cast[0]["name"]
+
+    cleared = client.put(f"/api/v1/admin/chapters/{chapter_id}/narration",
+                         json={"character_id": None, "reason": "restore auto"})
+    assert cleared.status_code == 200
+    assert cleared.json()["cleared"] is True
+    assert chapter()["narration_override_character_id"] is None
+
+    missing = client.put(f"/api/v1/admin/chapters/{chapter_id}/narration",
+                         json={"character_id": "chr_missing", "reason": "bad id"})
+    assert missing.status_code == 404
+
+
 def test_chapter_without_segments_is_rejected_after_ingest(settings) -> None:
     client = make_client(settings)
     book_id = upload(client)["book_id"]
@@ -516,7 +592,14 @@ def test_private_work_is_invisible_to_anonymous_callers(token_settings) -> None:
     render_chapter(client, public_chapter, headers=admin)
     public_manifest = client.get(f"/api/v1/chapters/{public_chapter}/audio",
                                  headers=admin).json()
-    assert client.get(public_manifest["master_url"]).status_code == 200
+    public_media = client.get(public_manifest["master_url"])
+    assert public_media.status_code == 200
+    assert public_media.headers["cache-control"].startswith("private")
+    assert "no-store" not in public_media.headers["cache-control"]
+    ranged = client.get(public_manifest["master_url"],
+                        headers={"range": "bytes=0-99"})
+    assert ranged.status_code == 206
+    assert ranged.headers["cache-control"].startswith("private")
 
 
 def test_private_manifest_and_progress_are_hidden(token_settings) -> None:

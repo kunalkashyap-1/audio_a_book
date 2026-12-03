@@ -23,16 +23,42 @@ class VoiceCandidate:
     notes: tuple[str, ...] = ()
 
 
+def _language_key(code: str | None) -> str:
+    return (code or "").strip().lower().replace("_", "-").split("-")[0]
+
+
+def presets_for_language(presets: list[str], traits: dict[str, dict],
+                         language: str | None) -> list[str]:
+    """Voices that can speak ``language``; unknown metadata stays eligible.
+
+    A provider whose traits omit ``languages`` is treated as single-bank (the historical
+    behaviour). A tagged bank is filtered so an English preset is never handed Spanish
+    text; if nothing matches, the full bank remains the fallback rather than failing.
+    """
+    want = _language_key(language)
+    if not want or not traits:
+        return list(presets)
+    compatible: list[str] = []
+    for preset in presets:
+        languages = (traits.get(preset) or {}).get("languages")
+        if not languages or want in {_language_key(code) for code in languages}:
+            compatible.append(preset)
+    return compatible or list(presets)
+
+
 def persona_candidates(persona: dict, provider: TTSProvider, limit: int = 8) -> list[VoiceCandidate]:
     """Candidates for a persona: preset-bank voices with persona speed modulation.
 
     Candidates are deterministic per (persona, provider); picks are stable, so
-    swapping a voice only re-renders the affected characters.
+    swapping a voice only re-renders the affected characters. When the persona carries
+    a language, only a voice bank that speaks it is considered.
     """
     speed = float((persona or {}).get("speed", 1.0))
     presets = list(provider.presets)
     if not presets:
         presets = ["base"]
+    traits = provider.voice_traits() if hasattr(provider, "voice_traits") else {}
+    presets = presets_for_language(presets, traits, (persona or {}).get("language"))
     count = max(1, min(limit, len(presets)))
     return [
         VoiceCandidate(preset_id=presets[i % len(presets)],
@@ -58,9 +84,9 @@ def voice_for(persona: dict, provider: TTSProvider,
               language: str | None = None) -> Voice:
     """Candidate + pick → the immutable voice object used by the tts handler.
 
-    Phase 7 stub: ``language`` is part of the pick (per-language voice), so the same
-    character in different languages selects different candidates when a language is
-    given; without ``language`` behaviour is unchanged (single-language voice bank).
+    ``language`` selects from the part of the provider's bank that speaks it, so a
+    Spanish chapter never borrows an English-only preset. Without ``language`` the
+    historical single-bank pick is unchanged.
     """
     if language:
         persona = dict(persona or {})

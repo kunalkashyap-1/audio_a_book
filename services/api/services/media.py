@@ -54,9 +54,14 @@ def resolve_media(settings: Settings, engine: Engine, path: str, *,
 def media_response(target: Path, range_header: str | None) -> Response:
     mime = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
     size = target.stat().st_size
+    # Audio is immutable in practice and expensive to refetch, so let the browser keep it
+    # for an hour. Other media (covers) change more often. `private` keeps shared proxies
+    # and CDNs from ever serving a token-scoped response to another caller.
+    max_age = 3600 if mime.startswith(("audio/", "video/")) else 300
+    headers = {"Accept-Ranges": "bytes",
+               "Cache-Control": f"private, max-age={max_age}"}
     if not range_header:
-        return FileResponse(target, media_type=mime,
-                            headers={"Accept-Ranges": "bytes"})
+        return FileResponse(target, media_type=mime, headers=headers)
 
     match = RANGE_RE.fullmatch(range_header.strip())
     if not match:
@@ -73,8 +78,8 @@ def media_response(target: Path, range_header: str | None) -> Response:
     return Response(
         chunk, status_code=206, media_type=mime,
         headers={
+            **headers,
             "Content-Range": f"bytes {start}-{end}/{size}",
-            "Accept-Ranges": "bytes",
             "Content-Length": str(len(chunk)),
         },
     )

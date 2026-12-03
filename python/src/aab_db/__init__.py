@@ -20,12 +20,14 @@ from aab_core.minhash import signature_similarity
 
 from .models import (
     admin_audit, assets, audio_renders, blocks, bookmarks, budgets,
-    chapter_attributions, chapter_summaries, catalogue_connectors, chapters, characters,
-    dialogue_corrections,
-    duplicate_candidates, editions, feature_flags, jobs, job_events, library_entries,
-    llm_providers, llm_routes, metadata, narration_segments, performance_directives,
-    playback_progress, render_claims, render_sets, revisions, scenes, sessions,
-    spend_records, tts_providers, tts_routes, uploads, users, voice_profiles, works,
+    chapter_attributions, chapter_narration_voices, chapter_summaries,
+    catalogue_connectors, chapters, characters, dialogue_corrections,
+    duplicate_candidates, editions, feature_flags, hidden_works, jobs, job_events,
+    library_entries, llm_providers, llm_routes, metadata, narration_overrides, narration_segments,
+    performance_directives,
+    playback_progress, render_claims, render_sets, revisions, scenes, series,
+    series_characters, sessions, spend_records, tts_providers, tts_routes, uploads,
+    users, voice_profiles, works,
 )
 
 __all__ = ["make_engine", "init_db", "metadata"]
@@ -168,27 +170,239 @@ def _migrate_attribution(engine: sa.Engine) -> None:
 
 def create_work(conn, *, title: str, author: str | None, language: str,
                 rights_basis: str, description: str | None = None,
-                owner_id: str | None = None) -> dict:
+                cover_url: str | None = None,
+                owner_id: str | None = None,
+                series_id: str | None = None,
+                series_position: int | None = None) -> dict:
     wid = new_id("bk")
     conn.execute(insert(works).values(
         id=wid, title=title, author=author, language=language,
-        rights_basis=rights_basis, description=description,
+        rights_basis=rights_basis, description=description, cover_url=cover_url,
         shareable=rights_basis.startswith("public_domain"),
         owner_id=owner_id, status="new", created_at=utcnow(),
+        series_id=series_id, series_position=series_position,
     ))
     return get_work(conn, wid)
 
 
+# ---------------------------------------------------------------- series
+
+def _series_key(name: str) -> str:
+    """Case- and punctuation-insensitive key used to match a name across books."""
+    return " ".join(re.sub(r"[^0-9a-z]+", " ", (name or "").casefold()).split())
+
+
+def get_series(conn, series_id: str) -> dict:
+    row = conn.execute(
+        select(series).where(series.c.id == series_id)).mappings().first()
+    if not row:
+        raise NotFound("series not found")
+    return dict(row)
+
+
+def get_or_create_series(conn, *, title: str, author: str | None = None) -> dict:
+    title = (title or "").strip()
+    if not title:
+        raise InvalidInput("series title is required")
+    author = (author or "").strip() or None
+    query = select(series).where(series.c.title == title)
+    query = query.where(series.c.author == author) if author is not None \
+        else query.where(series.c.author.is_(None))
+    row = conn.execute(query).mappings().first()
+    if row:
+        return dict(row)
+    sid = new_id("sr")
+    try:
+        with conn.begin_nested():
+            conn.execute(insert(series).values(
+                id=sid, title=title, author=author, created_at=utcnow()))
+    except sa.exc.IntegrityError:  # pragma: no cover - concurrent import
+        row = conn.execute(
+            select(series).where(series.c.title == title,
+                                 series.c.author == author)).mappings().first()
+        if row is not None:
+            return dict(row)
+        raise
+    return get_series(conn, sid)
+
+
+def list_series(conn) -> list[dict]:
+    works_count = (
+        select(works.c.series_id, func.count().label("works"))
+        .where(works.c.series_id.is_not(None))
+        .group_by(works.c.series_id).subquery()
+    )
+    character_count = (
+        select(series_characters.c.series_id, func.count().label("characters"))
+        .group_by(series_characters.c.series_id).subquery()
+    )
+    rows = conn.execute(
+        select(series,
+               func.coalesce(works_count.c.works, 0).label("works"),
+               func.coalesce(character_count.c.characters, 0).label("characters"))
+        .join(works_count, works_count.c.series_id == series.c.id, isouter=True)
+        .join(character_count, character_count.c.series_id == series.c.id, isouter=True)
+        .order_by(series.c.title)
+    ).mappings().all()
+    return [dict(row) for row in rows]
+
+
+def linked_works(conn, series_id: str) -> list[dict]:
+    get_series(conn, series_id)
+    rows = conn.execute(
+        select(works.c.id, works.c.title, works.c.author, works.c.series_position)
+        .where(works.c.series_id == series_id)
+        .order_by(works.c.series_position.is_(None), works.c.series_position,
+                  works.c.title)
+    ).mappings().all()
+    return [dict(row) for row in rows]
+
+
+def list_series_characters(conn, series_id: str) -> list[dict]:
+    get_series(conn, series_id)
+    rows = conn.execute(
+        select(series_characters)
+        .where(series_characters.c.series_id == series_id)
+        .order_by(series_characters.c.canonical_name)
+    ).mappings().all()
+    return [dict(row) for row in rows]
+
+
+def merge_series_characters(conn, source_id: str, target_id: str) -> dict:
+    """Fold one series identity into another after an operator confirms they are the same.
+
+    Every book row linked to the source now points at the target. Aliases are unioned so
+    later books still match either spelling. If the target had no voice yet, the source's
+    binding is adopted (first-cast book wins).
+    """
+    if source_id == target_id:
+        raise InvalidInput("cannot merge a series character into itself")
+    source = conn.execute(
+        select(series_characters).where(series_characters.c.id == source_id)
+    ).mappings().first()
+    target = conn.execute(
+        select(series_characters).where(series_characters.c.id == target_id)
+    ).mappings().first()
+    if not source or not target:
+        raise NotFound("series character not found")
+    if source["series_id"] != target["series_id"]:
+        raise InvalidInput("series characters belong to different series")
+    aliases = list(dict.fromkeys([
+        *(target["aliases"] or []),
+        *(source["aliases"] or []),
+        source["canonical_name"],
+    ]))
+    values: dict[str, Any] = {"aliases": aliases}
+    if not target["preset_id"] and source["preset_id"]:
+        values.update(preset_id=source["preset_id"],
+                      model_family=source["model_family"],
+                      params=source["params"] or {},
+                      persona=source["persona"] or {},
+                      locked=source["locked"])
+    conn.execute(update(series_characters).where(series_characters.c.id == target_id)
+                 .values(**values))
+    conn.execute(update(characters)
+                 .where(characters.c.series_character_id == source_id)
+                 .values(series_character_id=target_id))
+    conn.execute(delete(series_characters).where(series_characters.c.id == source_id))
+    return get_series(conn, target["series_id"])
+
+
+def set_work_series(conn, work_id: str, series_id: str | None,
+                    position: int | None = None) -> dict:
+    """Link or unlink a work and re-match its cast against the series registry."""
+    get_work(conn, work_id)
+    if series_id is not None:
+        get_series(conn, series_id)
+    conn.execute(update(works).where(works.c.id == work_id).values(
+        series_id=series_id, series_position=position))
+    if series_id is not None:
+        attach_series_characters(conn, work_id)
+    else:
+        # Standalone again: stop inheriting a voice from the old series.
+        conn.execute(update(characters)
+                     .where(characters.c.work_id == work_id,
+                            characters.c.series_character_id.is_not(None))
+                     .values(series_character_id=None))
+    return get_work(conn, work_id)
+
+
+def attach_series_characters(conn, work_id: str) -> int:
+    """Match this book's cast to series identities, creating missing ones.
+
+    Matching is exact on a normalised canonical name or any recorded alias. A match
+    links the book row to the existing series identity so ``ensure_voices`` can reuse
+    the voice bound by an earlier book. New identities start without a preset; the
+    first render binds one.
+    """
+    work = get_work(conn, work_id)
+    series_id = work.get("series_id")
+    if not series_id:
+        return 0
+    known = conn.execute(
+        select(series_characters).where(series_characters.c.series_id == series_id)
+    ).mappings().all()
+    by_key: dict[str, dict] = {}
+    for row in known:
+        by_key.setdefault(_series_key(row["canonical_name"]), dict(row))
+        for alias in row["aliases"] or []:
+            by_key.setdefault(_series_key(str(alias)), dict(row))
+    linked = 0
+    rows = conn.execute(
+        select(characters).where(characters.c.work_id == work_id,
+                                 characters.c.status != "stale")
+    ).mappings().all()
+    for character in rows:
+        names = [character["canonical_name"], *(character["aliases"] or [])]
+        match = next((by_key[key] for key in map(_series_key, names) if key in by_key),
+                     None)
+        if match is None:
+            sid = new_id("sc")
+            values = {
+                "id": sid, "series_id": series_id,
+                "canonical_name": character["canonical_name"],
+                "aliases": character["aliases"] or [],
+                "params": {}, "persona": character["persona"] or {},
+                "locked": False, "created_at": utcnow(),
+            }
+            try:
+                with conn.begin_nested():
+                    conn.execute(insert(series_characters).values(**values))
+            except sa.exc.IntegrityError:  # pragma: no cover - concurrent match
+                continue
+            match = values
+            by_key[_series_key(character["canonical_name"])] = match
+        conn.execute(update(characters).where(characters.c.id == character["id"])
+                     .values(series_character_id=match["id"]))
+        linked += 1
+    return linked
+
+
+def set_work_cover(conn, work_id: str, cover_url: str | None) -> None:
+    """Point a work at its locally cached cover (or clear it)."""
+    conn.execute(update(works).where(works.c.id == work_id)
+                 .values(cover_url=cover_url))
+
+
 def get_work(conn, work_id: str) -> dict:
-    row = conn.execute(select(works).where(works.c.id == work_id)).mappings().first()
+    row = conn.execute(
+        select(works, series.c.title.label("series_title"))
+        .join(series, series.c.id == works.c.series_id, isouter=True)
+        .where(works.c.id == work_id)
+    ).mappings().first()
     if not row:
         raise NotFound("work not found")
     return dict(row)
 
 
 def list_works(conn, *, shareable_only: bool = False,
-               owner_id: str | None = None) -> list[dict]:
-    """Catalogue rows. ``owner_id`` widens the filter: shareable works plus the caller's own."""
+               owner_id: str | None = None,
+               hidden_for_user_id: str | None = None) -> list[dict]:
+    """Catalogue rows. ``owner_id`` widens the filter: shareable works plus the caller's own.
+
+    ``hidden_for_user_id`` removes works that user removed from their own view; it never
+    affects what other users or the operator see.
+    """
     chapter_count = (
         select(chapters.c.revision_id, func.count().label("n"))
         .group_by(chapters.c.revision_id).subquery()
@@ -196,11 +410,14 @@ def list_works(conn, *, shareable_only: bool = False,
     query = (
         select(
             works,
+            series.c.title.label("series_title"),
             func.coalesce(func.max(chapter_count.c.n), 0).label("chapters"),
+            func.coalesce(func.max(revisions.c.word_count), 0).label("word_count"),
         )
+        .join(series, series.c.id == works.c.series_id, isouter=True)
         .join(revisions, revisions.c.work_id == works.c.id, isouter=True)
         .join(chapter_count, chapter_count.c.revision_id == revisions.c.id, isouter=True)
-        .group_by(works.c.id)
+        .group_by(works.c.id, series.c.title)
         .order_by(works.c.created_at.desc())
     )
     if shareable_only:
@@ -209,6 +426,10 @@ def list_works(conn, *, shareable_only: bool = False,
                                        works.c.owner_id == owner_id))
         else:
             query = query.where(works.c.shareable.is_(True))
+    if hidden_for_user_id:
+        hidden = (select(hidden_works.c.work_id)
+                  .where(hidden_works.c.user_id == hidden_for_user_id))
+        query = query.where(~works.c.id.in_(hidden))
     rows = conn.execute(query).mappings().all()
     return [dict(r) for r in rows]
 
@@ -383,6 +604,10 @@ def insert_characters(conn, work_id: str, items: Sequence[dict]) -> list[dict]:
                 out.append({**item, **values, "id": row["id"]})
             continue
         out.append({**item, **values, "id": cid})
+    if out:
+        # A book linked to a series gets its identities (and therefore its future
+        # voices) matched as soon as its cast exists.
+        attach_series_characters(conn, work_id)
     return out
 
 
@@ -534,18 +759,24 @@ def list_characters(conn, work_id: str | None = None, *, include_stale: bool = F
 
 def assign_narration_speaker(conn, chapter_id: str, character_id: str | None, *,
                              source: str = "heuristic",
-                             only_unattributed: bool = False) -> int:
+                             only_unattributed: bool = False,
+                             preserve_manual: bool = False) -> int:
     """Bind a chapter's narration segments to one accepted character.
 
     ``None`` leaves the segments unattributed so the base voice is used. Only narration
     lines are touched; dialogue keeps its own attribution. ``only_unattributed`` keeps
     per-line LLM assignments intact when the rule-based fallback runs afterwards.
+    ``preserve_manual`` protects operator-set narration rows from a chapter-level re-run.
     """
     query = update(narration_segments).where(
         narration_segments.c.chapter_id == chapter_id,
         narration_segments.c.kind == "narration")
     if only_unattributed:
         query = query.where(narration_segments.c.character_id.is_(None))
+    if preserve_manual:
+        query = query.where(sa.or_(
+            narration_segments.c.attribution_source != "manual",
+            narration_segments.c.attribution_source.is_(None)))
     result = conn.execute(query.values(
         character_id=character_id,
         speaker_kind="character" if character_id else "unattributed",
@@ -622,6 +853,51 @@ def save_chapter_attribution(conn, chapter_id: str, *, content_hash: str,
         provider_id=provider_id, model=model, context_window=context_window,
         segments_total=segments_total, segments_attributed=segments_attributed,
         windows=windows, error=error, updated_at=utcnow()))
+
+
+def get_chapter_narration_voice(conn, chapter_id: str) -> dict | None:
+    row = conn.execute(select(chapter_narration_voices).where(
+        chapter_narration_voices.c.chapter_id == chapter_id)).mappings().first()
+    return dict(row) if row else None
+
+
+def save_chapter_narration_voice(conn, chapter_id: str, *, content_hash: str,
+                                 cast_hash: str, prompt_version: str,
+                                 route_stamp: str, mode: str,
+                                 character_id: str | None, confidence: float = 0.0,
+                                 evidence: str | None = None, state: str = "unresolved",
+                                 error: str | None = None) -> None:
+    """Replace the narrative-voice decision for one chapter."""
+    conn.execute(delete(chapter_narration_voices).where(
+        chapter_narration_voices.c.chapter_id == chapter_id))
+    conn.execute(insert(chapter_narration_voices).values(
+        chapter_id=chapter_id, content_hash=content_hash, cast_hash=cast_hash,
+        prompt_version=prompt_version, route_stamp=route_stamp, mode=mode,
+        character_id=character_id, confidence=float(confidence or 0.0),
+        evidence=evidence, state=state, error=error, updated_at=utcnow()))
+
+
+def get_narration_override(conn, work_id: str, chapter_ordinal: int) -> dict | None:
+    row = conn.execute(select(narration_overrides).where(
+        narration_overrides.c.work_id == work_id,
+        narration_overrides.c.chapter_ordinal == chapter_ordinal)).mappings().first()
+    return dict(row) if row else None
+
+
+def set_narration_override(conn, work_id: str, chapter_ordinal: int,
+                           character_id: str) -> None:
+    conn.execute(delete(narration_overrides).where(
+        narration_overrides.c.work_id == work_id,
+        narration_overrides.c.chapter_ordinal == chapter_ordinal))
+    conn.execute(insert(narration_overrides).values(
+        work_id=work_id, chapter_ordinal=chapter_ordinal,
+        character_id=character_id, updated_at=utcnow()))
+
+
+def clear_narration_override(conn, work_id: str, chapter_ordinal: int) -> None:
+    conn.execute(delete(narration_overrides).where(
+        narration_overrides.c.work_id == work_id,
+        narration_overrides.c.chapter_ordinal == chapter_ordinal))
 
 
 def list_chapter_summaries(conn, *, revision_id: str | None = None,
@@ -780,6 +1056,24 @@ def _voice_usage(used: set[str] | Mapping[str, int] | None) -> dict[str, int]:
     return {str(preset): 1 for preset in used}
 
 
+def _language_key(code: str | None) -> str:
+    return (code or "").strip().lower().replace("_", "-").split("-")[0]
+
+
+def _language_presets(presets: Sequence[str], traits: dict[str, dict] | None,
+                      language: str | None) -> list[str]:
+    """Restrict a bank to voices that speak ``language`` (unknowns stay eligible)."""
+    want = _language_key(language)
+    if not want or not traits:
+        return list(presets)
+    compatible = []
+    for preset in presets:
+        languages = (traits.get(preset) or {}).get("languages")
+        if not languages or want in {_language_key(code) for code in languages}:
+            compatible.append(preset)
+    return compatible or list(presets)
+
+
 def pick_voice_preset(persona: dict, presets: Sequence[str], character_id: str,
                       voice_traits: dict[str, dict] | None = None,
                       used: set[str] | Mapping[str, int] | None = None) -> tuple[str, bool]:
@@ -792,6 +1086,7 @@ def pick_voice_preset(persona: dict, presets: Sequence[str], character_id: str,
     not pile the whole cast onto a single voice.
     """
     traits = voice_traits or {}
+    presets = _language_presets(presets, traits, persona.get("language"))
     usage = _voice_usage(used)
     scored: list[tuple[float, str]] = []
     soft: list[tuple[float, str]] = []
@@ -833,9 +1128,42 @@ def _voice_speed(persona: dict, character_id: str, reused: bool) -> float:
     return round(max(0.6, min(1.6, speed)), 3)
 
 
+def _series_voice(binding: dict | None, presets: Sequence[str], reserved: str | None,
+                  model_family: str) -> tuple[str, float] | None:
+    """The preset an earlier book in this series bound to the character, if still usable."""
+    if not binding:
+        return None
+    preset = binding.get("preset_id")
+    if (not preset or preset not in presets or preset == reserved
+            or binding.get("model_family") != model_family):
+        return None
+    try:
+        speed = float((binding.get("params") or {}).get("speed", 1.0))
+    except (TypeError, ValueError):
+        speed = 1.0
+    return preset, speed
+
+
+def _bind_series_voice(conn, binding: dict | None, *, preset: str, speed: float,
+                       persona: dict, model_family: str, presets: Sequence[str],
+                       reserved: str | None, force: bool = False) -> None:
+    """Record a character's voice on the series identity (first book wins per engine)."""
+    if (not binding or not preset or preset == reserved or preset not in presets):
+        return
+    if (not force and binding.get("preset_id")
+            and binding.get("model_family") == model_family):
+        return
+    conn.execute(
+        update(series_characters).where(series_characters.c.id == binding["id"])
+        .values(preset_id=preset, model_family=model_family,
+                params={"speed": speed}, persona=persona)
+    )
+
+
 def ensure_voices(conn, work_id: str, model_family: str, presets: Sequence[str],
                   *, voice_traits: dict[str, dict] | None = None,
-                  persona_voices: bool = True, force: bool = False) -> dict:
+                  persona_voices: bool = True, force: bool = False,
+                  language: str | None = None) -> dict:
     """One base profile plus one profile per character, deterministic and incremental.
 
     The base profile has no character id and is used only for text that was not attributed
@@ -849,7 +1177,7 @@ def ensure_voices(conn, work_id: str, model_family: str, presets: Sequence[str],
     ignored so the new bank is allocated from scratch. Without ``force`` an existing
     profile is only refreshed when its persona changes or its preset is foreign.
     """
-    presets = list(presets)
+    presets = _language_presets(presets, voice_traits, language)
     if not presets:
         presets = ["default"]
     existing_rows = conn.execute(
@@ -920,6 +1248,18 @@ def ensure_voices(conn, work_id: str, model_family: str, presets: Sequence[str],
             return preset, _voice_speed(persona, character_id, reused)
         return bank[index % len(bank)], 1.0
 
+    # Series identities carry the voice across books. Load the ones this cast links to;
+    # a usable binding is authoritative, even over the per-book distinctness preference.
+    series_ids = {ch["series_character_id"] for ch in chars
+                  if ch["series_character_id"]}
+    bindings: dict[str, dict] = {}
+    if series_ids:
+        bindings = {
+            row["id"]: dict(row) for row in conn.execute(
+                select(series_characters)
+                .where(series_characters.c.id.in_(series_ids))).mappings().all()
+        }
+
     for index, ch in enumerate(chars):
         persona = _character_persona({
             "role": ch["role"],
@@ -927,6 +1267,35 @@ def ensure_voices(conn, work_id: str, model_family: str, presets: Sequence[str],
             "verified_by": (ch["persona"] or {}).get("verified_by", "heuristic"),
         })
         profile = created.get(ch["id"])
+        binding = bindings.get(ch["series_character_id"])
+        inherited = _series_voice(binding, bank, reserved, model_family)
+        if inherited is not None:
+            preset, speed = inherited
+            used[preset] = used.get(preset, 0) + 1
+            if profile is None:
+                vid = new_id("vp")
+                conn.execute(insert(voice_profiles).values(
+                    id=vid, scope="system", character_id=ch["id"], work_id=work_id,
+                    revision=1, source_type="preset", preset_id=preset,
+                    model_family=model_family, params={"speed": speed},
+                    persona=persona, locked=False,
+                ))
+                created[ch["id"]] = {"id": vid, "preset_id": preset, "revision": 1}
+                continue
+            old_speed = float((profile.get("params") or {}).get("speed", 1.0))
+            revision = int(profile.get("revision") or 1)
+            if (preset != profile.get("preset_id")
+                    or abs(speed - old_speed) > 1e-6
+                    or profile.get("model_family") != model_family):
+                revision += 1
+            conn.execute(update(voice_profiles).where(voice_profiles.c.id == profile["id"])
+                         .values(preset_id=preset, params={"speed": speed},
+                                 persona=persona, model_family=model_family,
+                                 revision=revision))
+            created[ch["id"]] = {**profile, "preset_id": preset, "revision": revision,
+                                 "params": {"speed": speed}, "persona": persona,
+                                 "model_family": model_family}
+            continue
         if profile is not None:
             # A re-ingest can improve the LLM persona. Refresh only auto/cast profiles;
             # corrections and the locked base voice are never reassigned. A forced recast
@@ -938,10 +1307,22 @@ def ensure_voices(conn, work_id: str, model_family: str, presets: Sequence[str],
             persona_changed = (profile.get("persona") or {}) != persona
             family_changed = profile.get("model_family") != model_family
             if not refreshable:
+                _bind_series_voice(
+                    conn, binding, preset=profile.get("preset_id") or "",
+                    speed=float((profile.get("params") or {}).get("speed", 1.0)),
+                    persona=profile.get("persona") or persona,
+                    model_family=profile.get("model_family") or model_family,
+                    presets=presets, reserved=reserved, force=force)
                 continue
             if not force and not (
                     persona_voices and voice_traits
                     and (persona_changed or preset_unknown or shares_base or family_changed)):
+                _bind_series_voice(
+                    conn, binding, preset=profile.get("preset_id") or "",
+                    speed=float((profile.get("params") or {}).get("speed", 1.0)),
+                    persona=profile.get("persona") or persona,
+                    model_family=profile.get("model_family") or model_family,
+                    presets=presets, reserved=reserved, force=force)
                 continue
             previous = profile.get("preset_id")
             if previous and not force:
@@ -961,6 +1342,9 @@ def ensure_voices(conn, work_id: str, model_family: str, presets: Sequence[str],
                                  "params": {"speed": speed}, "persona": persona,
                                  "model_family": model_family}
             used[preset] = used.get(preset, 0) + 1
+            _bind_series_voice(conn, binding, preset=preset, speed=speed, persona=persona,
+                               model_family=model_family, presets=presets,
+                               reserved=reserved, force=force)
             continue
         preset, speed = assign(persona, ch["id"], index)
         vid = new_id("vp")
@@ -971,6 +1355,9 @@ def ensure_voices(conn, work_id: str, model_family: str, presets: Sequence[str],
         ))
         used[preset] = used.get(preset, 0) + 1
         created[ch["id"]] = {"id": vid, "preset_id": preset, "revision": 1}
+        _bind_series_voice(conn, binding, preset=preset, speed=speed, persona=persona,
+                           model_family=model_family, presets=presets,
+                           reserved=reserved, force=force)
     return created
 
 
@@ -1041,6 +1428,16 @@ def active_render_set(conn, chapter_id: str) -> dict | None:
 
 def set_work_status(conn, work_id: str, status: str) -> None:
     conn.execute(update(works).where(works.c.id == work_id).values(status=status))
+
+
+def set_work_language(conn, work_id: str, language: str) -> None:
+    """Persist the language resolved from the document itself (EPUB dc:language)."""
+    conn.execute(update(works).where(works.c.id == work_id).values(language=language))
+
+
+def set_revision_language(conn, revision_id: str, language: str) -> None:
+    conn.execute(update(revisions).where(revisions.c.id == revision_id)
+                 .values(language=language))
 
 
 def work_for_chapter(conn, chapter_id: str) -> dict:
@@ -1623,6 +2020,20 @@ def revoke_session(conn, session_id: str) -> None:
                  .values(revoked_at=utcnow()))
 
 
+def update_user_password(conn, user_id: str, *, password_hash: str) -> None:
+    conn.execute(update(users).where(users.c.id == user_id)
+                 .values(password_hash=password_hash))
+
+
+def revoke_user_sessions(conn, user_id: str) -> int:
+    """Invalidate every refresh token for a user (password change / account takeover)."""
+    result = conn.execute(update(sessions)
+                          .where(sessions.c.user_id == user_id,
+                                 sessions.c.revoked_at.is_(None))
+                          .values(revoked_at=utcnow()))
+    return int(result.rowcount or 0)
+
+
 # ---------------------------------------------------------------- library
 
 def add_library_entry(conn, *, user_id: str, work_id: str) -> dict:
@@ -1631,6 +2042,10 @@ def add_library_entry(conn, *, user_id: str, work_id: str) -> dict:
                                       library_entries.c.work_id == work_id)
     ).mappings().first()
     if existing:
+        # Re-adding a book the user had removed from their view restores it everywhere.
+        conn.execute(delete(hidden_works)
+                     .where(hidden_works.c.user_id == user_id,
+                            hidden_works.c.work_id == work_id))
         return dict(existing)
     lid = new_id("lib")
     try:
@@ -1639,6 +2054,9 @@ def add_library_entry(conn, *, user_id: str, work_id: str) -> dict:
                 id=lid, user_id=user_id, work_id=work_id, created_at=utcnow()))
     except sa.exc.IntegrityError:
         pass
+    conn.execute(delete(hidden_works)
+                 .where(hidden_works.c.user_id == user_id,
+                        hidden_works.c.work_id == work_id))
     row = conn.execute(
         select(library_entries).where(library_entries.c.user_id == user_id,
                                       library_entries.c.work_id == work_id)
@@ -1653,11 +2071,97 @@ def remove_library_entry(conn, *, user_id: str, work_id: str) -> bool:
     return bool(res.rowcount)
 
 
-def list_library(conn, user_id: str) -> list[dict]:
+def hide_work(conn, *, user_id: str, work_id: str) -> dict:
+    """Remove one work from a user's home and shelf without touching the work itself."""
+    existing = conn.execute(
+        select(hidden_works).where(hidden_works.c.user_id == user_id,
+                                   hidden_works.c.work_id == work_id)
+    ).mappings().first()
+    if not existing:
+        hid = new_id("hid")
+        try:
+            with conn.begin_nested():
+                conn.execute(insert(hidden_works).values(
+                    id=hid, user_id=user_id, work_id=work_id, created_at=utcnow()))
+        except sa.exc.IntegrityError:
+            pass
+    # "Delete" leaves the shelf as well; the hidden row is what keeps it out of Home.
+    conn.execute(delete(library_entries)
+                 .where(library_entries.c.user_id == user_id,
+                        library_entries.c.work_id == work_id))
+    row = conn.execute(
+        select(hidden_works).where(hidden_works.c.user_id == user_id,
+                                   hidden_works.c.work_id == work_id)
+    ).mappings().one()
+    return dict(row)
+
+
+def unhide_work(conn, *, user_id: str, work_id: str) -> bool:
+    res = conn.execute(delete(hidden_works)
+                       .where(hidden_works.c.user_id == user_id,
+                              hidden_works.c.work_id == work_id))
+    return bool(res.rowcount)
+
+
+def is_work_hidden(conn, *, user_id: str, work_id: str) -> bool:
+    row = conn.execute(
+        select(hidden_works.c.id).where(hidden_works.c.user_id == user_id,
+                                        hidden_works.c.work_id == work_id)
+    ).first()
+    return row is not None
+
+
+def list_hidden_works(conn, user_id: str) -> list[dict]:
+    """Works this user removed from their view, newest first."""
+    chapter_count = (
+        select(chapters.c.revision_id, func.count().label("n"))
+        .group_by(chapters.c.revision_id).subquery()
+    )
     rows = conn.execute(
-        select(works, library_entries.c.created_at.label("added_at"))
+        select(
+            works,
+            series.c.title.label("series_title"),
+            hidden_works.c.created_at.label("hidden_at"),
+            func.coalesce(func.max(chapter_count.c.n), 0).label("chapters"),
+            func.coalesce(func.max(revisions.c.word_count), 0).label("word_count"),
+        )
+        .join(hidden_works, hidden_works.c.work_id == works.c.id)
+        .join(series, series.c.id == works.c.series_id, isouter=True)
+        .join(revisions, revisions.c.work_id == works.c.id, isouter=True)
+        .join(chapter_count, chapter_count.c.revision_id == revisions.c.id, isouter=True)
+        .where(hidden_works.c.user_id == user_id)
+        .group_by(works.c.id, series.c.title, hidden_works.c.created_at)
+        .order_by(hidden_works.c.created_at.desc())
+    ).mappings().all()
+    return [dict(r) for r in rows]
+
+
+def list_library(conn, user_id: str) -> list[dict]:
+    """The user's shelf, shaped like a catalogue card.
+
+    Covers, word counts and chapter counts are resolved here so the client does not have
+    to fan out one progress/catalogue request per shelf item.
+    """
+    chapter_count = (
+        select(chapters.c.revision_id, func.count().label("n"))
+        .group_by(chapters.c.revision_id).subquery()
+    )
+    hidden = (select(hidden_works.c.work_id)
+              .where(hidden_works.c.user_id == user_id))
+    rows = conn.execute(
+        select(
+            works,
+            series.c.title.label("series_title"),
+            library_entries.c.created_at.label("added_at"),
+            func.coalesce(func.max(chapter_count.c.n), 0).label("chapters"),
+            func.coalesce(func.max(revisions.c.word_count), 0).label("word_count"),
+        )
         .join(library_entries, library_entries.c.work_id == works.c.id)
-        .where(library_entries.c.user_id == user_id)
+        .join(series, series.c.id == works.c.series_id, isouter=True)
+        .join(revisions, revisions.c.work_id == works.c.id, isouter=True)
+        .join(chapter_count, chapter_count.c.revision_id == revisions.c.id, isouter=True)
+        .where(library_entries.c.user_id == user_id, ~works.c.id.in_(hidden))
+        .group_by(works.c.id, series.c.title, library_entries.c.created_at)
         .order_by(library_entries.c.created_at.desc())
     ).mappings().all()
     return [dict(r) for r in rows]
@@ -1707,6 +2211,16 @@ def list_work_progress(conn, *, user_id: str, work_id: str) -> list[dict]:
         select(playback_progress)
         .where(playback_progress.c.user_id == user_id,
                playback_progress.c.work_id == work_id)
+        .order_by(playback_progress.c.updated_at.desc())
+    ).mappings().all()
+    return [dict(r) for r in rows]
+
+
+def list_user_progress(conn, user_id: str) -> list[dict]:
+    """Every progress row for an account (data export)."""
+    rows = conn.execute(
+        select(playback_progress)
+        .where(playback_progress.c.user_id == user_id)
         .order_by(playback_progress.c.updated_at.desc())
     ).mappings().all()
     return [dict(r) for r in rows]
@@ -1837,13 +2351,15 @@ def list_all_works(conn) -> list[dict]:
     )
     query = (
         select(works,
+               series.c.title.label("series_title"),
                func.coalesce(func.max(chapter_count.c.n), 0).label("chapters"),
                func.coalesce(func.max(voice_count.c.voice_count), 0).label("voice_count"),
                func.max(voice_count.c.voice_model_family).label("voice_model_family"))
+        .join(series, series.c.id == works.c.series_id, isouter=True)
         .join(revisions, revisions.c.work_id == works.c.id, isouter=True)
         .join(chapter_count, chapter_count.c.revision_id == revisions.c.id, isouter=True)
         .join(voice_count, voice_count.c.work_id == works.c.id, isouter=True)
-        .group_by(works.c.id)
+        .group_by(works.c.id, series.c.title)
         .order_by(works.c.created_at.desc())
     )
     return [dict(r) for r in conn.execute(query).mappings().all()]
@@ -1872,6 +2388,25 @@ def list_flags(conn) -> list[dict]:
         select(feature_flags).order_by(feature_flags.c.key)
     ).mappings().all()
     return [dict(r) for r in rows]
+
+
+KILL_SWITCH_KEY = "kill_switch"
+KILL_SWITCH_MODES = ("normal", "cache_only", "hard_stop")
+
+
+def get_kill_switch(conn) -> str:
+    """The provider brake. Unknown/absent values mean ``normal``."""
+    value = get_flag_value(conn, KILL_SWITCH_KEY)
+    mode = value.get("mode") if isinstance(value, Mapping) else value
+    return mode if mode in KILL_SWITCH_MODES else "normal"
+
+
+def set_kill_switch(conn, mode: str) -> dict:
+    if mode not in KILL_SWITCH_MODES:
+        raise InvalidInput(
+            f"unknown kill switch mode {mode!r}; expected one of "
+            + ", ".join(KILL_SWITCH_MODES))
+    return set_flag(conn, key=KILL_SWITCH_KEY, value=mode)
 
 
 def get_flag_value(conn, key: str):

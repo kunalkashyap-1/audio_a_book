@@ -16,12 +16,17 @@ from services.api.schemas.admin import (AdminAction, AdminAuditPage, AdminBudget
                                          AdminCataloguePage, AdminCharactersPage,
                                         AdminDialogueCorrectionPage, AdminDuplicatePage,
                                         AdminJob, AdminJobDetail, AdminJobPage,
-                                        AdminJobId, AdminOverview, AdminWork,
-                                        AdminWorkPage, ChapterRetitle,
+                                        AdminJobId, AdminOverview, AdminSeries,
+                                        AdminSeriesDetail, AdminSeriesMerge,
+                                        AdminSeriesPage, AdminWork,
+                                        AdminWorkPage, AdminWorkSeriesSet,
+                                        ChapterRetitle,
                                         ChapterRetitleResult, CatalogueImportPayload,
+                                        ChapterNarrationResult, ChapterNarrationSet,
                                         ConnectorEnabledPayload, ConnectorStatus,
                                         CreateCharacterPayload, DialogueCorrectionPayload,
                                         FeatureFlag, FlagValue, JobAction,
+                                        KillSwitch, KillSwitchSet,
                                         LLMConfigPage, LLMModelsPage, LLMProbeResult,
                                         LLMProviderCreate, LLMProviderInfo,
                                         LLMProviderUpdate, LLMRouteInfo, LLMRouteSet,
@@ -105,6 +110,46 @@ def update_work(
         shareable=payload.shareable, status=payload.status, reason=payload.reason)
 
 
+# ---------------------------------------------------------------- series
+
+@router.get("/series", response_model=AdminSeriesPage)
+def list_series(engine: Engine = Depends(get_engine)) -> dict:
+    return admin_service.list_series(engine)
+
+
+@router.get("/series/{series_id}", response_model=AdminSeriesDetail)
+def get_series(series_id: str, engine: Engine = Depends(get_engine)) -> dict:
+    return admin_service.series(engine, series_id)
+
+
+@router.put("/works/{work_id}/series", response_model=AdminWork)
+def set_work_series(
+    work_id: str,
+    payload: AdminWorkSeriesSet,
+    caller: Caller = Depends(require_admin),
+    engine: Engine = Depends(get_engine),
+    provider=Depends(get_provider),
+    settings=Depends(get_settings),
+) -> dict:
+    return admin_service.link_work_to_series(
+        engine, work_id, caller, title=payload.title, author=payload.author,
+        position=payload.position, reason=payload.reason,
+        provider=provider, settings=settings)
+
+
+@router.post("/series/{series_id}/characters/{source_id}/merge",
+             response_model=AdminSeriesDetail)
+def merge_series_characters(
+    series_id: str,
+    source_id: str,
+    payload: AdminSeriesMerge,
+    caller: Caller = Depends(require_admin),
+    engine: Engine = Depends(get_engine),
+) -> dict:
+    return admin_service.merge_series_characters(
+        engine, series_id, source_id, payload.into, caller, payload.reason)
+
+
 # ---------------------------------------------------------------- flags
 
 @router.get("/flags", response_model=list[FeatureFlag])
@@ -132,6 +177,23 @@ def delete_flag(
 ) -> None:
     admin_service.delete_flag(engine, key, caller, reason=reason)
     return None
+
+
+# ---------------------------------------------------------------- kill switch
+
+@router.get("/kill-switch", response_model=KillSwitch)
+def get_kill_switch(engine: Engine = Depends(get_engine)) -> dict:
+    return admin_service.kill_switch(engine)
+
+
+@router.put("/kill-switch", response_model=KillSwitch)
+def set_kill_switch(
+    payload: KillSwitchSet,
+    caller: Caller = Depends(require_admin),
+    engine: Engine = Depends(get_engine),
+) -> dict:
+    return admin_service.set_kill_switch(
+        engine, mode=payload.mode, caller=caller, reason=payload.reason)
 
 
 # ---------------------------------------------------------------- audit (Phase 6) + budgets
@@ -228,6 +290,16 @@ def retitle_chapter(chapter_id: str, payload: ChapterRetitle,
                                          title=payload.title,
                                          confidence=payload.confidence,
                                          reason=payload.reason)
+
+
+@router.put("/chapters/{chapter_id}/narration", response_model=ChapterNarrationResult)
+def set_chapter_narration(chapter_id: str, payload: ChapterNarrationSet,
+                          caller: Caller = Depends(require_admin),
+                          engine: Engine = Depends(get_engine)) -> dict:
+    """Force the voice that reads this chapter's prose, or clear the override."""
+    return admin_service.set_chapter_narration(
+        engine, chapter_id, caller, character_id=payload.character_id,
+        reason=payload.reason)
 
 
 # ---------------------------------------------------------------- characters

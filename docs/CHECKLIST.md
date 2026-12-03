@@ -36,8 +36,9 @@ The complete flow runs on one machine with no cloud account, credits or paid key
 - [x] HTTP API: health, list/upload/get book, request chapter audio (202), poll manifest,
       generate a whole book, job status, range-capable `/media/{path}`
 - [x] Optional `AAB_ADMIN_TOKEN` (header or bearer) gating writes; public reads
-- [x] Local accounts: argon2id passwords, JWT access + rotating opaque refresh cookie,
-      roles `user/admin`, first registrant is admin, opt-in via `AAB_JWT_SECRET` (still $0)
+- [x] Local accounts: argon2id passwords, 15-minute JWT access + rotating opaque refresh
+      session (absolute 24 hours), roles `user/admin`, first registrant is admin, opt-in via
+      `AAB_JWT_SECRET` (still $0); password change revokes every refresh session
 - [x] Owner-scoped user data: `owner_id` on works, library shelf and per-chapter playback
       progress endpoints; additive SQLite column migration on startup
 - [x] Static player: book list, cast chips, chapter list, upload, generation polling,
@@ -52,7 +53,8 @@ The complete flow runs on one machine with no cloud account, credits or paid key
       book `shareable`/`status` controls, feature-flag CRUD, read-only provider registry; every
       mutation requires a typed reason and appends an `admin_audit` row atomically
 - [x] Browser auth: refresh on mount from HttpOnly cookie, access token in memory only,
-      `Authorization` on API calls, `?token=` on media URLs, operator token still supported
+      `Authorization` on API calls, `?token=` on media URLs, operator token still supported;
+      `/account` changes the password (revoking every device) and downloads a JSON data export
 - [x] Web verification: `npm run build` + `tsc --noEmit` pass; live e2e through :3000 rewrites
       registered, uploaded, generated, fetched a 356 KB manifest master, added to library and
       saved progress
@@ -95,21 +97,27 @@ The complete flow runs on one machine with no cloud account, credits or paid key
 
 ## Production — Step 0
 
-The operational base for every deployment. Evidence: `python/tests` (146 passing, including the
-new metrics/rate-limit/security-headers/upload-validation/auth-audit/backup suites),
-`./scripts/smoke.sh` PASS.
+The operational base for every deployment. Evidence: the full `python/tests` suite (409
+passing at this revision, including the metrics/rate-limit/security-headers/upload-validation/
+auth-audit/backup suites), `./scripts/smoke.sh` PASS, and the launch runbook
+[docs/runbooks/production-launch.md](runbooks/production-launch.md).
 
 - [x] Monitoring: Prometheus (`GET /api/v1/metrics`, `:9100/metrics`) + Grafana OSS (`:3001`) +
       Alertmanager with the alert rules in `infra/monitoring/prometheus/alerts.yml`
       (api-down, p95 latency, 5xx rate, job terminal failures, dead letter, queue stuck,
-      worker loop errors). Smoke asserts the API metrics endpoint.
+      worker loop errors). Metrics are protected by `AAB_METRICS_TOKEN` and Prometheus sends
+      it as a bearer token; monitoring ports bind to `127.0.0.1`. Smoke asserts the API
+      metrics endpoint.
 - [x] Security hardening: sliding-window rate limits (upload 12/min, generate 4/min, auth 10/min,
       search 60/min, default 600/min; `0` disables); security headers + HSTS when
       `AAB_PUBLIC_BASE_URL` is https; security headers on media 404s; upload validation (magic-byte
       mismatch, canonical `rights_basis` set, language/length caps, EPUB entry + decompressed-size
       caps); password minimum length 12; login lockout (5 attempts / 15-min window); audits for
-      `book.upload` + `user.register/login/refresh/logout`; no tokens in logs (failed logins logged
-      by email + IP).
+      `book.upload` + `user.register/login/refresh/logout/password_change`; no tokens in
+      logs (failed logins logged
+      by email + IP). API responses are `no-store` while audio uses `private, max-age`; every
+      response carries `X-Request-ID` (upstream ids preserved). Access tokens last 15 minutes
+      with an absolute 24-hour refresh session that rotation never extends.
 - [x] Backups: `scripts/backup.py` — consistent SQLite snapshot via backup API + media copy,
       `--keep` pruning, `list`, `verify` (integrity + foreign-key + row counts), `restore`;
       `systemd/aab-backup.{service,timer}` (daily 02:00); runbooks
@@ -118,6 +126,9 @@ new metrics/rate-limit/security-headers/upload-validation/auth-audit/backup suit
       `/media/*` → `api:8000`, `/*` → `web:3000`); runbook [docs/runbooks/edge-tls.md](docs/runbooks/edge-tls.md).
 - [x] Native hosting: `systemd/aab-api.service`, `aab-worker.service`; runbook
       [docs/runbooks/native-systemd.md](docs/runbooks/native-systemd.md).
+- [x] Android release hardening: generated icon/adaptive/splash/favicon assets, release
+      builds require an HTTPS `EXPO_PUBLIC_API_URL` (no emulator fallback), Android cleartext
+      disabled for production, CI typechecks and bundles the app.
 - [x] Docs: README "Production" section, `.env.example` additions, alert/backup/edge/native
       runbooks.
 
@@ -209,7 +220,7 @@ Gate:
 
 ## Phase 6 — Admin (partial)
 
-Admin plane v1 done; Phase 8 (Android) deferred.
+Admin plane v1 done; Phase 8 (Android) client scaffolded in `apps/mobile`.
 
 Gate:
 
@@ -222,8 +233,13 @@ Gate:
       when the book or global budget is spent; new-gen segment durations are recorded per book
       (`test_book_budget_stops_render`, `test_spend_recording`, `test_budget_crud_and_audit`,
       `test_audit_browse`).
-- [ ] Kill switch (three modes, spec 06-admin §7.3) — deferred.
-- [ ] Budget management UI on the admin plane — deferred.
+- [x] Kill switch (three modes `normal` / `cache_only` / `hard_stop`, spec 06-admin §7.3;
+      `Paused`, DB-backed `kill_switch` flag, worker 1 s polling + per-call re-check,
+      **5 s gate**, requeue without losing attempts, audited `GET/PUT /api/v1/admin/kill-switch`,
+      Admin → Overview card; `python/tests/test_kill_switch.py`).
+- [x] Budget management UI on the admin plane — **Spend** tab
+      (`GET/PUT/DELETE /api/v1/admin/budgets`, per-book + global caps, audit,
+      `docs` semantics from `test_budget_crud_and_audit`).
 
 ## Phase 7 — Cloning, OCR, multilingual (partial)
 
@@ -232,13 +248,26 @@ Gate:
 - [x] Cloning off by default: `cloning_enabled` flag (off until set); the tts handler falls
       back to the base voice preset for `source_type="clone"` profiles
       (`test_cloning_off_by_default`).
-- [x] OCR off: scanned PDFs (no text layer) rejected at upload with a clear message naming
-      OCR as a Phase 7 feature (`test_scanned_pdf_is_rejected`).
-- [x] Multilingual stub: `voices.voice_for(..., language=...)` — language is part of the pick;
-      the handler passes the segment language when `multilingual_enabled` is set
-      (`test_voice_for_language_stub`, `test_multilingual_flag_renders`).
-- [ ] Real OCR (`OCRProvider`, WER target), series voice continuity, Android, full
-      multilingual voice bank — deferred.
+- [x] OCR real (`OCRProvider`, tesseract + optional Ollama vision, `AAB_OCR_PROVIDER`):
+      scanned PDFs no longer require an LLM; `parse_pdf` still raises for a missing text
+      layer but the worker OCRs and splits the scan; WER < 15% on a clean scanned sample
+      (`test_ocr_scanned.py`, `test_llm_ocr.py`, `test_llm_parse_scanned.py`);
+      `test_parse_pdf_rejects_missing_text_layer`; sample scanned PDF from
+      `scripts/sample_books.py`.
+- [x] Full multilingual voice bank: provider traits carry `languages`; `ensure_voices`
+      picks a compatible base/character bank from the book language, and the handler
+      re-picks per segment language when `multilingual_enabled` is set. Kokoro's bank now
+      includes ES/FR/HI/IT/JA/PT/ZH voices; Supertonic 3 tags all ten voices for its 31
+      languages. Untagged providers are unchanged (`test_language_bank_filters_voice_candidates`,
+      `test_ensure_voices_uses_the_book_language_bank`, `test_multilingual_flag_renders`).
+- [x] Series voice continuity: series registry, name/alias matching, first-book voice
+      binding, identity merge, admin linking (`python/tests/test_series.py`).
+- [x] Android (Phase 8) — Expo SDK 58 / React Native client in `apps/mobile`:
+      browse, search, library, book detail, upload, account settings, and a player with
+      background/lock-screen audio (`expo-audio`), sleep timer, speed, bookmarks,
+      progress sync and offline chapter downloads. Body-token mobile auth endpoints
+      (`/api/v1/auth/mobile/*`) avoid the web's HttpOnly refresh cookie; tokens live in
+      `expo-secure-store`. See `docs/mobile.md`.
 
 ## Specification — complete
 

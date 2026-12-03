@@ -44,6 +44,9 @@ def _work(row: dict) -> dict:
         "created_at": row["created_at"],
         "voice_model_family": row.get("voice_model_family"),
         "voice_count": int(row.get("voice_count") or 0),
+        "series_id": row.get("series_id"),
+        "series_title": row.get("series_title"),
+        "series_position": row.get("series_position"),
     }
 
 
@@ -193,6 +196,94 @@ def update_work(engine: Engine, work_id: str, caller: Caller, *,
     return _work(row)
 
 
+# ---------------------------------------------------------------- series
+
+def list_series(engine: Engine) -> dict:
+    with engine.connect() as conn:
+        rows = db.list_series(conn)
+    return {"items": rows}
+
+
+def series(engine: Engine, series_id: str) -> dict:
+    with engine.connect() as conn:
+        row = next((item for item in db.list_series(conn) if item["id"] == series_id),
+                   None)
+        if row is None:
+            raise NotFound("series not found")
+        works = db.linked_works(conn, series_id)
+        characters = db.list_series_characters(conn, series_id)
+    return {
+        "series": row,
+        "works": [{"id": work["id"], "title": work["title"],
+                   "author": work["author"], "position": work["series_position"]}
+                  for work in works],
+        "characters": [
+            {"id": character["id"], "canonical_name": character["canonical_name"],
+             "aliases": character["aliases"] or [],
+             "preset_id": character["preset_id"],
+             "model_family": character["model_family"],
+             "locked": bool(character["locked"])}
+            for character in characters
+        ],
+    }
+
+
+def link_work_to_series(engine: Engine, work_id: str, caller: Caller, *,
+                        title: str | None, author: str | None = None,
+                        position: int | None = None, reason: str | None = None,
+                        provider=None, settings=None) -> dict:
+    """Link a work to a series (creating the series by title), or unlink with no title.
+
+    Linking happens after ingest too: the cast is re-matched immediately and, when an
+    engine is available, voices are re-aligned to the series bindings in the same
+    transaction. Chapters whose voice revisions changed report as stale.
+    """
+    with engine.begin() as conn:
+        before = db.get_work(conn, work_id)
+        series_row = None
+        if title and title.strip():
+            series_row = db.get_or_create_series(
+                conn, title=title.strip(), author=(author or before["author"]))
+        db.set_work_series(conn, work_id,
+                           series_row["id"] if series_row else None, position)
+        if provider is not None:
+            traits = provider.voice_traits() if hasattr(provider, "voice_traits") else {}
+            persona_voices = bool(getattr(settings, "persona_voices", True))
+            db.ensure_voices(
+                conn, work_id, provider.model_id, provider.presets,
+                voice_traits=traits, persona_voices=persona_voices,
+                language=before.get("language"))
+        after = db.get_work(conn, work_id)
+        db.record_audit(
+            conn, actor=actor_of(caller), action="work.series.set",
+            target_type="work", target_id=work_id,
+            before={"series_id": before.get("series_id"),
+                    "series_position": before.get("series_position")},
+            after={"series_id": after.get("series_id"),
+                   "series_position": after.get("series_position")},
+            reason=reason,
+        )
+        row = next((item for item in db.list_all_works(conn) if item["id"] == work_id),
+                   None)
+    if row is None:  # pragma: no cover - the update above guarantees the row exists
+        raise NotFound("work not found")
+    return _work(row)
+
+
+def merge_series_characters(engine: Engine, series_id: str, source_id: str,
+                            target_id: str, caller: Caller,
+                            reason: str | None = None) -> dict:
+    with engine.begin() as conn:
+        db.get_series(conn, series_id)
+        db.merge_series_characters(conn, source_id, target_id)
+        db.record_audit(
+            conn, actor=actor_of(caller), action="series.character.merge",
+            target_type="series", target_id=series_id,
+            before={"source": source_id}, after={"into": target_id}, reason=reason,
+        )
+    return series(engine, series_id)
+
+
 # ---------------------------------------------------------------- feature flags
 
 def list_flags(engine: Engine) -> list[dict]:
@@ -244,9 +335,15 @@ def list_audit(engine: Engine, *, limit: int = 50, offset: int = 0,
     return {"items": [_action(row) for row in rows], "total": total}
 
 
+def _budget(row: dict, conn) -> dict:
+    return {**row,
+            "used_ms": db.spend_total_ms(conn, scope=row["scope"],
+                                         entity_id=row["entity_id"])}
+
+
 def list_budgets(engine: Engine) -> dict:
     with engine.connect() as conn:
-        return {"items": db.list_budgets(conn)}
+        return {"items": [_budget(row, conn) for row in db.list_budgets(conn)]}
 
 
 def set_budget(engine: Engine, *, caller: Caller, scope: str, entity_id: str,
@@ -258,7 +355,7 @@ def set_budget(engine: Engine, *, caller: Caller, scope: str, entity_id: str,
                         target_type="budgets", target_id=f"{scope}:{entity_id}",
                         before={"limit_ms": before["limit_ms"]} if before else None,
                         after={"limit_ms": limit_ms})
-        return budget
+        return _budget(budget, conn)
 
 
 def delete_budget(engine: Engine, *, caller: Caller, scope: str,
@@ -267,6 +364,30 @@ def delete_budget(engine: Engine, *, caller: Caller, scope: str,
         db.delete_budget(conn, scope=scope, entity_id=entity_id)
         db.record_audit(conn, actor=actor_of(caller), action="budget.delete",
                         target_type="budgets", target_id=f"{scope}:{entity_id}")
+
+
+# ---------------------------------------------------------------- kill switch
+
+def kill_switch(engine: Engine) -> dict:
+    with engine.connect() as conn:
+        mode = db.get_kill_switch(conn)
+        updated = next(
+            (flag["updated_at"] for flag in db.list_flags(conn)
+             if flag["key"] == db.KILL_SWITCH_KEY), None)
+    return {"mode": mode, "updated_at": updated}
+
+
+def set_kill_switch(engine: Engine, *, mode: str, caller: Caller,
+                    reason: str | None = None) -> dict:
+    with engine.begin() as conn:
+        before = db.get_kill_switch(conn)
+        flag = db.set_kill_switch(conn, mode)
+        db.record_audit(
+            conn, actor=actor_of(caller), action="kill_switch.set",
+            target_type="config", target_id=db.KILL_SWITCH_KEY,
+            before={"mode": before}, after={"mode": mode}, reason=reason,
+        )
+    return {"mode": flag["value"], "updated_at": flag["updated_at"]}
 
 
 # ---------------------------------------------------------------- catalogue
@@ -341,6 +462,36 @@ def retitle_chapter(engine: Engine, chapter_id: str, caller: Caller, *,
     return {"chapter_id": row["id"], "title": row["title"], "confidence": row["confidence"]}
 
 
+def set_chapter_narration(engine: Engine, chapter_id: str, caller: Caller, *,
+                          character_id: str | None, reason: str | None = None) -> dict:
+    """Pin one chapter's narrative voice to a cast member, or clear the pin.
+
+    The override is stored by work and chapter ordinal, so it survives reprocessing: a
+    new revision creates new chapter ids but keeps the same ordinals.
+    """
+    with engine.begin() as conn:
+        chapter = db.get_chapter(conn, chapter_id)
+        work = db.work_for_chapter(conn, chapter_id)
+        before = db.get_narration_override(conn, work["id"], chapter["ordinal"])
+        name = None
+        if character_id:
+            characters = db.list_characters(conn, work["id"])
+            character = next((row for row in characters if row["id"] == character_id), None)
+            if character is None:
+                raise NotFound("character not found in this work")
+            name = character["canonical_name"]
+            db.set_narration_override(conn, work["id"], chapter["ordinal"], character_id)
+        else:
+            db.clear_narration_override(conn, work["id"], chapter["ordinal"])
+        db.record_audit(
+            conn, actor=actor_of(caller), action="chapter.narration_voice",
+            target_type="chapter", target_id=chapter_id,
+            before={"character_id": before["character_id"] if before else None},
+            after={"character_id": character_id}, reason=reason)
+    return {"chapter_id": chapter_id, "override_character_id": character_id,
+            "override_character_name": name, "cleared": not character_id}
+
+
 # ---------------------------------------------------------------- characters
 
 def characters(engine: Engine) -> dict:
@@ -359,7 +510,7 @@ def create_character(engine: Engine, caller: Caller, *, work_id: str, name: str,
                      role: str | None = None, description: str | None = None,
                      reason: str | None = None, provider=None, settings=None) -> dict:
     with engine.begin() as conn:
-        db.get_work(conn, work_id)  # NotFound for unknown work
+        work = db.get_work(conn, work_id)  # NotFound for unknown work
         existing = next((r for r in db.list_characters(conn, work_id=work_id)
                          if r["name"] == name), None)
         if existing:
@@ -381,6 +532,7 @@ def create_character(engine: Engine, caller: Caller, *, work_id: str, name: str,
                 conn, work_id, provider.model_id, provider.presets,
                 voice_traits=traits,
                 persona_voices=bool(getattr(settings, "persona_voices", True)),
+                language=work.get("language"),
             )
     return {"id": row["id"], "work_id": work_id, "name": row["name"]}
 
@@ -767,7 +919,7 @@ def recast_work_voices(engine: Engine, work_id: str, caller: Caller, *,
     chapters must be re-rendered to sound different. Atomic with the audit row.
     """
     with engine.connect() as conn:
-        db.get_work(conn, work_id)  # NotFound for unknown work
+        work = db.get_work(conn, work_id)  # NotFound for unknown work
         before = {(p["character_id"] or "base"): _jsonable(p)
                   for p in db.list_voice_profiles(conn, work_id)}
     presets = [str(p) for p in (getattr(provider, "presets", None) or [])] or ["default"]
@@ -777,7 +929,8 @@ def recast_work_voices(engine: Engine, work_id: str, caller: Caller, *,
     persona_voices = bool(getattr(settings, "persona_voices", True))
     with engine.begin() as conn:
         db.ensure_voices(conn, work_id, model_family, presets,
-                         voice_traits=traits, persona_voices=persona_voices, force=True)
+                         voice_traits=traits, persona_voices=persona_voices, force=True,
+                         language=work.get("language"))
         after_rows = db.list_voice_profiles(conn, work_id)
         after = {(p["character_id"] or "base"): _jsonable(p) for p in after_rows}
         changed = sorted(

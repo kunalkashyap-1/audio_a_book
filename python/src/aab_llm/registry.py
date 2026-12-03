@@ -47,6 +47,7 @@ class LLMConfig:
     providers: dict[str, dict]
     routes: dict[str, dict]
     stamp: str = ""
+    guard: object | None = None
 
     def route(self, task: str) -> dict | None:
         return self.routes.get(task)
@@ -70,6 +71,8 @@ class LLMConfig:
 
     def client(self, task: str) -> ChatClient | None:
         for row, model in self.chain(task):
+            if self.guard is not None:
+                self.guard()
             provider = build_provider(row, self.settings, model)
             if provider is None:
                 continue
@@ -77,7 +80,7 @@ class LLMConfig:
             if ok:
                 log.info("llm.route task=%s provider=%s model=%s",
                          task, row.get("name"), model)
-                return ChatClient(provider)
+                return ChatClient(provider, guard=self.guard)
             log.warning("llm.route task=%s provider=%s unavailable (%s)",
                         task, row.get("name"), error or "unreachable")
         if not self.chain(task):
@@ -124,7 +127,7 @@ def build_provider(row: dict, settings: Settings, model: str) -> LLMProvider | N
     return None
 
 
-def load(engine: sa.Engine, settings: Settings) -> LLMConfig:
+def load(engine: sa.Engine, settings: Settings, guard=None) -> LLMConfig:
     """Read the route table, seeding the built-in local provider on first use."""
     with engine.connect() as conn:
         exists = db.llm_providers_exist(conn)
@@ -139,13 +142,17 @@ def load(engine: sa.Engine, settings: Settings) -> LLMConfig:
         providers = {row["id"]: row for row in db.list_llm_providers(conn)}
         routes = db.list_llm_routes(conn)
         stamp = db.llm_config_stamp(conn)
-    return LLMConfig(settings=settings, providers=providers, routes=routes, stamp=stamp)
+    return LLMConfig(settings=settings, providers=providers, routes=routes, stamp=stamp,
+                     guard=guard)
 
 
-def open_task(engine: sa.Engine, settings: Settings, task: str) -> RoutedClient | None:
+def open_task(engine: sa.Engine, settings: Settings, task: str,
+              guard=None) -> RoutedClient | None:
     """Resolve a task to a live client and the provider row/model that will serve it."""
-    config = load(engine, settings)
+    config = load(engine, settings, guard=guard)
     for row, model in config.chain(task):
+        if guard is not None:
+            guard()
         provider = build_provider(row, settings, model)
         if provider is None:
             continue
@@ -153,7 +160,8 @@ def open_task(engine: sa.Engine, settings: Settings, task: str) -> RoutedClient 
         if ok:
             log.info("llm.route task=%s provider=%s model=%s",
                      task, row.get("name"), model)
-            return RoutedClient(ChatClient(provider), task, row["id"], model, row)
+            return RoutedClient(ChatClient(provider, guard=guard), task, row["id"],
+                                model, row)
         log.warning("llm.route task=%s provider=%s unavailable (%s)",
                     task, row.get("name"), error or "unreachable")
     if not config.chain(task):
@@ -161,6 +169,7 @@ def open_task(engine: sa.Engine, settings: Settings, task: str) -> RoutedClient 
     return None
 
 
-def client_for(engine: sa.Engine, settings: Settings, task: str) -> ChatClient | None:
-    routed = open_task(engine, settings, task)
+def client_for(engine: sa.Engine, settings: Settings, task: str,
+               guard=None) -> ChatClient | None:
+    routed = open_task(engine, settings, task, guard=guard)
     return routed.client if routed else None

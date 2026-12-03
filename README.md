@@ -104,6 +104,16 @@ To verify, check inside the worker that `onnxruntime.get_available_providers()` 
 provider logs the providers it actually runs on. A slim CPU-only image can be built with
 `AAB_TTS_GPU=0`.
 
+### Multilingual voice bank
+
+Providers tag each preset with the languages it can speak; a book's language selects a
+compatible base and character bank at cast time, and segments in another language pick a
+voice from that language's part of the bank. Enable per-segment switching with the
+`multilingual_enabled` feature flag (Admin → Flags); without it a book keeps its cast
+voices for every line. Kokoro ships English, Spanish, French, Hindi, Italian, Japanese,
+Portuguese and Mandarin presets; Supertonic 3's ten voices cover its 31 supported
+languages. An untagged bank (including the deterministic fake) behaves exactly as before.
+
 ### Choosing the TTS engine and device (Admin → Speech synthesis)
 
 Speech synthesis is a **dynamic registry mirroring the LLM one**: providers and the
@@ -159,6 +169,40 @@ AAB_TTS_PROVIDER=kokoro AAB_MODELS_DIR=$PWD/var/models \
 `--chapter 0` renders every chapter; `--chapter 2` renders only the second. Output lands in
 `var/media/books/<work>/chapters/<NNN>/master.m4a` with a `manifest.json` beside it.
 
+### Supported book formats
+
+| Format | Extensions | What the parser does |
+| --- | --- | --- |
+| Plain text | `.txt` | UTF-8 (invalid bytes replaced); chapter headings detected |
+| Markdown | `.md`, `.markdown` | heading markers, links, emphasis and blockquotes stripped first |
+| HTML | `.html`, `.htm`, `.xhtml` | scripts, styles and tags stripped |
+| EPUB | `.epub` | DRM-free EPUB 2/3; spine order; embedded cover extracted |
+| Word | `.docx` | paragraphs; `Heading 1` styles become chapter breaks |
+| PDF | `.pdf` | text layer; scanned pages OCR'd with poppler + tesseract (vision model optional) |
+
+Rejected with a clear message: `.mobi`, `.azw`, `.azw3` (convert to EPUB/TXT), `.rtf`,
+`.djvu`, `.fb2`, `.odt`, plain ZIP archives or mislabelled files, DRM/encrypted EPUBs,
+empty files, and anything over 30 MB. A fingerprint/duplicate check may also skip a book
+already in the catalogue.
+
+EPUB covers are cached next to the work at `var/media/books/<work>/cover.<ext>`; catalogue
+imports cache the Gutenberg cover too. Books without cover art get a deterministic gradient
+tile derived from the title, so the grid never shows an empty hole.
+
+To exercise every format by hand:
+
+```bash
+.venv/bin/python scripts/sample_books.py          # writes var/samples/
+.venv/bin/python scripts/sample_books.py --list   # print this matrix
+```
+
+Then upload `var/samples/sample.epub`, `sample.docx`, `sample.html`, `sample.md`,
+`sample.txt` or `sample.pdf` through **Add a book** in the web app (all choose
+`public_domain_us` so they land in the shared catalogue). `sample.mobi` is included on
+purpose to check the rejection message. The same generated files are used by
+`python/tests/test_upload_formats.py`, which uploads each one through the HTTP API and
+drains the real worker.
+
 ### Rights and visibility
 
 Reads and playback of **public-domain** works are public. Anything else — `user_owned`,
@@ -191,16 +235,19 @@ curl -X POST http://localhost:8000/api/v1/auth/register \
   -d '{"email":"you@example.com","password":"a-long-password"}'
 ```
 
-Registration/login return a **24-hour** bearer access token in the body and set a
+Registration/login return a **15-minute** bearer access token in the body and set a
 **24-hour** `aab_refresh` cookie (HttpOnly, SameSite=lax, `/api/v1/auth` path, Secure on
-HTTPS). `ACCESS_TTL_MINUTES=1440`, `REFRESH_TTL_DAYS=1`. **Token expiration signs you
-out**: once a token expires and cannot be refreshed, the app returns you to `/login`.
-`POST /auth/refresh` **rotates** the refresh token (the old cookie stops working
-immediately) and issues a fresh 24h access token + 24h refresh token, resetting the
-window — so a live session stays signed in only if the token is refreshed before it
-expires. The web app does this automatically: any 401 triggers one silent refresh + retry,
-and a failed refresh logs out. `POST /auth/logout` revokes the session. Pass the access
-token as `Authorization: Bearer <token>`. Uploads made by a signed-in user carry
+HTTPS). `ACCESS_TTL_MINUTES=15`, `REFRESH_TTL_DAYS=1`. **Token expiration signs you
+out**: once the 24-hour session ends and cannot be refreshed, the app returns you to
+`/login`. `POST /auth/refresh` **rotates** the refresh token (the old cookie stops working
+immediately) and issues a fresh 15-minute access token, but it does **not** extend the
+24-hour session — a login always ends 24 hours after it began. The web app refreshes
+automatically: any 401 triggers one silent refresh + retry, and a failed refresh logs out.
+`POST /auth/logout` revokes the session. `POST /auth/password` changes the signed-in
+account's password and revokes every refresh session (the web `/account` page and the
+Android account screen use it). `GET /auth/export` returns a portable JSON snapshot of the
+account's library, progress and bookmarks; `/account` offers it as a download. Pass the
+access token as `Authorization: Bearer <token>`. Uploads made by a signed-in user carry
 `owner_id`, so private works are visible to that owner, to admins and to the operator
 token, and to nobody else.
 
@@ -225,11 +272,14 @@ npm install                       # once; npm workspaces, no pnpm/corepack neede
 ./scripts/dev-web.sh              # starts API + worker if needed, then Next on :3000
 ```
 
-Open <http://localhost:3000>. The app has three screens: **Listen** (catalogue, cast, base voice,
-chapter generation, playback, upload), **Library** (your shelf with deep links back to the
-player) and **Admin** (tabbed overview, jobs, books, flags and providers). Next rewrites `/api/*` and
-`/media/*` to `AAB_API_URL` (default `http://localhost:8000`), so the browser makes same-origin
-requests — the HttpOnly refresh cookie and `?token=` media links work unchanged.
+Open <http://localhost:3000>. A single Spotify-style shell keeps the player mounted while
+you move between **Home** (searchable catalogue grid with covers, chapters, word count and
+estimated listening time), **Your Library** (your shelf and listening progress) and each
+**book page** (hero, description, actions, chapter tracklist and cast). `/library` redirects
+into the same shell, so navigation never stops audio. **Admin** remains a separate tabbed
+plane (overview, jobs, books, flags and providers). Next rewrites `/api/*` and `/media/*` to
+`AAB_API_URL` (default `http://localhost:8000`), so the browser makes same-origin requests —
+the HttpOnly refresh cookie and `?token=` media links work unchanged.
 
 Types come from the schema, never from hand-written copies:
 
@@ -243,6 +293,26 @@ After changing any router or schema, regenerate contracts in the same commit; a 
 `api.d.ts` is a type error, not a runtime surprise. The generated files are
 `packages/contracts/openapi.json` and `packages/contracts/src/api.d.ts`.
 
+### Android app (React Native)
+
+`apps/mobile` is an Expo SDK 58 client that reuses the same API and generated types:
+browse, search, library, book detail, upload, account settings, and a player with
+background playback, lock-screen metadata, sleep timer, speed, bookmarks and offline
+chapter downloads. It mirrors the web palette and component shapes.
+
+```bash
+npm run mobile:typecheck
+npm run mobile                    # Metro + Expo dev client
+npm run mobile:android            # local native build and install
+```
+
+Expo Go is not enough — background audio and file downloads need a development build.
+Use `EXPO_PUBLIC_API_URL` to point the app at the API (a LAN address, not `localhost`,
+when running on a phone). Tokens are stored in `expo-secure-store` and refreshed through
+the body-token endpoints under `/api/v1/auth/mobile/*`. See
+[`docs/mobile.md`](docs/mobile.md) for the full setup, download model and EAS release
+profiles.
+
 ### Admin plane
 
 `/api/v1/admin` is canonical v1 only and every route requires either `AAB_ADMIN_TOKEN` or a
@@ -255,17 +325,22 @@ routes are open):
 | Jobs | `GET /jobs` (state/kind filters + paging), `GET /jobs/{id}` (event timeline), `POST /jobs/{id}/retry`, `POST /jobs/{id}/cancel` |
 | Books | `GET /works` (includes private works), `PATCH /works/{id}` — `shareable` and `status` only |
 | Flags | `GET /flags`, `PUT /flags/{key}`, `DELETE /flags/{key}` |
+| Spend | `GET/PUT/DELETE /budgets` — per-book and global caps with used-generation totals |
+| Kill switch | `GET/PUT /kill-switch` — `normal`, `cache_only`, `hard_stop` |
+| Series | `GET /series`, `PUT /works/{id}/series`, `POST /series/{id}/characters/{source}/merge` |
 | Providers | `GET /providers` — read-only local registry |
 
 Retries apply to `failed`/`cancelled`/`dead` jobs and reset attempts; cancellation applies to
 `queued`/`failed`/`dead` jobs (running jobs cannot be interrupted — no cooperative worker
 cancellation in this version). Every mutation appends an `admin_audit` row with actor, before,
 after and reason in the same transaction. The web UI requires a typed reason for every
-mutation. Full audit browsing, budgets, provider routing and cast approval remain future work.
+mutation. Full audit browsing, provider routing and cast approval remain future work.
 
 ## Production
 
-Step 0 of the roadmap: the operational base every deployment should have.
+Step 0 of the roadmap: the operational base every deployment should have. Follow the
+[production launch runbook](docs/runbooks/production-launch.md) for secrets, TLS,
+accounts, monitoring, backups and the Android store build.
 
 ### Monitoring and alerting
 
@@ -278,24 +353,31 @@ docker compose --profile monitoring up -d
 
 - **API metrics**: `GET /api/v1/metrics` (or the `/api` alias) — HTTP request counters and
   duration histograms by route, plus DB gauges: jobs by state, job events by type, works by
-  status, users, media bytes.
-- **Worker metrics**: `:9100/metrics` — worker loop ticks, loop errors, jobs handled by kind.
-- **Dashboards**: Grafana at `:3001` (admin: `admin`/`admin` unless you set
-  `AAB_GRAFANA_ADMIN_PASSWORD`).
+  status, users, media bytes. Protected by `AAB_METRICS_TOKEN` (Prometheus sends it as a
+  bearer token); on an instance with accounts enabled the endpoint also requires an admin
+  credential when no scrape token is set.
+- **Worker metrics**: `:9100/metrics` — worker loop ticks, loop errors, jobs handled by kind,
+  protected by the same scrape token.
+- **Dashboards**: Grafana at `:3001` (loopback only; open an SSH tunnel). Password is
+  `admin`/`admin` unless you set `AAB_GRAFANA_ADMIN_PASSWORD` — always set it in production.
+- **Local-only access**: Prometheus, Alertmanager and Grafana bind to `127.0.0.1`, so they are
+  not reachable from the public internet even when the monitoring profile is running.
 - **Alert rules** in `infra/monitoring/prometheus/alerts.yml`: API down, p95 latency, 5xx rate,
   job terminal failures, dead-letter, stuck queues, worker loop errors.
 - **Notifications**: configure SMTP in `infra/monitoring/alertmanager.yml` or a webhook to any
   HTTPS endpoint you run (ntfy, your incident channel, …).
 
 Alert runbook: [docs/runbooks/monitoring-alerts.md](docs/runbooks/monitoring-alerts.md).
+Launch checklist: [docs/runbooks/production-launch.md](docs/runbooks/production-launch.md).
 
 ### Security hardening
 
 - **Rate limits** (per user/IP): uploads 12/min, chapter renders 4/min, catalogue search 60/min,
   auth 10/min, everything else 600/min. Tunable via `AAB_RATE_LIMIT_*`; `0` disables.
 - **Security headers** on every response (`X-Content-Type-Options: nosniff`, `X-Frame-Options:
-  DENY`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`, HSTS when
-  `AAB_PUBLIC_BASE_URL` is https).
+  DENY`, `Referrer-Policy: no-referrer`, HSTS when `AAB_PUBLIC_BASE_URL` is https). API
+  responses are `no-store`; audio/media use `private, max-age` so the browser can cache
+  chapters while shared proxies never reuse a token-scoped response.
 - **Upload validation**: magic-byte/suffix mismatches rejected, EPUB entry and decompressed-size
   caps (the zip-bomb class), canonical `rights_basis` set, language and length caps.
 - **Account policy**: passwords ≥ 12 (`AAB_MIN_PASSWORD_LENGTH`), sliding-window login lockout
@@ -375,14 +457,28 @@ is logged as a warning and the documented fallback applies. A stop request gives
 60 seconds (`stop_grace_period`) to requeue the in-flight job at its next chapter checkpoint
 instead of leaving it leased.
 
+## Series voice continuity
+
+Works can belong to a series (`series` + `series_position`, set at upload or via
+`PUT /api/v1/admin/works/{id}/series`, or per book in **Admin → Books → Link series**).
+Book-local cast rows are matched to a **series character** by canonical name or alias
+(`series_characters`); identities can be merged via
+`POST /api/v1/admin/series/{id}/characters/{source}/merge`. The first book binds a
+character's voice preset; every later book in the series reuses it, so a character
+sounds identical in book two, three, and so on. Explicit per-book overrides still win
+for that book, a series-character merge adopts a recorded voice, and a **Recast voices**
+per book re-binds that book's engine assignments.
+
 ## Scanned PDFs: LLM chapter detection + character discovery
 
 Some PDFs (especially scans) have no extractable text layer — or a broken one. The worker
 detects the weak rule-based parse of such books and upgrades them via a **local LLM**
 (`python/src/aab_llm/`):
 
-1. **OCR the pages** — the Ollama vision model (`lfm3-omni:2b`) reads page images rendered
-   by `pdftoppm` (~60 s/page; tesseract fallback via `AAB_OCR_PROVIDER`).
+1. **OCR the pages** — pages rendered by `pdftoppm`. Tesseract is the fast default
+   (`AAB_OCR_PROVIDER=auto`, `tesseract`, or `ollama`); no LLM provider is required for
+   tesseract. The optional Ollama vision model (`lfm3-omni:2b`, ~60 s/page) is used in
+   `auto` when configured and otherwise tesseract is used.
 2. **Identify chapters** — the text model lists chapter entries from OCR windows of 5 pages.
    Start pages are resolved **deterministically**: the first standalone title line after the
    Contents page (e.g. `Chapter 1\nThe Diamond` → page 13 in *Hunting Adeline*), not the
@@ -395,7 +491,8 @@ Budgets keep it from "running through the whole book after a few attempts": iden
 stops after `AAB_LLM_SCAN_MAX_EMPTY` consecutive empty windows or `AAB_LLM_SCAN_TIMEOUT_MIN`
 wall clock (default: give up after 2 empty windows), and OCR itself is still needed to build
 the book text. Fallbacks at every step: no provider → rules-only; JSON errors → retry, then
-rules; OCR failure → rules.
+rules; OCR failure → rules. A scan with no LLM provider at all still becomes a
+tesseract-OCR'd, rule-split book.
 
 **Every book** (not only scans) now passes its final cast through one strict verification
 call. The deterministic extractor supplies candidates with short context snippets, and the
@@ -454,7 +551,7 @@ Four tasks are routed independently:
 
 | Task | What it does | Safe default |
 |---|---|---|
-| `vision` | OCR of scanned pages | local Ollama |
+| `vision` | OCR of scanned pages | local Ollama + tesseract fallback |
 | `chapters` | Chapter-list detection when the Contents page fails | local Ollama or a fast route |
 | `cast` | Final cast verification and persona hints | a capable route |
 | `attribution` | Lazy per-chapter speaker attribution (dialogue + narration) | the `cast` route unless changed |
@@ -531,6 +628,7 @@ Validated against the real book: OCR of pages 1–5 returns the full chapter lis
 | `AAB_LOGIN_MAX_ATTEMPTS` | `5` | Failed logins per window before lockout |
 | `AAB_LOGIN_LOCKOUT_SECONDS` | `900` | Lockout duration after the threshold |
 | `AAB_WORKER_METRICS_PORT` | `9100` | Worker Prometheus metrics port; `0` disables |
+| `AAB_METRICS_TOKEN` | empty | Bearer credential for API and worker `/metrics`; set for production |
 | `AAB_BACKUP_DIR` | `$AAB_HOME/backups` | Backup destination (`scripts/backup.sh`) |
 | `AAB_BACKUP_KEEP` | `7` | Backups retained by `make --keep` |
 | `AAB_PROMETHEUS_PORT` | `9090` | Prometheus (monitoring profile) |
@@ -568,6 +666,7 @@ apps/web/index.html          zero-build fallback player served by the API at /
 apps/web/app/                Next.js App Router pages: listen, library, admin
 apps/web/components/         typed player, sidebar, upload, auth and header components
 apps/web/lib/                generated-type API client, auth context, helpers
+apps/mobile/                 Expo / React Native Android client (see docs/mobile.md)
 packages/contracts/          openapi.json + generated src/api.d.ts, re-exported as @aab/contracts
 services/api/                layered HTTP surface: routers → services → aab_db
                              main.py (entrypoint) · app.py (factory) · dependencies · errors
@@ -622,7 +721,7 @@ opt-in, and the adapter boundary already exists.
 | Managed identity (Cognito/OIDC) | local email+password accounts with JWT + rotating refresh | OIDC/enterprise SSO when paid |
 | GPU TTS (Qwen3-TTS) | needs a paid account | one provider adapter |
 | LLM story analysis | rules are free and deterministic | one provider adapter |
-| Audit browsing, budgets, provider routing | admin plane ships with job/book/flag controls; costing has no data at $0 | schema + admin UI |
+| Audit browsing, provider routing | admin plane ships with job/book/flag/budget/kill-switch controls; costing has no data at $0 | schema + admin UI |
 | Quotas, billing, multi-tenant libraries | there is no spend and no tenant yet | API + schema |
 
 ## Constraints that shape every decision

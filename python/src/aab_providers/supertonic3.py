@@ -287,7 +287,10 @@ class Supertonic3Provider(TTSProvider):
         return parts
 
     def voice_traits(self) -> dict[str, dict]:
-        return {key: dict(value) for key, value in VOICE_TRAITS.items()}
+        # All ten built-in voices synthesise every supported language.
+        languages = sorted(SUPPORTED_LANGS - {"na"})
+        return {key: {**value, "languages": languages}
+                for key, value in VOICE_TRAITS.items()}
 
     def capabilities(self) -> dict:
         caps = super().capabilities()

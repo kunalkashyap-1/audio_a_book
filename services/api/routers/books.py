@@ -37,7 +37,9 @@ def list_books_v1(request: Request,
     caller = get_caller(request)
     shareable_only, owner_id = _catalogue_shareable(caller)
     page = books_service.list_books(engine, shareable_only=shareable_only,
-                                    owner_id=owner_id, limit=limit, offset=offset)
+                                    owner_id=owner_id,
+                                    hidden_for_user_id=caller.user_id,
+                                    limit=limit, offset=offset)
     return page
 
 
@@ -46,7 +48,8 @@ def list_books_legacy(request: Request, engine: Engine = Depends(get_engine)) ->
     caller = get_caller(request)
     shareable_only, owner_id = _catalogue_shareable(caller)
     page = books_service.list_books(engine, shareable_only=shareable_only,
-                                    owner_id=owner_id)
+                                    owner_id=owner_id,
+                                    hidden_for_user_id=caller.user_id)
     return page["items"]
 
 
@@ -59,11 +62,7 @@ def get_book(book_id: str, request: Request,
         raise NotFound("book not found")
     work = detail["work"]
     return {
-        "work": {
-            "id": work["id"], "title": work["title"], "author": work["author"],
-            "language": work["language"], "status": work["status"],
-            "rights_basis": work["rights_basis"],
-        },
+        "work": work,
         "chapters": detail["chapters"],
         "cast": detail["cast"],
         "revision_status": detail["revision_status"],
@@ -91,6 +90,9 @@ async def create_book(
     author: str = Form(""),
     language: str = Form("en"),
     rights_basis: str = Form("public_domain_us"),
+    description: str = Form(""),
+    series_title: str = Form(""),
+    series_position: int | None = Form(None),
     caller: Caller = Depends(require_writer),
     settings: Settings = Depends(get_settings),
     engine: Engine = Depends(get_engine),
@@ -104,7 +106,10 @@ async def create_book(
         author=author,
         language=language,
         rights_basis=rights_basis,
+        description=description,
         owner_id=caller.user_id if caller.authenticated else None,
+        series_title=series_title,
+        series_position=series_position,
     )
 
 
@@ -135,6 +140,9 @@ def presign_book(
     author: str = Form(""),
     language: str = Form("en"),
     rights_basis: str = Form("public_domain_us"),
+    description: str = Form(""),
+    series_title: str = Form(""),
+    series_position: int | None = Form(None),
     caller: Caller = Depends(require_writer),
     settings: Settings = Depends(get_settings),
     engine: Engine = Depends(get_engine),
@@ -143,4 +151,6 @@ def presign_book(
     return books_service.presign_upload(
         settings, engine, filename=filename, title=title,
         author=author, language=language, rights_basis=rights_basis,
-        owner_id=caller.user_id if caller.authenticated else None)
+        description=description,
+        owner_id=caller.user_id if caller.authenticated else None,
+        series_title=series_title, series_position=series_position)

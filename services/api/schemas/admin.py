@@ -64,11 +64,62 @@ class AdminWork(BaseModel):
     # many profiles exist. A book cast for another engine needs an explicit recast.
     voice_model_family: str | None = None
     voice_count: int = 0
+    series_id: str | None = None
+    series_title: str | None = None
+    series_position: int | None = None
 
 
 class AdminWorkPage(BaseModel):
     items: list[AdminWork]
     total: int
+
+
+class AdminSeries(BaseModel):
+    id: str
+    title: str
+    author: str | None
+    works: int = 0
+    characters: int = 0
+
+
+class AdminSeriesPage(BaseModel):
+    items: list[AdminSeries]
+
+
+class AdminSeriesWork(BaseModel):
+    id: str
+    title: str
+    author: str | None
+    position: int | None = None
+
+
+class AdminSeriesCharacter(BaseModel):
+    id: str
+    canonical_name: str
+    aliases: list[str] = Field(default_factory=list)
+    preset_id: str | None = None
+    model_family: str | None = None
+    locked: bool = False
+
+
+class AdminSeriesDetail(BaseModel):
+    series: AdminSeries
+    works: list[AdminSeriesWork]
+    characters: list[AdminSeriesCharacter]
+
+
+class AdminWorkSeriesSet(BaseModel):
+    """Link a work to a series (create it by title if needed), or pass no title to unlink."""
+
+    title: str | None = Field(default=None, max_length=300)
+    author: str | None = Field(default=None, max_length=300)
+    position: int | None = Field(default=None, ge=0, le=10_000)
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class AdminSeriesMerge(BaseModel):
+    into: str
+    reason: str | None = Field(default=None, max_length=500)
 
 
 class AdminAction(BaseModel):
@@ -95,6 +146,7 @@ class AdminBudget(BaseModel):
     scope: str
     entity_id: str
     limit_ms: int
+    used_ms: int = 0
     created_at: datetime
     updated_at: datetime
 
@@ -107,6 +159,19 @@ class AdminBudgetSet(BaseModel):
     scope: str
     entity_id: str
     limit_ms: int = Field(ge=0)
+
+
+KillSwitchMode = Literal["normal", "cache_only", "hard_stop"]
+
+
+class KillSwitch(BaseModel):
+    mode: KillSwitchMode
+    updated_at: datetime | None = None
+
+
+class KillSwitchSet(BaseModel):
+    mode: KillSwitchMode
+    reason: str | None = Field(default=None, max_length=500)
 
 
 class WorkUpdate(BaseModel):
@@ -204,6 +269,24 @@ class ChapterRetitleResult(BaseModel):
     chapter_id: str
     title: str
     confidence: float
+
+
+class ChapterNarrationSet(BaseModel):
+    """Set or clear the chapter's narrative voice.
+
+    ``character_id`` wins over the model for this chapter. Omit it (or send null) to clear
+    the override and let automatic POV resolution take over again.
+    """
+
+    character_id: str | None = Field(default=None, max_length=40)
+    reason: str = Field(min_length=1, max_length=500)
+
+
+class ChapterNarrationResult(BaseModel):
+    chapter_id: str
+    override_character_id: str | None = None
+    override_character_name: str | None = None
+    cleared: bool = False
 
 
 class AdminCharacter(BaseModel):

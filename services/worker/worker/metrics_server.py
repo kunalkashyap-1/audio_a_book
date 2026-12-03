@@ -7,9 +7,11 @@ counters (ticks, loop errors, jobs handled). Scraped by Prometheus through the
 
 from __future__ import annotations
 
+import hmac
 import logging
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
 
 import aab_metrics
 from aab_core import Settings
@@ -26,9 +28,27 @@ def start_metrics_server(settings: Settings, port: int | None = None):
     engine = make_engine(settings.database_url)
 
     class Handler(BaseHTTPRequestHandler):
+        def _authorized(self) -> bool:
+            token = settings.metrics_token
+            if not token:
+                return True
+            header = self.headers.get("authorization", "")
+            supplied = header[7:] if header.lower().startswith("bearer ") else ""
+            if not supplied:
+                supplied = self.headers.get("x-admin-token", "")
+            if not supplied:
+                query = parse_qs(urlsplit(self.path).query)
+                supplied = (query.get("token") or [""])[0]
+            return bool(supplied) and hmac.compare_digest(token, supplied)
+
         def do_GET(self):
             if self.path.split("?", 1)[0] != "/metrics":
                 self.send_response(404)
+                self.end_headers()
+                return
+            if not self._authorized():
+                self.send_response(401)
+                self.send_header("WWW-Authenticate", 'Bearer realm="metrics"')
                 self.end_headers()
                 return
             aab_metrics.apply_samples(metric_samples(settings, engine))

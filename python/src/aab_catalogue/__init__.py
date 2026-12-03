@@ -44,6 +44,7 @@ class EditionRecord:
     description: str | None = None
     source_url: str | None = None
     source_extension: str = ".txt"
+    cover_url: str | None = None
 
 
 # ---------------------------------------------------------------- fetch helpers

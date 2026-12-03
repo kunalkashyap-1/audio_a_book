@@ -27,9 +27,19 @@ MAX_UPLOAD = 30 * 1024 * 1024
 RIGHTS_BASIS = frozenset({
     "public_domain_us", "public_domain_global", "licensed", "user_owned", "unknown",
 })
-LANGUAGE_RE = re.compile(r"^[A-Za-z]{2,3}$")
+LANGUAGE_RE = re.compile(r"^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$")
 MAX_TITLE = 500    # works.title is String(500)
 MAX_AUTHOR = 300   # works.author is String(300)
+MAX_DESCRIPTION = 2000
+
+
+def _clean_description(value: str | None) -> str | None:
+    text = (value or "").strip()
+    if not text:
+        return None
+    if len(text) > MAX_DESCRIPTION:
+        raise InvalidInput(f"description is longer than {MAX_DESCRIPTION} characters")
+    return text
 
 
 def title_from_filename(filename: str) -> str:
@@ -38,24 +48,42 @@ def title_from_filename(filename: str) -> str:
     return stem.title() or "Untitled"
 
 
+def normalize_language(value: str | None) -> str:
+    """Accept a BCP-47 tag (``en-US``, ``zh_Hans``) and store its base code.
+
+    The narrators are banked per base language, so ``pt-BR`` and ``pt`` must cast the
+    same voices. Unknown or malformed tags are rejected instead of silently becoming
+    English; an empty value falls back to ``en`` for legacy clients.
+    """
+    raw = (value or "").strip().replace("_", "-").lower()
+    if not raw:
+        return "en"
+    if not LANGUAGE_RE.fullmatch(raw):
+        raise InvalidInput("language must be a BCP-47 tag such as en, en-US or zh-Hans")
+    return raw.split("-", 1)[0]
+
+
 def create_upload(settings: Settings, engine: Engine, *, filename: str, content: bytes,
                   title: str, author: str, language: str, rights_basis: str,
-                  owner_id: str | None = None) -> dict:
+                  description: str | None = None,
+                  owner_id: str | None = None,
+                  series_title: str = "",
+                  series_position: int | None = None) -> dict:
     """Validate, store the source bytes, create the work/revision and enqueue ingest."""
     if len(content) > MAX_UPLOAD:
         raise InvalidInput("file larger than 30 MB")
     detect_format(filename, content)
     if rights_basis not in RIGHTS_BASIS:
         raise InvalidInput(f"unsupported rights_basis: {rights_basis!r}")
-    if not LANGUAGE_RE.fullmatch(language or ""):
-        raise InvalidInput("language must be a 2-3 letter code")
+    language = normalize_language(language)
     title = title.strip()
     if len(title) > MAX_TITLE:
         raise InvalidInput("title is too long")
     author = author.strip() or None
     if author is not None and len(author) > MAX_AUTHOR:
         raise InvalidInput("author is too long")
-    language = language or "en"
+    description = _clean_description(description)
+    series_title, series_position = _clean_series(series_title, series_position)
 
     upload_id = new_id("up")
     suffix = Path(filename).suffix.lower() or ".txt"
@@ -64,13 +92,18 @@ def create_upload(settings: Settings, engine: Engine, *, filename: str, content:
     stored.write_bytes(content)
 
     with engine.begin() as conn:
+        series_row = (db.get_or_create_series(conn, title=series_title, author=author)
+                      if series_title else None)
         work = db.create_work(
             conn,
             title=title or title_from_filename(filename),
             author=author,
             language=language,
             rights_basis=rights_basis,
+            description=description,
             owner_id=owner_id,
+            series_id=series_row["id"] if series_row else None,
+            series_position=series_position,
         )
         revision = db.create_revision(conn, work_id=work["id"],
                                       source_path=str(stored), language=language,
@@ -91,7 +124,10 @@ def create_upload(settings: Settings, engine: Engine, *, filename: str, content:
 def presign_upload(settings: Settings, engine: Engine, *, filename: str, title: str = "",
                    author: str = "", language: str = "en",
                    rights_basis: str = "public_domain_us",
-                   owner_id: str | None = None) -> dict:
+                   description: str | None = None,
+                   owner_id: str | None = None,
+                   series_title: str = "",
+                   series_position: int | None = None) -> dict:
     """Create a work + revision and return a presigned PUT target for the file bytes.
 
     The client PUTs to ``upload_url?token=...``; the media router validates the signed
@@ -104,15 +140,15 @@ def presign_upload(settings: Settings, engine: Engine, *, filename: str, title: 
             "AAB_ADMIN_TOKEN or AAB_JWT_SECRET must be set to use presigned uploads")
     if rights_basis not in RIGHTS_BASIS:
         raise InvalidInput(f"unsupported rights_basis: {rights_basis!r}")
-    if not LANGUAGE_RE.fullmatch(language or ""):
-        raise InvalidInput("language must be a 2-3 letter code")
+    language = normalize_language(language)
     title = title.strip()
     if len(title) > MAX_TITLE:
         raise InvalidInput("title is too long")
     author = author.strip() or None
     if author is not None and len(author) > MAX_AUTHOR:
         raise InvalidInput("author is too long")
-    language = language or "en"
+    description = _clean_description(description)
+    series_title, series_position = _clean_series(series_title, series_position)
 
     upload_id = new_id("up")
     suffix = Path(filename).suffix.lower() or ".txt"
@@ -121,9 +157,14 @@ def presign_upload(settings: Settings, engine: Engine, *, filename: str, title: 
     stored.touch()  # the client PUT will overwrite this with the real bytes
 
     with engine.begin() as conn:
+        series_row = (db.get_or_create_series(conn, title=series_title, author=author)
+                      if series_title else None)
         work = db.create_work(conn, title=title or title_from_filename(filename),
                               author=author, language=language,
-                              rights_basis=rights_basis, owner_id=owner_id)
+                              rights_basis=rights_basis, description=description,
+                              owner_id=owner_id,
+                              series_id=series_row["id"] if series_row else None,
+                              series_position=series_position)
         revision = db.create_revision(conn, work_id=work["id"], source_path=str(stored),
                                       language=language, rights_basis=rights_basis)
         db.insert_upload(conn, upload_id=upload_id, filename=filename, path=str(stored),
@@ -146,11 +187,33 @@ def presign_upload(settings: Settings, engine: Engine, *, filename: str, title: 
     }
 
 
+def _clean_series(title: str, position: int | None) -> tuple[str, int | None]:
+    title = (title or "").strip()
+    if len(title) > 300:
+        raise InvalidInput("series title is too long")
+    if position is not None and (position < 0 or position > 10_000):
+        raise InvalidInput("series position must be between 0 and 10000")
+    return title, position
+
+
 def _summary(row: dict) -> dict:
+    description = row.get("description")
+    if description:
+        # Catalogue cards show a short teaser; detail pages get the full text.
+        description = description.strip()
+        if len(description) > 500:
+            description = description[:497].rsplit(" ", 1)[0] + "…"
     return {
         "id": row["id"], "title": row["title"], "author": row["author"],
         "language": row["language"], "status": row["status"],
-        "chapters": int(row["chapters"]),
+        "chapters": int(row["chapters"]), "rights_basis": row["rights_basis"],
+        "word_count": int(row.get("word_count") or 0),
+        "description": description or None,
+        "cover_url": row.get("cover_url"),
+        "series_id": row.get("series_id"),
+        "series_title": row.get("series_title"),
+        "series_position": row.get("series_position"),
+        "created_at": row["created_at"],
     }
 
 
@@ -176,12 +239,21 @@ def m4b_export_status(settings: Settings, engine: Engine, work_id: str) -> dict:
 
 
 def list_books(engine: Engine, *, shareable_only: bool, limit: int = 100,
-               offset: int = 0, owner_id: str | None = None) -> dict:
+               offset: int = 0, owner_id: str | None = None,
+               hidden_for_user_id: str | None = None) -> dict:
     with engine.connect() as conn:
-        rows = db.list_works(conn, shareable_only=shareable_only, owner_id=owner_id)
+        rows = db.list_works(conn, shareable_only=shareable_only, owner_id=owner_id,
+                             hidden_for_user_id=hidden_for_user_id)
     items = [_summary(row) for row in rows]
     return {"items": items[offset:offset + limit], "total": len(items),
             "limit": limit, "offset": offset}
+
+
+def list_hidden_books(engine: Engine, user_id: str) -> list[dict]:
+    """Works the user removed from their view; shaped like catalogue cards."""
+    with engine.connect() as conn:
+        rows = db.list_hidden_works(conn, user_id)
+    return [_summary(row) for row in rows]
 
 
 def book_detail(engine: Engine, book_id: str) -> dict:
@@ -196,9 +268,13 @@ def book_detail(engine: Engine, book_id: str) -> dict:
         segment_counts = db.chapter_segment_counts(conn, revision["id"]) if revision else {}
         parsing = revision is not None and revision["status"] not in {"ready", "failed"}
         profile_rows = db.list_voice_profiles(conn, book_id)
+        character_names = {row["id"]: row["canonical_name"]
+                           for row in db.list_characters(conn, book_id)}
         chapter_states = []
         for chapter in chapters:
             render_set = db.active_render_set(conn, chapter["id"])
+            narration = db.get_chapter_narration_voice(conn, chapter["id"])
+            override = db.get_narration_override(conn, book_id, chapter["ordinal"])
             has_segments = segment_counts.get(chapter["id"], 0) > 0
             if render_set:
                 status = render_set["status"]
@@ -227,6 +303,15 @@ def book_detail(engine: Engine, book_id: str) -> dict:
                 "total": render_set["total"] if render_set else 0,
                 "rendering": rendering,
                 "audio_stale": audio_stale,
+                "narration_mode": narration.get("mode") if narration else None,
+                "narration_state": narration.get("state") if narration else None,
+                "narration_character": character_names.get(narration.get("character_id"))
+                if narration and narration.get("character_id") else None,
+                "narration_confidence": narration.get("confidence") if narration else None,
+                "narration_override_character_id": override["character_id"]
+                if override else None,
+                "narration_override_character": character_names.get(
+                    override["character_id"]) if override else None,
             })
     cast = [
         {

@@ -423,6 +423,15 @@ create table private.library_entries (
   primary key (user_id, work_id)
 );
 
+-- Per-user "remove from my view". The work, its assets and audio stay shared; other
+-- listeners keep seeing it and a later re-add reuses the cached render.
+create table private.hidden_works (
+  user_id    text not null references private.users,
+  work_id    text not null references shared.works,
+  created_at timestamptz not null default now(),
+  primary key (user_id, work_id)
+);
+
 create table private.uploads (
   upload_id    text primary key,
   owner_id     text not null,

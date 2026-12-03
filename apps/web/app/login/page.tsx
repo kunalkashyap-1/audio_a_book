@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { ArrowRight } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { useAuth } from "@/lib/auth";
@@ -16,14 +17,19 @@ export default function LoginPage() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
 
   // Where to land after signing in (only same-origin paths are honoured).
   const [next, setNext] = useState("/library");
   useEffect(() => {
-    const requested = new URLSearchParams(window.location.search).get("next");
+    const params = new URLSearchParams(window.location.search);
+    const requested = params.get("next");
     if (requested && requested.startsWith("/") && !requested.startsWith("//")) {
       setNext(requested);
+    }
+    if (params.get("changed") === "1") {
+      setNotice("Password changed. Sign in again with your new password.");
     }
   }, []);
 
@@ -78,8 +84,9 @@ export default function LoginPage() {
                 Accounts are disabled on this instance. It runs in single-operator mode, so
                 there is nothing to sign in to.
               </p>
-              <Link href="/" className="link inline-block">
-                Back to the catalogue →
+              <Link href="/" className="link inline-flex items-center gap-1">
+                Back to the catalogue
+                <ArrowRight className="h-3 w-3" aria-hidden />
               </Link>
             </div>
           ) : (
@@ -113,6 +120,7 @@ export default function LoginPage() {
               )}
 
               {error && <p className="text-xs text-rose-400">{error}</p>}
+              {notice && <p className="text-xs text-mint-400">{notice}</p>}
 
               <button type="submit" className="btn mt-1" disabled={busy}>
                 {busy ? "Working…" : mode === "login" ? "Sign in" : "Create account"}
@@ -138,8 +146,8 @@ export default function LoginPage() {
         </div>
 
         <p className="mt-4 text-center text-xs text-mist-500">
-          Sign-in is required. A session lasts 24 hours; it stays alive only if the token
-          is refreshed, and expiry signs you out.
+          Sign-in is required. A session lasts 24 hours; a 15-minute access token is
+          renewed silently, and expiry signs you out.
         </p>
       </div>
     </main>

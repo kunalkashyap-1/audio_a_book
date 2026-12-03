@@ -6,7 +6,8 @@ import zipfile
 import pytest
 
 from aab_core import InvalidInput
-from aab_ingest import (detect_format, display_title, html_to_text, parse, parse_docx,
+from aab_ingest import (detect_format, detect_segment_language, display_title,
+                        html_to_text, markdown_to_text, parse, parse_docx,
                         parse_pdf, split_chapters, strip_gutenberg)
 
 SAMPLE = """CHAPTER I
@@ -192,6 +193,19 @@ def test_parse_text_file() -> None:
     assert book.parser_version.startswith("ingest-")
 
 
+def test_markdown_headings_and_syntax() -> None:
+    markdown = (
+        "# The Orchard\n\nIntro paragraph with **bold** and a [link](https://example.com).\n\n"
+        "## Chapter One\n\n" + SAMPLE.split("CHAPTER I")[1].split("CHAPTER II")[0] + "\n\n"
+        "## Chapter Two\n\n" + SAMPLE.split("CHAPTER II")[1]
+    )
+    book = parse("book.md", markdown.encode())
+    assert [c.title for c in book.chapters] == ["Chapter One", "Chapter Two"]
+    assert "**" not in book.chapters[0].text
+    assert "https://example.com" not in markdown_to_text(markdown)
+    assert "link" in markdown_to_text(markdown)
+
+
 def test_parse_html() -> None:
     markup = (
         "<html><head><title>t</title><style>p{color:red}</style></head><body>"
@@ -269,9 +283,9 @@ def test_strip_gutenberg_is_idempotent() -> None:
     assert strip_gutenberg(strip_gutenberg(text)) == text
 
 
-def test_scanned_pdf_is_rejected() -> None:
-    # A PDF with no text-layer strings looks scanned: OCR is a Phase 7 feature,
-    # so the upload is rejected with a clear message.
+def test_parse_pdf_rejects_missing_text_layer() -> None:
+    # A PDF with no text-layer strings looks scanned. `parse_pdf` itself rejects with a
+    # clear message; the worker then OCRs the pages instead of failing the book.
     with pytest.raises(InvalidInput, match="OCR"):
         parse_pdf(b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n")
 
@@ -286,6 +300,32 @@ def test_heading_rejects_prose_and_accepts_labels() -> None:
     assert is_heading("Part I")
     assert is_heading("Chapter 12")
     assert is_heading("EPILOGUE")
+
+
+def test_heading_labels_in_other_languages() -> None:
+    from aab_ingest import is_heading
+
+    assert is_heading("Capítulo 3: El regreso")
+    assert is_heading("Chapitre 2 — Le diamant")
+    assert is_heading("Kapitel 7")
+    assert is_heading("Capitolo IV")
+    assert is_heading("Глава 5. Буря")
+    assert is_heading("Rozdział 1")
+    assert is_heading("第3章 风起")
+    assert is_heading("第三章")
+    assert not is_heading("Capítulo três foi escrito por ela, disse o editor.")
+
+
+def test_mixed_script_segments_pick_a_voice_bank() -> None:
+    assert detect_segment_language("Это длинный русский абзац текста.", "en") == "ru"
+    assert detect_segment_language("هذا نص عربي طويل بما يكفي للكشف عن اللغة.", "en") == "ar"
+    assert detect_segment_language("これは日本語の長い段落です。ひらがなとカタカナがあります。",
+                                   "en") == "ja"
+    assert detect_segment_language("这是一段很长的中文文字，用来测试脚本检测是否有效。", "en") == "zh"
+    # Latin-script languages keep the book language; short quotes are ignored.
+    assert detect_segment_language("Bonjour tout le monde, ceci reste anglais.", "en") == "en"
+    assert detect_segment_language("Привет", "en") == "en"
+
 
 
 def test_all_caps_subtitle_is_not_its_own_chapter() -> None:

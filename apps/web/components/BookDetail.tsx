@@ -1,14 +1,49 @@
 "use client";
 
-import type { BookDetail as BookDetailType, BookmarkOut, ChapterState } from "@aab/contracts";
+import { useMemo } from "react";
+import {
+  Bookmark,
+  BookmarkCheck,
+  BookOpen,
+  ChevronDown,
+  ChevronLeft,
+  Clock,
+  Headphones,
+  Mic2,
+  Play,
+  RefreshCw,
+  Trash2,
+  Users,
+  X,
+} from "lucide-react";
+import { mediaUrl } from "@/lib/api";
+import type {
+  BookDetail as BookDetailType,
+  BookmarkOut,
+  BookProgress,
+  ChapterState,
+} from "@aab/contracts";
 import { hueFor } from "@/lib/cover";
-import { chapterLabel, formatMs } from "@/lib/format";
+import {
+  chapterLabel,
+  estimateMinutes,
+  formatLongDuration,
+  formatMs,
+  formatWords,
+  humanRights,
+  shortDate,
+} from "@/lib/format";
 import { CoverTile } from "./CoverTile";
 
 type Props = {
   book: BookDetailType;
   playingId: string | null;
   chapterStates: Record<string, string>;
+  progress: BookProgress | null;
+  inLibrary: boolean;
+  onToggleLibrary: () => void;
+  onDeleteBook: () => void;
+  onBack: () => void;
   onPlay: (chapterId: string) => void;
   onGenerate: () => void;
   generating: boolean;
@@ -18,10 +53,26 @@ type Props = {
   onDeleteBookmark: (chapterId: string) => void;
 };
 
+const STATUS_STYLES: Record<string, string> = {
+  ready: "bg-mint-400/15 text-mint-300",
+  ready_with_gaps: "bg-amber-400/15 text-amber-200",
+  not_started: "bg-ink-700 text-mist-300",
+  processing: "bg-amber-400/15 text-amber-200",
+  rendering: "bg-amber-400/15 text-amber-200",
+  empty: "bg-ink-700 text-mist-400",
+  failed: "bg-rose-400/15 text-rose-400",
+};
+
+/** Spotify album-page treatment for a book: hero, actions, tracklist and notes. */
 export function BookDetail({
   book,
   playingId,
   chapterStates,
+  progress,
+  inLibrary,
+  onToggleLibrary,
+  onDeleteBook,
+  onBack,
   onPlay,
   onGenerate,
   generating,
@@ -32,39 +83,187 @@ export function BookDetail({
 }: Props) {
   const { work, cast, chapters } = book;
   const failed = work.status === "failed" || Boolean(book.error);
-  const voiceNeedsAttention = book.needs_attention
-    ?? cast.some((member) => member.verified_by === "fallback");
+  const voiceNeedsAttention =
+    book.needs_attention ?? cast.some((member) => member.verified_by === "fallback");
   const hue = hueFor(work.title);
 
+  const totalWords = chapters.reduce((sum, chapter) => sum + chapter.word_count, 0);
+  const minutes = totalWords ? estimateMinutes(totalWords) : 0;
+  const firstPlayable =
+    chapters.find((chapter) => chapter.status !== "processing" && chapter.status !== "empty")
+      ?.id ?? chapters[0]?.id ?? null;
+
+  const bookChapterIds = useMemo(
+    () => new Set(chapters.map((chapter) => chapter.id)),
+    [chapters],
+  );
+  const visibleBookmarks = bookmarks.filter((bm) => bookChapterIds.has(bm.chapter_id));
+
+  const progressByChapter = useMemo(() => {
+    const map = new Map<string, { position: number; duration: number | null }>();
+    for (const entry of progress?.chapters ?? []) {
+      map.set(entry.chapter_id, { position: entry.position_ms, duration: entry.duration_ms });
+    }
+    return map;
+  }, [progress]);
+
+  const resumeChapter = progress?.last
+    ? chapters.find((chapter) => chapter.id === progress.last?.chapter_id)
+    : undefined;
+  const resumeId = resumeChapter?.id ?? firstPlayable;
+  const resumable = (progress?.last?.position_ms ?? 0) > 2000;
+  const resumeLabel = resumeChapter
+    ? resumeChapter.title || `Chapter ${resumeChapter.ordinal + 1}`
+    : "";
+
+  const finished = chapters.filter((chapter) => {
+    const entry = progressByChapter.get(chapter.id);
+    return Boolean(entry?.duration && entry.position / entry.duration >= 0.97);
+  }).length;
+
+  const heroBackground = `linear-gradient(150deg, hsl(${hue} 55% 32% / 0.75), hsl(${(hue + 40) % 360} 48% 20% / 0.55) 55%, transparent)`;
+
   return (
-    <div>
-      {/* Hero — generative cover art + ambient gradient, Spotify "now playing" style */}
-      <header
-        className="relative -mx-4 -mt-4 mb-5 overflow-hidden px-4 pb-6 pt-8 sm:-mx-6 sm:-mt-6 sm:px-6 sm:pt-10 lg:-mx-8 lg:-mt-8 lg:px-8"
-        style={{
-          background: `linear-gradient(160deg, hsl(${hue} 55% 30% / 0.55), hsl(${(hue + 40) % 360} 50% 18% / 0.35) 55%, transparent)`,
-        }}
+    <div className="space-y-6">
+      <button
+        type="button"
+        onClick={onBack}
+        className="inline-flex items-center gap-1.5 rounded-full bg-ink-900/80 px-3 py-1.5 text-xs font-semibold text-mist-300 transition-colors hover:bg-ink-800 hover:text-mist-100"
       >
-        <div className="flex items-end gap-4 sm:gap-6">
-          <CoverTile seed={work.title} size={128} className="hidden rounded-lg shadow-xl sm:grid" />
-          <CoverTile seed={work.title} size={64} className="rounded-lg shadow-lg sm:hidden" />
-          <div className="min-w-0 pb-1">
-            <p className="text-[11px] font-semibold uppercase tracking-widest text-mist-300/80">
+        <ChevronLeft className="h-4 w-4" aria-hidden />
+        Back
+      </button>
+
+      <header
+        className="relative overflow-hidden rounded-2xl border border-white/5 p-5 sm:p-7"
+        style={{ background: heroBackground }}
+      >
+        <div className="flex flex-col gap-5 sm:flex-row sm:items-end">
+          <CoverTile
+            seed={work.title}
+            src={work.cover_url ? mediaUrl(work.cover_url) : null}
+            size={176}
+            className="hidden rounded-lg text-6xl shadow-2xl sm:grid"
+          />
+          <CoverTile
+            seed={work.title}
+            src={work.cover_url ? mediaUrl(work.cover_url) : null}
+            size={96}
+            className="rounded-lg text-4xl shadow-xl sm:hidden"
+          />
+          <div className="min-w-0">
+            <p className="text-[11px] font-bold uppercase tracking-[0.22em] text-mist-300/80">
               Audiobook
+              {work.rights_basis ? ` · ${humanRights(work.rights_basis)}` : ""}
             </p>
-            <h2 className="text-hero m-0 font-bold leading-tight">{work.title}</h2>
-            <p className="mt-1.5 truncate text-sm text-mist-300">
-              {work.author || "Unknown"} · {work.language}
-              {work.rights_basis ? ` · ${work.rights_basis.replaceAll("_", " ")}` : ""}
+            {work.series_title && (
+              <p className="mt-2 text-xs font-semibold text-mint-300">
+                {work.series_title}
+                {work.series_position ? ` · Book ${work.series_position}` : ""}
+              </p>
+            )}
+            <h1 className="mt-2 text-3xl font-black leading-[1.05] tracking-tight sm:text-5xl">
+              {work.title}
+            </h1>
+            <p className="mt-2 text-sm font-medium text-mist-200">
+              {work.author || "Unknown author"}
+              {work.language ? ` · ${work.language.toUpperCase()}` : ""}
             </p>
+            <div className="mt-3 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-mist-300">
+              <span>
+                {chapters.length} {chapters.length === 1 ? "chapter" : "chapters"}
+              </span>
+              <span aria-hidden>·</span>
+              <span>{formatWords(totalWords)}</span>
+              {minutes > 0 && (
+                <>
+                  <span aria-hidden>·</span>
+                  <span>≈ {formatLongDuration(minutes)}</span>
+                </>
+              )}
+              {work.created_at && (
+                <>
+                  <span aria-hidden>·</span>
+                  <span>added {shortDate(work.created_at)}</span>
+                </>
+              )}
+              {finished > 0 && (
+                <>
+                  <span aria-hidden>·</span>
+                  <span className="text-mint-300">
+                    {finished}/{chapters.length} finished
+                  </span>
+                </>
+              )}
+            </div>
           </div>
+        </div>
+
+        <div className="mt-6 flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            className="grid h-14 w-14 place-items-center rounded-full bg-mint-400 text-ink-950 shadow-lg transition-transform hover:scale-105 hover:bg-mint-300 active:scale-95 disabled:cursor-not-allowed disabled:opacity-50"
+            onClick={() => resumeId && onPlay(resumeId)}
+            disabled={!resumeId}
+            aria-label={resumable ? `Continue ${resumeLabel}` : "Play the first chapter"}
+            title={resumable ? `Continue ${resumeLabel}` : "Play"}
+          >
+            <Play className="ml-0.5 h-6 w-6 fill-current" aria-hidden />
+          </button>
+
+          <button
+            type="button"
+            onClick={onToggleLibrary}
+            className={`grid h-11 w-11 place-items-center rounded-full border transition-colors ${
+              inLibrary
+                ? "border-mint-400 bg-mint-400/10 text-mint-300"
+                : "border-mist-500/40 text-mist-300 hover:border-mist-100 hover:text-mist-100"
+            }`}
+            aria-pressed={inLibrary}
+            aria-label={inLibrary ? "Remove from your library" : "Add to your library"}
+            title={inLibrary ? "On your shelf" : "Add to your library"}
+          >
+            {inLibrary ? (
+              <BookmarkCheck className="h-5 w-5" aria-hidden />
+            ) : (
+              <Bookmark className="h-5 w-5" aria-hidden />
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={onDeleteBook}
+            className="grid h-11 w-11 place-items-center rounded-full border border-mist-500/40 text-mist-300 transition-colors hover:border-rose-400/60 hover:text-rose-400"
+            aria-label="Remove this book from your home"
+            title="Remove from your home"
+          >
+            <Trash2 className="h-5 w-5" aria-hidden />
+          </button>
+
+          <button
+            type="button"
+            className="btn-ghost"
+            onClick={onGenerate}
+            disabled={generating || chapters.length === 0}
+            title="Queue every chapter for rendering"
+          >
+            <RefreshCw className={`h-4 w-4 ${generating ? "animate-spin" : ""}`} aria-hidden />
+            {generating ? "Queueing…" : "Generate all"}
+          </button>
+
+          {resumable && resumeChapter && (
+            <p className="flex items-center gap-1.5 text-xs text-mist-300">
+              <Clock className="h-3.5 w-3.5" aria-hidden />
+              Resume {resumeLabel} at {formatMs(progress?.last?.position_ms ?? 0)}
+            </p>
+          )}
         </div>
       </header>
 
       {failed && (
         <div
           role="alert"
-          className="mt-4 rounded-lg border border-rose-400/40 bg-rose-400/5 px-4 py-3 text-sm text-rose-300"
+          className="rounded-xl border border-rose-400/40 bg-rose-400/5 px-4 py-3 text-sm text-rose-300"
         >
           <p className="font-semibold">This book could not be processed.</p>
           {book.error && <p className="mt-1 text-xs">{book.error}</p>}
@@ -78,7 +277,7 @@ export function BookDetail({
       {!failed && voiceNeedsAttention && (
         <div
           role="status"
-          className="mt-4 rounded-lg border border-amber-400/40 bg-amber-400/5 px-4 py-3 text-sm text-amber-200"
+          className="rounded-xl border border-amber-400/40 bg-amber-400/5 px-4 py-3 text-sm text-amber-200"
         >
           <p className="font-semibold">Voice cast needs attention.</p>
           <p className="mt-1 text-xs text-amber-100/80">
@@ -88,139 +287,207 @@ export function BookDetail({
         </div>
       )}
 
-      {cast.length > 0 && (
-        <div className="my-4 flex flex-wrap gap-2">
-          {cast.map((member, index) => (
-            <span
-              key={member.character_id ?? `cast-${index}`}
-              className="chip"
-              title={`${member.role || "character"} · voice ${member.voice || "unknown"}`
-                + `${member.verified_by ? ` · ${member.verified_by}` : ""}`}
-            >
-              {member.name} · {member.voice || "voice"}
-            </span>
-          ))}
-        </div>
+      {work.description && (
+        <section className="rounded-xl bg-ink-900/70 p-5">
+          <h2 className="mb-2 flex items-center gap-2 text-sm font-bold text-mist-200">
+            <BookOpen className="h-4 w-4 text-mint-400" aria-hidden />
+            About this book
+          </h2>
+          <p className="whitespace-pre-line text-sm leading-relaxed text-mist-300">
+            {work.description}
+          </p>
+        </section>
       )}
 
-      <div className="mb-4 flex flex-wrap items-center gap-3">
-        <button
-          type="button"
-          className="btn"
-          onClick={onGenerate}
-          disabled={generating || chapters.length === 0}
-        >
-          {generating ? "Queueing…" : "Generate all chapters"}
-        </button>
-        <span className="text-xs text-mist-400">
-          {chapters.length === 0 && !failed
-            ? "Analysing the book — chapters appear as soon as the contents page is read."
-            : "Generation runs in the local worker."}
-        </span>
-      </div>
-
-      <div className="panel overflow-hidden">
-        {chapters.length === 0 ? (
-          <p className="p-4 text-sm text-mist-400">No chapters detected yet.</p>
-        ) : (
-          chapters.map((chapter: ChapterState) => {
-            const isPlaying = playingId === chapter.id;
-            const stateText = chapterStates[chapter.id] ?? chapterLabel(chapter);
-            return (
-              <button
-                key={chapter.id}
-                type="button"
-                onClick={() => onPlay(chapter.id)}
-                disabled={chapter.status === "processing" || chapter.status === "empty"}
-                aria-label={`${chapter.title || `Chapter ${chapter.ordinal + 1}`} — ${stateText}`}
-                className={`flex w-full items-center gap-3 border-b border-ink-800/60 px-3 py-3 text-left transition-colors last:border-b-0 hover:bg-ink-850 disabled:cursor-not-allowed disabled:opacity-60 ${
-                  isPlaying ? "bg-ink-850" : ""
-                }`}
-              >
-                {isPlaying ? (
-                  <span className="pulse-dot w-6 shrink-0" aria-hidden />
-                ) : (
-                  <span className="w-6 shrink-0 text-center text-sm tabular-nums text-mist-500">
-                    {chapter.ordinal + 1}
-                  </span>
-                )}
-                <span className="min-w-0 flex-1">
-                  <span className="block truncate text-sm font-medium text-mist-100">
-                    {chapter.title || `Chapter ${chapter.ordinal + 1}`}
-                  </span>
-                  {chapter.word_count > 0 && (
-                    <span className="block text-[11px] text-mist-500">
-                      {chapter.word_count.toLocaleString()} words
-                    </span>
-                  )}
-                </span>
-                {chapter.audio_stale && (
-                  <span
-                    className="badge badge-gold shrink-0"
-                    title="Voice assignment changed — regenerate this chapter to hear the new voice"
-                  >
-                    stale
-                  </span>
-                )}
-                <span className="w-20 shrink-0 text-right text-xs text-mist-400" data-chapter={chapter.id}>
-                  {stateText}
-                </span>
-              </button>
-            );
-          })
-        )}
-      </div>
-
-      <div className="panel mt-5 p-4">
-        <div className="mb-2 flex flex-wrap items-center gap-2">
-          <h3 className="text-sm font-semibold">Bookmarks</h3>
-          <button
-            type="button"
-            className="btn !px-3.5 !py-1.5 !text-xs"
-            onClick={onBookmarkCurrent}
-            disabled={!playingId}
-          >
-            Add at current position
-          </button>
+      <section aria-labelledby="chapters-heading" className="rounded-xl bg-ink-900/70 p-2 sm:p-4">
+        <div className="flex items-baseline justify-between gap-3 px-2 pb-3 pt-2">
+          <h2 id="chapters-heading" className="flex items-center gap-2 text-xl font-bold">
+            <Headphones className="h-5 w-5 text-mint-400" aria-hidden />
+            Chapters
+          </h2>
+          <span className="text-xs text-mist-500">
+            {chapters.length > 0
+              ? `${chapters.length} · ${formatLongDuration(minutes)}`
+              : "waiting for the contents page"}
+          </span>
         </div>
-        {bookmarks.length === 0 ? (
-          <p className="text-xs text-mist-400">No bookmarks yet.</p>
+
+        {chapters.length === 0 ? (
+          <p className="px-2 pb-3 text-sm text-mist-400">
+            {failed
+              ? "No chapters were detected."
+              : "Analysing the book — chapters appear as soon as the contents page is read."}
+          </p>
         ) : (
-          <ul className="space-y-1">
-            {bookmarks.map((bm) => {
-              const chapter = chapters.find((c) => c.id === bm.chapter_id);
+          <ol className="space-y-0.5">
+            {chapters.map((chapter: ChapterState) => {
+              const isPlaying = playingId === chapter.id;
+              const stateText = chapterStates[chapter.id] ?? chapterLabel(chapter);
+              const disabled = chapter.status === "processing" || chapter.status === "empty";
+              const entry = progressByChapter.get(chapter.id);
+              const pct =
+                entry?.duration && entry.duration > 0
+                  ? Math.min(100, (100 * entry.position) / entry.duration)
+                  : 0;
               return (
-                <li
-                  key={bm.id}
-                  className="group flex items-center gap-2 rounded-lg px-2 py-1.5 text-sm transition-colors hover:bg-ink-850"
-                >
+                <li key={chapter.id}>
                   <button
                     type="button"
-                    onClick={() => onOpenBookmark(bm)}
-                    className="min-w-0 flex-1 truncate text-left text-mist-100"
+                    onClick={() => onPlay(chapter.id)}
+                    disabled={disabled}
+                    aria-label={`${chapter.title || `Chapter ${chapter.ordinal + 1}`} — ${stateText}`}
+                    className={`group flex w-full items-center gap-3 rounded-md px-2 py-2.5 text-left transition-colors hover:bg-ink-800 disabled:cursor-not-allowed disabled:opacity-50 ${
+                      isPlaying ? "bg-ink-800" : ""
+                    }`}
                   >
-                    {chapter
-                      ? chapter.title || `Chapter ${chapter.ordinal + 1}`
-                      : bm.chapter_id.slice(-6)}
-                    <span className="text-mist-400"> · {formatMs(bm.position_ms)}</span>
-                    {bm.label ? <span className="text-mist-400"> · {bm.label}</span> : null}
-                  </button>
-                  <button
-                    type="button"
-                    aria-label={`Remove bookmark in ${chapter
-                      ? chapter.title || `Chapter ${chapter.ordinal + 1}`
-                      : bm.chapter_id.slice(-6)}`}
-                    onClick={() => onDeleteBookmark(bm.chapter_id)}
-                    className="shrink-0 rounded-full p-1 text-xs text-mist-500 opacity-0 transition-opacity hover:text-rose-400 focus-visible:opacity-100 group-hover:opacity-100"
-                  >
-                    ✕
+                    <span className="relative grid h-9 w-9 shrink-0 place-items-center rounded-md bg-ink-850/80">
+                      {isPlaying ? (
+                        <span className="flex items-end gap-0.5" aria-hidden>
+                          <span className="h-3 w-0.5 animate-pulse rounded bg-mint-400" />
+                          <span className="h-4 w-0.5 animate-pulse rounded bg-mint-400 [animation-delay:150ms]" />
+                          <span className="h-2 w-0.5 animate-pulse rounded bg-mint-400 [animation-delay:300ms]" />
+                        </span>
+                      ) : (
+                        <>
+                          <span className="text-xs tabular-nums text-mist-500 group-hover:opacity-0">
+                            {chapter.ordinal + 1}
+                          </span>
+                          <Play className="absolute h-4 w-4 fill-current text-mist-100 opacity-0 group-hover:opacity-100" aria-hidden />
+                        </>
+                      )}
+                    </span>
+
+                    <span className="min-w-0 flex-1">
+                      <span className="flex items-center gap-2">
+                        <span
+                          className={`truncate text-sm font-semibold ${
+                            isPlaying ? "text-mint-300" : "text-mist-100"
+                          }`}
+                        >
+                          {chapter.title || `Chapter ${chapter.ordinal + 1}`}
+                        </span>
+                        {chapter.audio_stale && (
+                          <span
+                            className="badge badge-gold shrink-0"
+                            title="Voice assignment changed — regenerate this chapter to hear the new voice"
+                          >
+                            stale
+                          </span>
+                        )}
+                      </span>
+                      <span className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-mist-500">
+                        {chapter.word_count > 0 && (
+                          <span>{formatWords(chapter.word_count)}</span>
+                        )}
+                        {chapter.pov_label && <span>{chapter.pov_label}</span>}
+                        <span
+                          className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold ${
+                            STATUS_STYLES[chapter.status] ?? "bg-ink-700 text-mist-300"
+                          }`}
+                        >
+                          {stateText}
+                        </span>
+                      </span>
+                      {pct > 0 && (
+                        <span className="mt-1.5 block h-0.5 w-full overflow-hidden rounded-full bg-ink-700">
+                          <span
+                            className="block h-full rounded-full bg-mint-400"
+                            style={{ width: `${pct}%` }}
+                          />
+                        </span>
+                      )}
+                    </span>
                   </button>
                 </li>
               );
             })}
-          </ul>
+          </ol>
         )}
-      </div>
+      </section>
+
+      {cast.length > 0 && (
+        <details className="group rounded-xl bg-ink-900/70 p-4">
+          <summary className="flex cursor-pointer list-none items-center gap-2 text-sm font-bold text-mist-200">
+            <Users className="h-4 w-4 text-mint-400" aria-hidden />
+            Cast · {cast.length} voices
+            <ChevronDown className="ml-auto h-4 w-4 text-mist-500 transition-transform group-open:rotate-180" aria-hidden />
+          </summary>
+          <div className="mt-3 flex flex-wrap gap-2">
+            {cast.map((member, index) => (
+              <span
+                key={member.character_id ?? `cast-${index}`}
+                className="chip"
+                title={`${member.role || "character"} · voice ${member.voice || "unknown"}${
+                  member.verified_by ? ` · ${member.verified_by}` : ""
+                }`}
+              >
+                <Mic2 className="h-3 w-3 text-mint-400" aria-hidden />
+                {member.name} · {member.voice || "voice"}
+              </span>
+            ))}
+          </div>
+        </details>
+      )}
+
+      <details className="group rounded-xl bg-ink-900/70 p-4">
+        <summary className="flex cursor-pointer list-none items-center gap-2 text-sm font-bold text-mist-200">
+          <Bookmark className="h-4 w-4 text-mint-400" aria-hidden />
+          Bookmarks
+          {visibleBookmarks.length > 0 && (
+            <span className="rounded-full bg-ink-800 px-2 py-0.5 text-[11px] text-mist-300">
+              {visibleBookmarks.length}
+            </span>
+          )}
+          <ChevronDown className="ml-auto h-4 w-4 text-mist-500 transition-transform group-open:rotate-180" aria-hidden />
+        </summary>
+        <div className="mt-3">
+          <button
+            type="button"
+            className="btn-ghost !px-3 !py-1.5 !text-xs"
+            onClick={onBookmarkCurrent}
+            disabled={!playingId}
+          >
+            <Bookmark className="h-3.5 w-3.5" aria-hidden />
+            Add at current position
+          </button>
+          {visibleBookmarks.length === 0 ? (
+            <p className="mt-2 text-xs text-mist-400">No bookmarks yet.</p>
+          ) : (
+            <ul className="mt-2 space-y-0.5">
+              {visibleBookmarks.map((bm) => {
+                const chapter = chapters.find((c) => c.id === bm.chapter_id);
+                const label = chapter
+                  ? chapter.title || `Chapter ${chapter.ordinal + 1}`
+                  : bm.chapter_id.slice(-6);
+                return (
+                  <li
+                    key={bm.id}
+                    className="group/row flex items-center gap-2 rounded-md px-2 py-1.5 text-sm transition-colors hover:bg-ink-850"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onOpenBookmark(bm)}
+                      className="min-w-0 flex-1 truncate text-left text-mist-100"
+                    >
+                      {label}
+                      <span className="text-mist-400"> · {formatMs(bm.position_ms)}</span>
+                      {bm.label ? <span className="text-mist-400"> · {bm.label}</span> : null}
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Remove bookmark in ${label}`}
+                      onClick={() => onDeleteBookmark(bm.chapter_id)}
+                      className="shrink-0 rounded-full p-1 text-mist-500 opacity-0 transition-opacity hover:text-rose-400 focus-visible:opacity-100 group-hover/row:opacity-100"
+                    >
+                      <X className="h-3.5 w-3.5" aria-hidden />
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
+      </details>
     </div>
   );
 }

@@ -14,12 +14,14 @@ from aab_audio import build_master, duration_ms, write_wav
 from aab_llm import attribution
 from aab_llm import context as llm_context
 from aab_llm import registry as llm_registry
-from aab_llm.narration import detect_narration_mode, resolve_narration_speaker
+from aab_llm.narration import (NARRATION_PROMPT_VERSION, ChapterVoice,
+                               analyze_chapter_voice)
 from aab_tts import (model_block, params_block, perf_block, render_key, speakable,
                      speaker_identity, voice_block)
 from aab_tts.qc import QCResult, qc_part, qc_roundtrip
-from aab_core import BudgetExceeded, sha256_hex
+from aab_core import BudgetExceeded, Paused, sha256_hex
 
+from .. import killswitch
 from .common import get_provider
 
 log = logging.getLogger("aab.tts")
@@ -32,7 +34,8 @@ def _cast_client(engine: sa.Engine, settings):
     """The cast route doubles as the narration-attribution route."""
     if (settings.llm_provider or "").strip().lower() in {"none", "off"}:
         return None
-    return llm_registry.client_for(engine, settings, "cast")
+    return llm_registry.client_for(engine, settings, "cast",
+                                   guard=killswitch.guard(engine))
 
 
 def _character_id_for(conn, work_id: str, name: str) -> str | None:
@@ -44,57 +47,248 @@ def _character_id_for(conn, work_id: str, name: str) -> str | None:
     return None
 
 
-def _attribute_narration(engine: sa.Engine, settings, chapter: dict, work: dict, *,
-                         allow_llm: bool = True,
-                         only_unattributed: bool = True) -> None:
-    """Bind this chapter's first-person narration to its speaker, once, at render time.
+def _narration_context_chars(settings, context_tokens: int | None) -> int:
+    """Prompt budget for the chapter voice pass, in characters.
 
-    Third-person and dialogue-only chapters keep the base voice. A model answer is accepted
-    only when it names a cast member and quotes verbatim first-person evidence; otherwise
-    nothing is written and the base voice is used. Re-renders reuse an existing decision.
-
-    This is the deterministic fallback for the chapter attribution pass: it only fills
-    narration the LLM pass left unresolved.
+    The model needs the scene, not a fixed head excerpt. Use the routed context when we
+    have it; cap so a very large model does not receive the whole book by accident.
     """
+    tokens = int(context_tokens or getattr(settings, "attribution_context_tokens", 4096))
+    return min(60000, max(6000, int(tokens * 2.5)))
+
+
+def _previous_pov(conn, chapter: dict, characters: list[dict]) -> str | None:
+    ordinal = int(chapter.get("ordinal") or 0)
+    if ordinal <= 0:
+        return None
+    chapters = db.list_chapters_for_revision(conn, chapter["revision_id"])
+    previous = next((row for row in chapters
+                     if int(row.get("ordinal") or 0) == ordinal - 1), None)
+    if not previous:
+        return None
+    voice = db.get_chapter_narration_voice(conn, previous["id"])
+    if (not voice or voice.get("state") not in {"bound", "manual"}
+            or not voice.get("character_id")):
+        return None
+    return next((row["canonical_name"] for row in characters
+                 if row["id"] == voice["character_id"]), None)
+
+
+def _narration_state(voice) -> str:
+    if voice.bound:
+        return "manual" if voice.verified_by == "manual" else "bound"
+    if voice.mode in {"third_person", "dialogue_only", "mixed", "unclear"}:
+        return voice.mode
+    return "unresolved"
+
+
+def _apply_narration_voice(engine: sa.Engine, settings, chapter: dict, voice, *,
+                           character_id: str | None, content_hash: str,
+                           cast_hash: str, route_stamp: str, shadow: bool) -> dict:
+    """Write (or only describe, in shadow mode) the chapter's narrative voice.
+
+    In shadow mode the proposed assignment is persisted with a ``shadow:`` state so an
+    operator can review the diff, but ``narration_segments`` is untouched and a later
+    auto run does not silently reuse it.
+    """
+    state = _narration_state(voice)
+    transient = voice.verified_by == "error"
+    bound_states = {"bound", "manual"}
     with engine.connect() as conn:
         segments = db.chapter_segments(conn, chapter["id"])
-        if not any(segment["kind"] == "narration" and not segment["character_id"]
-                   for segment in segments):
-            return
-        blocks = db.chapter_blocks(conn, chapter["id"])
-        characters = db.list_characters(conn, work["id"])
-    names = []
-    for row in characters:
-        for name in [row["canonical_name"], *(row.get("aliases") or [])]:
-            if name and name not in names:
-                names.append(name)
-    if not names:
-        return
-    text = "\n\n".join(block["text"] for block in blocks
-                       if block["kind"] in (None, "narration"))
-    if not text.strip():
-        return
+    proposed = {}
+    bind = 0
+    base = 0
+    for segment in segments:
+        if segment["kind"] != "narration":
+            continue
+        if segment.get("attribution_source") == "manual":
+            proposed[segment["id"]] = segment.get("character_id")
+            continue
+        if state in bound_states and character_id:
+            proposed[segment["id"]] = character_id
+            bind += 1
+        elif state in {"third_person", "dialogue_only"}:
+            proposed[segment["id"]] = None
+            base += 1
+        else:
+            proposed[segment["id"]] = segment.get("character_id")
 
-    mode = detect_narration_mode(text, None)
-    if mode.narration in {"third_person", "dialogue_only"}:
-        return
-    client = _cast_client(engine, settings) if allow_llm else None
-    speaker = resolve_narration_speaker(
-        text, names, client, pov_label=chapter.get("pov_label"))
-    if speaker.character_name:
+    decision = {
+        "chapter_id": chapter["id"],
+        "mode": voice.mode,
+        "state": state,
+        "character_id": character_id if state in bound_states else None,
+        "character_name": voice.character_name,
+        "confidence": float(voice.confidence or 0.0),
+        "evidence": list(voice.evidence or []),
+        "verified_by": voice.verified_by,
+        "would_bind": bind,
+        "would_base": base,
+        "proposed": proposed,
+    }
+    if shadow:
+        log.info(
+            "narration shadow %s: mode=%s pov=%s state=%s confidence=%.2f "
+            "would_bind=%d would_base=%d",
+            chapter["id"], voice.mode, voice.character_name or "-", state,
+            float(voice.confidence or 0.0), bind, base)
         with engine.begin() as conn:
-            character_id = _character_id_for(conn, work["id"], speaker.character_name)
-            if character_id:
-                db.assign_narration_speaker(conn, chapter["id"], character_id,
-                                            source="heuristic",
-                                            only_unattributed=only_unattributed)
-                log.info("narration %s: first-person voice %s (%s)", chapter["id"],
-                         speaker.character_name, speaker.verified_by)
-                return
-    if (mode.narration == "first_person"
-            and getattr(settings, "llm_verify_cast", "auto") == "required"):
+            if not transient:
+                db.save_chapter_narration_voice(
+                    conn, chapter["id"], content_hash=content_hash, cast_hash=cast_hash,
+                    prompt_version=NARRATION_PROMPT_VERSION, route_stamp=route_stamp,
+                    mode=voice.mode,
+                    character_id=character_id if state in bound_states else None,
+                    confidence=float(voice.confidence or 0.0),
+                    evidence=json.dumps(list(voice.evidence or [])),
+                    state=f"shadow:{state}", error=state)
+        return decision
+
+    with engine.begin() as conn:
+        if state in bound_states and character_id:
+            db.assign_narration_speaker(
+                conn, chapter["id"], character_id,
+                source="chapter_override" if state == "manual" else "chapter_pov",
+                only_unattributed=False, preserve_manual=True)
+        elif state in {"third_person", "dialogue_only"}:
+            db.assign_narration_speaker(
+                conn, chapter["id"], None, source="chapter_voice",
+                only_unattributed=False, preserve_manual=True)
+        if not transient:
+            db.save_chapter_narration_voice(
+                conn, chapter["id"], content_hash=content_hash, cast_hash=cast_hash,
+                prompt_version=NARRATION_PROMPT_VERSION, route_stamp=route_stamp,
+                mode=voice.mode,
+                character_id=character_id if state in bound_states else None,
+                confidence=float(voice.confidence or 0.0),
+                evidence=json.dumps(list(voice.evidence or [])),
+                state=state,
+                error=None if state in {"bound", "manual", "third_person",
+                                        "dialogue_only"} else state)
+    log.info("narration %s: mode=%s voice=%s state=%s (%s)", chapter["id"],
+             voice.mode, voice.character_name or "-", state, voice.verified_by)
+    return decision
+
+
+def _attribute_narration(engine: sa.Engine, settings, chapter: dict, work: dict, *,
+                         allow_llm: bool = True,
+                         client=None, context_tokens: int | None = None,
+                         route_stamp: str = "",
+                         force_shadow: bool = False) -> dict | None:
+    """Resolve one chapter's narrative voice from context, then bind its prose.
+
+    ``kind='narration'`` is structural: it means non-quoted prose, not "the narrator".
+    In a first-person chapter that prose is the POV character's voice and inner monologue.
+    The decision is cached per chapter so a cached dialogue pass cannot hide it and a
+    re-render does not pay for the model again. ``shadow`` computes and logs the proposal
+    without touching ``narration_segments``.
+    """
+    mode = "shadow" if force_shadow else getattr(settings, "llm_pov_attribution", "auto")
+    if mode == "off":
+        return None
+
+    with engine.connect() as conn:
+        segments = db.chapter_segments(conn, chapter["id"])
+        narration = [segment for segment in segments if segment["kind"] == "narration"]
+        if not narration:
+            return None
+        characters = db.list_characters(conn, work["id"])
+        if not characters:
+            return None
+        content_hash = db.chapter_content_hash(conn, chapter["id"])
+        cast_hash = db.cast_hash(characters)
+        cached = db.get_chapter_narration_voice(conn, chapter["id"])
+        override = db.get_narration_override(
+            conn, work["id"], int(chapter.get("ordinal") or 0))
+        previous_pov = _previous_pov(conn, chapter, characters)
+
+    # 1. An operator override wins over both the cache and the model.
+    if override:
+        character_id = override["character_id"]
+        name = next((row["canonical_name"] for row in characters
+                     if row["id"] == character_id), None)
+        voice = ChapterVoice("first_person", name, 1.0, ["operator override"], "manual")
+        return _apply_narration_voice(
+            engine, settings, chapter, voice, character_id=character_id,
+            content_hash=content_hash, cast_hash=cast_hash, route_stamp=route_stamp,
+            shadow=mode == "shadow")
+
+    # 2. Reuse a decision computed for the same content, cast and route. Shadow rows are
+    # reviewable but are never reused by auto mode; an operator override row is never
+    # reused after the override itself is cleared.
+    cached_state = str(cached.get("state") or "") if cached else ""
+    is_shadow_row = cached_state.startswith("shadow:")
+    if (cached and cached["content_hash"] == content_hash
+            and cached["cast_hash"] == cast_hash
+            and cached["prompt_version"] == NARRATION_PROMPT_VERSION
+            and cached["route_stamp"] == route_stamp
+            and cached_state not in {"manual", "shadow:manual",
+                                     "unresolved", "unclear",
+                                     "shadow:unresolved", "shadow:unclear"}
+            and is_shadow_row == (mode == "shadow")):
+        voice = ChapterVoice(
+            cached.get("mode") or "unclear",
+            next((row["canonical_name"] for row in characters
+                  if row["id"] == cached.get("character_id")), None),
+            float(cached.get("confidence") or 0.0),
+            json.loads(cached.get("evidence") or "[]"),
+            "cached")
+        return _apply_narration_voice(
+            engine, settings, chapter, voice, character_id=cached.get("character_id"),
+            content_hash=content_hash, cast_hash=cast_hash, route_stamp=route_stamp,
+            shadow=mode == "shadow")
+
+    # 3. A chapter whose prose is already consistently bound to one voice by the
+    # chapter-level pass needs no new call. Assignments that carry an operator's manual
+    # decision or an old override are deliberately recomputed.
+    bound_ids = {segment.get("character_id") for segment in narration}
+    if (all(segment.get("character_id") for segment in narration)
+            and len(bound_ids) == 1
+            and all(segment.get("attribution_source") == "chapter_pov"
+                    for segment in narration)):
+        character_id = narration[0]["character_id"]
+        name = next((row["canonical_name"] for row in characters
+                     if row["id"] == character_id), None)
+        voice = ChapterVoice("first_person", name, 1.0, ["existing assignment"],
+                             "existing")
+        return _apply_narration_voice(
+            engine, settings, chapter, voice, character_id=character_id,
+            content_hash=content_hash, cast_hash=cast_hash, route_stamp=route_stamp,
+            shadow=mode == "shadow")
+
+    # 4. Resolve from the chapter's own context.
+    if allow_llm and client is None:
+        try:
+            client = _cast_client(engine, settings)
+        except Exception as exc:  # pragma: no cover - defensive
+            log.info("narration %s: no client (%s)", chapter["id"], exc)
+            client = None
+    lines = [{"kind": segment["kind"], "text": segment["text"]}
+             for segment in segments if segment["kind"] in {"narration", "dialogue"}]
+    voice = analyze_chapter_voice(
+        lines, characters, client,
+        pov_label=chapter.get("pov_label"), previous_pov=previous_pov,
+        context_chars=_narration_context_chars(settings, context_tokens))
+
+    character_id = None
+    if voice.character_name:
+        with engine.connect() as conn:
+            character_id = _character_id_for(conn, work["id"], voice.character_name)
+    decision = _apply_narration_voice(
+        engine, settings, chapter, voice, character_id=character_id,
+        content_hash=content_hash, cast_hash=cast_hash, route_stamp=route_stamp,
+        shadow=mode == "shadow")
+
+    if mode == "required" and voice.verified_by == "error":
         raise RuntimeError(
-            "narration speaker detection failed; AAB_LLM_VERIFY_CAST=required")
+            f"narration voice check failed for chapter {chapter['id']}; "
+            "AAB_LLM_POV_ATTRIBUTION=required")
+    if mode == "required" and voice.mode == "first_person" and not voice.bound:
+        raise RuntimeError(
+            f"narration voice unresolved for chapter {chapter['id']}; "
+            "AAB_LLM_POV_ATTRIBUTION=required")
+    return decision
 
 
 def _attribution_route(engine: sa.Engine, settings) -> tuple[str, dict | None]:
@@ -161,13 +355,18 @@ def _attribute_chapter(engine: sa.Engine, settings, chapter: dict, work: dict) -
             and cached["prompt_version"] == attribution.PROMPT_VERSION
             and cached["route_stamp"] == stamp):
         log.info("attribution %s: cached", chapter["id"])
+        # A cached dialogue pass must never suppress the narrative-voice decision: the
+        # two caches are separate, and old rows predate the voice layer entirely.
+        _attribute_narration(engine, settings, chapter, work, allow_llm=True,
+                             route_stamp=stamp)
         return
 
     if primary is None:
         if mode == "required":
             raise RuntimeError("chapter attribution required but no attribution route")
         log.warning("attribution %s: no route; using deterministic fallback", chapter["id"])
-        _attribute_narration(engine, settings, chapter, work, allow_llm=False)
+        _attribute_narration(engine, settings, chapter, work, allow_llm=False,
+                             route_stamp=stamp)
         return
 
     # Operator corrections are immutable, including ones saved before this feature.
@@ -175,16 +374,20 @@ def _attribute_chapter(engine: sa.Engine, settings, chapter: dict, work: dict) -
                  if row.get("attribution_source") == "manual"
                  or (row["kind"] == "dialogue" and row["text_hash"] in corrections)}
 
-    routed = llm_registry.open_task(engine, settings, "attribution")
+    routed = llm_registry.open_task(engine, settings, "attribution",
+                                    guard=killswitch.guard(engine))
     if routed is None:
         if mode == "required":
             raise RuntimeError("chapter attribution required but the route is unavailable")
         log.warning("attribution %s: route unavailable; using fallback", chapter["id"])
-        _attribute_narration(engine, settings, chapter, work, allow_llm=True)
+        _attribute_narration(engine, settings, chapter, work, allow_llm=True,
+                             route_stamp=stamp)
         return
 
+    killswitch.ensure_allowed(engine)
     context_tokens, context_source = llm_context.resolve_context_window(
-        routed.row, routed.client.provider, settings, routed.model)
+        routed.row, routed.client.provider, settings, routed.model,
+        guard=killswitch.guard(engine))
     output_tokens = int(routed.row.get("max_tokens") or 1200)
     log.info("attribution %s: context %d tokens (%s)", chapter["id"],
              context_tokens, context_source)
@@ -196,6 +399,8 @@ def _attribute_chapter(engine: sa.Engine, settings, chapter: dict, work: dict) -
             characters=characters,
             max_calls=int(getattr(settings, "attribution_max_windows", 40)),
             protected=protected)
+    except Paused:
+        raise
     except Exception as exc:  # pragma: no cover - defensive: never strand a render
         log.warning("attribution %s failed: %s", chapter["id"], exc)
         with engine.begin() as conn:
@@ -207,7 +412,9 @@ def _attribute_chapter(engine: sa.Engine, settings, chapter: dict, work: dict) -
                 error=str(exc)[:400])
         if mode == "required":
             raise
-        _attribute_narration(engine, settings, chapter, work, allow_llm=True)
+        _attribute_narration(engine, settings, chapter, work, allow_llm=True,
+                             client=routed.client, context_tokens=context_tokens,
+                             route_stamp=stamp)
         return
 
     with engine.begin() as conn:
@@ -223,11 +430,16 @@ def _attribute_chapter(engine: sa.Engine, settings, chapter: dict, work: dict) -
     if outcome.status == "failed" and mode == "required":
         raise RuntimeError(f"chapter attribution failed: {outcome.error}")
 
-    # Narration the pass could not confidently assign still gets the first-person rule.
-    _attribute_narration(engine, settings, chapter, work, allow_llm=True)
+    # Resolve the chapter's narrative voice from context, then bind all non-dialogue
+    # prose to it. This is authoritative over the per-line pass: a first-person chapter
+    # must not leave most of its interior monologue on the base narrator.
+    _attribute_narration(engine, settings, chapter, work, allow_llm=True,
+                         client=routed.client, context_tokens=context_tokens,
+                         route_stamp=stamp)
 
 
 def handle(engine: sa.Engine, job: dict, settings) -> None:
+    killswitch.ensure_allowed(engine)
     provider = get_provider(settings, engine)
     render_set_id = job["target_id"]
 
@@ -333,6 +545,7 @@ def handle(engine: sa.Engine, job: dict, settings) -> None:
 
     done = len(existing)
     for batch in _batches(to_render):
+        killswitch.ensure_allowed(engine)
         _render_batch(engine, job, settings, provider, render_set, chapter, work, batch)
         done += len(batch)
         with engine.begin() as conn:

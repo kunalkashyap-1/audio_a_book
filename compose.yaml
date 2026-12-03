@@ -18,6 +18,8 @@ x-aab-env: &aab-env
   # Optional master key for LLM API keys stored in the database. When empty a 0600 key file
   # is generated under /data and shared by the api and worker containers.
   AAB_SECRETS_KEY: ${AAB_SECRETS_KEY:-}
+  # Prometheus scrape credential shared by the API and worker metrics endpoints.
+  AAB_METRICS_TOKEN: ${AAB_METRICS_TOKEN:-}
   AAB_PUBLIC_BASE_URL: ${AAB_PUBLIC_BASE_URL:-http://localhost:3000}
 
   # Local LLM. The worker uses host networking, so 127.0.0.1 is the host's Ollama.
@@ -48,6 +50,7 @@ x-aab-env: &aab-env
   AAB_LLM_VERIFY_CAST: ${AAB_LLM_VERIFY_CAST:-auto}
   AAB_CAST_VERIFY_LIMIT: ${AAB_CAST_VERIFY_LIMIT:-24}
   AAB_CAST_CONTEXT_SNIPPETS: ${AAB_CAST_CONTEXT_SNIPPETS:-2}
+  AAB_LLM_POV_ATTRIBUTION: ${AAB_LLM_POV_ATTRIBUTION:-auto}
   AAB_PERSONA_VOICES: ${AAB_PERSONA_VOICES:-on}
 
   # API security policy.
@@ -115,7 +118,7 @@ services:
         condition: service_healthy
     # The Prometheus metrics endpoint doubles as the worker healthcheck.
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9100/metrics"]
+      test: ["CMD-SHELL", "curl -fsS -H \"Authorization: Bearer ${AAB_METRICS_TOKEN:-}\" http://127.0.0.1:9100/metrics"]
       interval: 15s
       timeout: 3s
       retries: 10
@@ -173,8 +176,11 @@ services:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.path=/prometheus
       - --web.enable-lifecycle
+      - --enable-feature=expansion
+    environment:
+      AAB_METRICS_TOKEN: ${AAB_METRICS_TOKEN:-}
     ports:
-      - "${AAB_PROMETHEUS_PORT:-9090}:9090"
+      - "127.0.0.1:${AAB_PROMETHEUS_PORT:-9090}:9090"
     volumes:
       - ./infra/monitoring/prometheus:/etc/prometheus:ro
       - prometheus-data:/prometheus
@@ -187,7 +193,7 @@ services:
       - --config.file=/etc/alertmanager/alertmanager.yml
       - --storage.path=/data
     ports:
-      - "${AAB_ALERTMANAGER_PORT:-9093}:9093"
+      - "127.0.0.1:${AAB_ALERTMANAGER_PORT:-9093}:9093"
     volumes:
       - ./infra/monitoring/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
       - alertmanager-data:/data
@@ -204,7 +210,7 @@ services:
       GF_SECURITY_ADMIN_PASSWORD: ${AAB_GRAFANA_ADMIN_PASSWORD:-admin}
       GF_ANALYTICS_REPORTING_ENABLED: "false"
     ports:
-      - "${AAB_GRAFANA_PORT:-3001}:3000"
+      - "127.0.0.1:${AAB_GRAFANA_PORT:-3001}:3000"
     volumes:
       - ./infra/monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
       - ./infra/monitoring/grafana/dashboards:/etc/grafana/dashboards:ro

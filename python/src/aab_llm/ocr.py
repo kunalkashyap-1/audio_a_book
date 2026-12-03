@@ -29,6 +29,22 @@ log = logging.getLogger("aab.llm.ocr")
 OCR_PROMPT = ("Extract the visible text of this page as-is, one line per line. "
               "Preserve chapter headings and paragraph breaks. No commentary.")
 
+# Tesseract uses ISO 639-2/3 traineddata names, not the BCP-47 base codes the app stores.
+_TESSERACT_LANGS = {
+    "en": "eng", "es": "spa", "fr": "fra", "de": "deu", "it": "ita", "pt": "por",
+    "hi": "hin", "ja": "jpn", "zh": "chi_sim", "ru": "rus", "ar": "ara", "nl": "nld",
+    "pl": "pol", "tr": "tur", "uk": "ukr", "el": "ell", "he": "heb", "ko": "kor",
+    "th": "tha", "vi": "vie", "sv": "swe", "da": "dan", "fi": "fin", "no": "nor",
+    "cs": "ces", "ro": "ron", "hu": "hun", "id": "ind",
+}
+
+
+def ocr_prompt(language: str | None) -> str:
+    if not language or language == "en":
+        return OCR_PROMPT
+    return (OCR_PROMPT + f" The page is written in '{language}'; keep accents, "
+            "diacritics and non-Latin scripts exactly as printed.")
+
 
 class OcrError(Exception):
     """Raised when the PDF cannot be rendered or OCR-ed."""
@@ -99,15 +115,16 @@ def ocr_workers(settings: Settings) -> int:
 class OllamaOcrProvider:
     """Vision OCR via the local Ollama omni model (`OllamaProvider.chat` with images)."""
 
-    def __init__(self, provider, *, dpi: int = 300):
+    def __init__(self, provider, *, dpi: int = 300, language: str | None = None):
         self._provider = provider
         self._dpi = dpi
+        self._prompt = ocr_prompt(language)
 
     def ocr_page(self, pdf_path: str, page_number: int) -> str:
         with tempfile.TemporaryDirectory(prefix="aab_ocr_") as tmp:
             image = render_page(pdf_path, page_number, Path(tmp), dpi=self._dpi)
             image_b64 = base64.b64encode(image.read_bytes()).decode()
-            messages = [{"role": "user", "content": OCR_PROMPT,
+            messages = [{"role": "user", "content": self._prompt,
                          "images": [image_b64]}]
             return self._provider.chat(messages, timeout=self._provider.timeout).strip()
 
@@ -115,15 +132,26 @@ class OllamaOcrProvider:
 class TesseractOcrProvider:
     """Offline OCR (tesseract): ~0.5–1 s/page, the fast default for scanned books."""
 
-    def __init__(self, *, dpi: int = 300):
+    def __init__(self, *, dpi: int = 300, language: str | None = None):
         self._dpi = dpi
+        base = (language or "en").strip().lower().replace("_", "-").split("-", 1)[0]
+        self._language = _TESSERACT_LANGS.get(base, "eng")
 
     def ocr_page(self, pdf_path: str, page_number: int) -> str:
         tesseract = _need("tesseract", "tesseract")
         with tempfile.TemporaryDirectory(prefix="aab_ocr_") as tmp:
             image = render_page(pdf_path, page_number, Path(tmp), dpi=self._dpi)
-            proc = subprocess.run([tesseract, str(image), "stdout"],
-                                  check=True, capture_output=True, timeout=600)
+            command = [tesseract, str(image), "stdout", "-l", self._language]
+            proc = subprocess.run(command, capture_output=True, timeout=600)
+            if proc.returncode != 0 and self._language != "eng":
+                # Missing traineddata for the book language: English still gets text out.
+                log.warning("tesseract has no '%s' data; falling back to eng",
+                            self._language)
+                proc = subprocess.run([tesseract, str(image), "stdout", "-l", "eng"],
+                                      capture_output=True, timeout=600)
+            if proc.returncode != 0:
+                raise OcrError(proc.stderr.decode("utf-8", "replace").strip()[:300]
+                               or "tesseract failed")
             return proc.stdout.decode("utf-8", errors="replace").strip()
 
 
@@ -134,25 +162,28 @@ class ChatOcrProvider:
     same OCR code works for Ollama's ``images`` field and OpenAI's ``image_url`` blocks.
     """
 
-    def __init__(self, client, *, dpi: int = 300):
+    def __init__(self, client, *, dpi: int = 300, language: str | None = None):
         self._client = client
         self._dpi = dpi
+        self._prompt = ocr_prompt(language)
 
     def ocr_page(self, pdf_path: str, page_number: int) -> str:
         with tempfile.TemporaryDirectory(prefix="aab_ocr_") as tmp:
             image = render_page(pdf_path, page_number, Path(tmp), dpi=self._dpi)
             image_b64 = base64.b64encode(image.read_bytes()).decode()
-            messages = self._client.provider.image_messages(OCR_PROMPT, image_b64)
+            messages = self._client.provider.image_messages(self._prompt, image_b64)
             timeout = getattr(self._client.provider, "timeout", None)
             return self._client.chat(messages, timeout=timeout).strip()
 
 
-def ocr_provider_from_settings(settings: Settings, client=None) -> OcrProvider | None:
+def ocr_provider_from_settings(settings: Settings, client=None,
+                               *, language: str | None = None) -> OcrProvider | None:
     """``auto``: tesseract (fast) first, then the vision model (slow, highest quality).
 
     ``client`` is the ``vision`` route resolved by the provider registry. When it is
     supplied, scanned pages are read by that route; otherwise the legacy env-configured
-    provider is used.
+    provider is used. ``language`` selects the tesseract traineddata and the OCR prompt,
+    so a Spanish scan is not read with English letter heuristics.
     """
     mode = (settings.ocr_provider or "auto").strip().lower()
     if mode in ("none", "off"):
@@ -160,17 +191,20 @@ def ocr_provider_from_settings(settings: Settings, client=None) -> OcrProvider |
     dpi = int(getattr(settings, "ocr_dpi", 300) or 300)
     if mode == "ollama":
         if client is not None:
-            return ChatOcrProvider(client, dpi=dpi)
+            return ChatOcrProvider(client, dpi=dpi, language=language)
         provider = provider_from_settings(settings)
-        return OllamaOcrProvider(provider, dpi=dpi) if provider is not None else None
+        return (OllamaOcrProvider(provider, dpi=dpi, language=language)
+                if provider is not None else None)
     if mode == "tesseract":
-        return TesseractOcrProvider(dpi=dpi) if shutil.which("tesseract") else None
+        return (TesseractOcrProvider(dpi=dpi, language=language)
+                if shutil.which("tesseract") else None)
     if shutil.which("tesseract"):
-        return TesseractOcrProvider(dpi=dpi)
+        return TesseractOcrProvider(dpi=dpi, language=language)
     if client is not None:
-        return ChatOcrProvider(client, dpi=dpi)
+        return ChatOcrProvider(client, dpi=dpi, language=language)
     provider = provider_from_settings(settings)
-    return OllamaOcrProvider(provider, dpi=dpi) if provider is not None else None
+    return (OllamaOcrProvider(provider, dpi=dpi, language=language)
+            if provider is not None else None)
 
 
 # ---------------------------------------------------------------- driver
@@ -179,9 +213,10 @@ def ocr_provider_from_settings(settings: Settings, client=None) -> OcrProvider |
 def ocr_pages(pdf_path: str, settings: Settings,
               start: int = 1, end: int | None = None,
               ocr_provider: OcrProvider | None = None,
-              *, workers: int | None = None) -> list[OcrPage]:
+              *, workers: int | None = None,
+              language: str | None = None) -> list[OcrPage]:
     """OCR pages [start, end] of the PDF; returns one OcrPage per page, in order."""
-    provider = ocr_provider or ocr_provider_from_settings(settings)
+    provider = ocr_provider or ocr_provider_from_settings(settings, language=language)
     if provider is None:
         raise OcrError("no OCR provider available "
                        "(AAB_OCR_PROVIDER=none or Ollama/tesseract missing)")

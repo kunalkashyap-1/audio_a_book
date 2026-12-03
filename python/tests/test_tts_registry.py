@@ -6,9 +6,10 @@ import pytest
 from fastapi.testclient import TestClient
 
 import aab_db as db
-from aab_providers import ProviderUnavailable, build_provider
+from aab_providers import ProviderUnavailable, TTSLine, Voice, build_provider
 from aab_providers.device import (CPU_PROVIDER, normalize_device, ort_providers_for,
                                   resolve_device)
+from aab_providers.kokoro import KokoroProvider, _voice_for_language
 from aab_providers.supertonic3 import Supertonic3Provider
 from aab_tts import registry as tts_registry
 from services.api.app import create_app
@@ -279,3 +280,24 @@ def test_supertonic_synthesize_accepts_numpy_array_duration():
     assert len(parts) == 1
     assert parts[0].sample_rate == 44100
     assert parts[0].duration_ms == 100  # reported duration, not float(array) crash
+
+
+# ---------------------------------------------------------------- language coverage
+
+
+def test_kokoro_picks_a_voice_that_speaks_the_line_language():
+    bank = ["af_heart", "ef_dora", "hf_alpha"]
+    assert _voice_for_language("af_heart", "en", bank) == "af_heart"
+    assert _voice_for_language("af_heart", "es", bank) == "ef_dora"
+    assert _voice_for_language("af_heart", "hi", bank) == "hf_alpha"
+    # Unknown metadata (custom voice) is kept rather than swapped.
+    assert _voice_for_language("custom", "es", ["custom"]) == "custom"
+
+
+def test_kokoro_refuses_unsupported_languages_instead_of_speaking_them_in_english():
+    provider = object.__new__(KokoroProvider)  # skip model loading for this check
+    with pytest.raises(ProviderUnavailable, match="kokoro cannot narrate ru"):
+        provider.synthesize(
+            [TTSLine(line_id="l1", text="Это русский текст.", lang="ru")],
+            Voice(preset_id="af_heart"),
+        )

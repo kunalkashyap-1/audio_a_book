@@ -100,6 +100,18 @@ class BudgetExceeded(AabError):
     status = 403
 
 
+class Paused(AabError):
+    """An operator kill switch is engaged: no provider calls may start.
+
+    Raised by the worker guard immediately before a TTS/LLM call. Jobs requeue instead of
+    failing, so ``cache_only`` pauses the queue without losing work.
+    """
+
+    code = "paused"
+    status = 503
+    retryable = True
+
+
 # ---------------------------------------------------------------- settings
 
 _RATE_LIMIT_RE = re.compile(r"^(\d+)/(\d+)$")
@@ -167,6 +179,9 @@ class Settings:
     rate_limit_generate: tuple[int, int] = (4, 60)       # render requests
     rate_limit_auth: tuple[int, int] = (10, 60)          # login/register/refresh
     worker_metrics_port: int = 9100
+    # Shared secret for Prometheus scrapes (API and worker). Empty leaves metrics open on
+    # an instance with no other credentials; production deployments should set it.
+    metrics_token: str = ""                   # AAB_METRICS_TOKEN
     # Account security: password policy + login lockout.
     min_password_length: int = 12
     login_max_attempts: int = 5
@@ -203,6 +218,11 @@ class Settings:
     # render time. auto uses the LLM when a route is available and falls back to the
     # deterministic rules; required fails the render; off keeps rules only.
     llm_attribution: str = "auto"             # AAB_LLM_ATTRIBUTION: auto | required | off
+    # Chapter-level narrative voice: who reads the non-dialogue prose. In a first-person
+    # chapter that is the POV character, not the base narrator. auto applies the decision;
+    # shadow computes and logs it without writing (for review); required fails the render;
+    # off keeps the base voice.
+    llm_pov_attribution: str = "auto"         # AAB_LLM_POV_ATTRIBUTION: auto | shadow | required | off
     # Last-resort input budget when a provider declares no context window and the model
     # registry has no hint. Kept conservative so an unknown local model is not overfilled.
     attribution_context_tokens: int = 4096    # AAB_ATTRIBUTION_CONTEXT_TOKENS
@@ -244,6 +264,7 @@ class Settings:
             rate_limit_auth=_parse_rate_limit(
                 os.environ.get("AAB_RATE_LIMIT_AUTH"), (10, 60)),
             worker_metrics_port=_int_env("AAB_WORKER_METRICS_PORT", 9100),
+            metrics_token=os.environ.get("AAB_METRICS_TOKEN", ""),
             min_password_length=_int_env("AAB_MIN_PASSWORD_LENGTH", 12),
             login_max_attempts=_int_env("AAB_LOGIN_MAX_ATTEMPTS", 5),
             login_lockout_seconds=_float_env("AAB_LOGIN_LOCKOUT_SECONDS", 900.0),
@@ -274,6 +295,8 @@ class Settings:
             not in {"0", "false", "no", "off"},
             llm_attribution=_choice_env("AAB_LLM_ATTRIBUTION", "auto",
                                         ("auto", "required", "off")),
+            llm_pov_attribution=_choice_env("AAB_LLM_POV_ATTRIBUTION", "auto",
+                                            ("auto", "shadow", "required", "off")),
             attribution_context_tokens=_int_env("AAB_ATTRIBUTION_CONTEXT_TOKENS", 4096),
             attribution_max_windows=_int_env("AAB_ATTRIBUTION_MAX_WINDOWS", 40),
         )

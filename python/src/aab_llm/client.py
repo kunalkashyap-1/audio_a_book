@@ -15,8 +15,10 @@ log = logging.getLogger("aab.llm.client")
 class ChatClient:
     """Wraps a provider; `chat_json` retries transient failures and validates JSON."""
 
-    def __init__(self, provider: LLMProvider):
+    def __init__(self, provider: LLMProvider, guard=None):
         self.provider = provider
+        # Called before every provider request (the worker's kill-switch guard).
+        self._guard = guard
 
     @classmethod
     def from_settings(cls, settings):
@@ -43,6 +45,8 @@ class ChatClient:
     def chat(self, messages: list[dict] | str, timeout: float | None = None,
              options: dict | None = None) -> str:
         assert self.provider is not None, "ChatClient requires an available provider"
+        if self._guard is not None:
+            self._guard()
         return self.provider.chat(self._as_messages(messages), timeout=timeout,
                                   options=options)
 

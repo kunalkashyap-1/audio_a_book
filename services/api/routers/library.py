@@ -4,13 +4,21 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Request
 
-from services.api.dependencies import get_engine, require_user
+from aab_core import NotFound
+from services.api.dependencies import can_view, get_engine, require_user
 from services.api.schemas.library import (BookProgress, BookmarkCreate, BookmarkList,
-                                          BookmarkOut, LibraryEntry, LibraryPage,
-                                          ProgressState, ProgressUpdate)
+                                          BookmarkOut, HiddenBookPage, LibraryEntry,
+                                          LibraryPage, ProgressState, ProgressUpdate)
+from services.api.services import books as books_service
 from services.api.services import library as library_service
 
 router = APIRouter(tags=["library"])
+
+
+def _require_visible(engine, work_id: str, caller) -> None:
+    work = books_service.get_work(engine, work_id)
+    if not can_view(work, caller):
+        raise NotFound("book not found")
 
 
 @router.get("", response_model=LibraryPage, include_in_schema=False)
@@ -35,6 +43,32 @@ def remove_from_library(request: Request, work_id: str,
                         engine=Depends(get_engine)):
     library_service.remove_from_library(engine, caller.user_id, work_id)
     return None
+
+
+@router.post("/works/{work_id}/hide", status_code=204)
+def hide_book(request: Request, work_id: str,
+              caller=Depends(require_user),
+              engine=Depends(get_engine)):
+    """Remove a book from this user's home and shelf without deleting the work."""
+    _require_visible(engine, work_id, caller)
+    library_service.hide_book(engine, caller.user_id, work_id)
+    return None
+
+
+@router.delete("/works/{work_id}/hide", status_code=204)
+def unhide_book(request: Request, work_id: str,
+                caller=Depends(require_user),
+                engine=Depends(get_engine)):
+    _require_visible(engine, work_id, caller)
+    library_service.unhide_book(engine, caller.user_id, work_id)
+    return None
+
+
+@router.get("/hidden", response_model=HiddenBookPage)
+def list_hidden(request: Request, caller=Depends(require_user),
+                engine=Depends(get_engine)) -> dict:
+    rows = library_service.list_hidden(engine, caller.user_id)
+    return {"items": rows, "total": len(rows)}
 
 
 @router.put("/progress/{chapter_id}", response_model=ProgressState)

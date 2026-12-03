@@ -10,7 +10,7 @@ from typing import Callable
 import sqlalchemy as sa
 
 import aab_metrics
-from aab_core import AabError, Settings, utcnow
+from aab_core import AabError, Paused, Settings, utcnow
 from aab_db import (claim_job, fail_job, finish_job, get_job, renew_job,
                     requeue_job, requeue_stale)
 from aab_providers import ProviderError
@@ -24,6 +24,9 @@ Handler = Callable[[sa.Engine, dict, Settings], None]
 # ``check_cancelled()`` between chapters and the job is requeued instead of being failed.
 _LEASE_SECONDS = 60
 _STOP = threading.Event()
+# Set when a handler hits an engaged kill switch; ``drain`` stops instead of re-claiming
+# the same paused job forever.
+_PAUSED = False
 
 
 class JobCancelled(Exception):
@@ -88,6 +91,12 @@ def run_once(engine: sa.Engine, worker_id: str, handlers: dict[str, Handler],
         with engine.begin() as conn:
             requeue_job(conn, job["id"], reason="worker shutdown")
         log.info("requeue %s %s (shutdown)", job["kind"], job["id"])
+    except Paused as exc:
+        global _PAUSED
+        _PAUSED = True
+        with engine.begin() as conn:
+            requeue_job(conn, job["id"], reason=f"provider paused: {exc}")
+        log.info("requeue %s %s (paused: %s)", job["kind"], job["id"], exc)
     except (AabError, ProviderError) as exc:
         code = getattr(exc, "code", "unknown")
         retryable = getattr(exc, "retryable", False)
@@ -113,9 +122,16 @@ def run_once(engine: sa.Engine, worker_id: str, handlers: dict[str, Handler],
 def drain(engine: sa.Engine, worker_id: str, handlers: dict[str, Handler],
           settings: Settings) -> int:
     """Run until the queue is empty. Used by tests and the ``--once`` CLI mode."""
+    global _PAUSED
     count = 0
-    while run_once(engine, worker_id, handlers, settings):
+    while True:
+        _PAUSED = False
+        if not run_once(engine, worker_id, handlers, settings):
+            break
         count += 1
+        if _PAUSED:
+            # The kill switch is engaged; leave the rest of the queue for later.
+            break
         if count > 10_000:
             raise RuntimeError("drain loop did not terminate")
     return count

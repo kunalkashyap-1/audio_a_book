@@ -14,13 +14,14 @@ works and `PATCH /works/{id}` limited to `shareable`/`status`; `GET/PUT/DELETE /
 read-only `GET /providers`. Running jobs cannot be cancelled (workers have no cooperative
 cancellation), and retries reset attempts so an operator can re-drive a terminal job. Every
 mutation writes an `admin_audit` row (actor, before, after, reason) in the same transaction;
-the web UI requires a typed reason for each one. The Next.js admin screen has five tabs —
-Overview, Jobs, Books, Flags and Providers.
+the web UI requires a typed reason for each one. Budgets (`GET/PUT/DELETE /budgets`) and the
+three-mode kill switch (`GET/PUT /kill-switch`) are live and audited; the Next.js admin screen
+has tabs for Overview, Jobs, Books, Spend, Flags, Providers, Language models and Speech
+synthesis.
 
-**Still deferred.** Full audit browsing, budgets/spend controls, provider routing, cast
-approval and content editing. The detailed target design below — including roles beyond
-`user`/`admin`, cost dashboards and `ops.audit_log` schema-level write protection — becomes
-current with the first paid provider.
+**Still deferred.** Full audit browsing, provider routing, cast approval and content editing.
+The detailed target design below — including roles beyond `user`/`admin`, cost dashboards and
+`ops.audit_log` schema-level write protection — becomes current with the first paid provider.
 
 ## 1. Principles
 
@@ -194,8 +195,11 @@ One control, three modes:
 | `cache_only` | no provider calls; queued jobs pause; playback unaffected |
 | `hard_stop` | as above, plus in-flight batches are cancelled at the next segment boundary |
 
-The switch is a row in `config_versions`; workers poll it every 5 s. It is the first thing in
-the runbook and it is tested monthly by engaging it for 60 seconds in production.
+The switch is the `kill_switch` feature flag (`normal` / `cache_only` / `hard_stop`). Workers
+poll it every loop (1 s when paused) and every TTS, LLM and OCR provider call re-checks it
+through a short cache, so no new request starts more than **5 s** after a flip. A paused job is
+requeued without consuming an attempt. It is the first thing in the runbook and it is tested
+monthly by engaging it for 60 seconds in production.
 
 ## 8. Job monitor
 
@@ -277,6 +281,24 @@ Behaviour:
   curator — usually a sign the character registry has a merge bug.
 - Keyboard-driven: `1..9` assign, `n` new character, `u` unattributed, `→` next. A curator
   should clear 100 ambiguous lines in 15 minutes.
+
+### 10.1 Chapter narrative voice (POV)
+
+Dialogue is attributed per line, but non-dialogue prose in a first-person chapter belongs to
+the POV character, not the base narrator. At render time the worker resolves the chapter's
+narrative voice from context (mode, POV, confidence, verbatim evidence) and binds every
+non-dialogue line to that voice; third-person chapters stay on the base narrator.
+`kind = narration` is structural only — it never means "the narrator".
+
+Operators can override one chapter from the book's admin row ("Show chapter narration
+voices"). The override is stored per work and chapter ordinal, so it survives reprocessing,
+and it wins over the model. Choosing "Automatic" clears it. Changes apply on the next
+render; existing audio is flagged stale, never rewritten silently. Unresolved or mixed
+chapters are flagged for review and are never guessed.
+
+`AAB_LLM_POV_ATTRIBUTION` controls the layer: `auto` (default), `shadow` (compute, log and
+store a reviewable `shadow:` decision without touching segments), `required` (fail the
+render if a first-person chapter cannot be bound) and `off`.
 
 ## 11. Voice casting
 

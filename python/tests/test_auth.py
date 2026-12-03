@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+import aab_db as db
 from services.api.app import create_app
 from services.api.services import audio as audio_service
 from services.worker.worker.main import HANDLERS
@@ -77,7 +78,7 @@ def test_register_first_user_is_admin_and_sets_cookie(auth_settings) -> None:
     assert body["user"]["email"] == "first@example.com"
     assert "aab_refresh" in client.cookies
     assert body["access_token"]
-    assert body["expires_in"] == 86400  # 24 hours
+    assert body["expires_in"] == 900  # 15 minutes; the session itself lasts 24 hours
     assert "refresh_token" not in body  # httpOnly cookie only
 
 
@@ -158,6 +159,19 @@ def test_refresh_without_cookie_is_401(auth_settings) -> None:
     assert client.post("/api/v1/auth/refresh").status_code == 401
 
 
+def test_refresh_does_not_extend_the_absolute_session(auth_settings) -> None:
+    import sqlalchemy as sa
+
+    client = make_client(auth_settings)
+    register(client, "absolute@example.com")
+    with client.app.state.engine.connect() as conn:
+        before = conn.execute(sa.select(db.sessions.c.expires_at)).scalars().one()
+    assert client.post("/api/v1/auth/refresh").status_code == 200
+    with client.app.state.engine.connect() as conn:
+        after = conn.execute(sa.select(db.sessions.c.expires_at)).scalars().one()
+    assert after == before
+
+
 def test_logout_revokes_session(auth_settings) -> None:
     client = make_client(auth_settings)
     register(client, "logout@example.com")
@@ -166,6 +180,98 @@ def test_logout_revokes_session(auth_settings) -> None:
     replay_client = make_client(auth_settings)
     replay_client.cookies.set("aab_refresh", token)
     assert replay_client.post("/api/v1/auth/refresh").status_code == 401
+
+
+def test_account_export_returns_only_own_data(auth_settings) -> None:
+    client = make_client(auth_settings)
+    body = register(client, "export@example.com")
+    access = body["access_token"]
+    assert client.get("/api/v1/auth/export").status_code == 401
+    exported = client.get("/api/v1/auth/export", headers=auth_header(access))
+    assert exported.status_code == 200
+    payload = exported.json()
+    assert payload["user"]["email"] == "export@example.com"
+    assert payload["library"] == [] and payload["progress"] == [] and payload["bookmarks"] == []
+    assert "password_hash" not in exported.text
+    assert "refresh_token" not in exported.text
+
+
+def test_change_password_revokes_every_refresh_session(auth_settings) -> None:
+    client = make_client(auth_settings)
+    body = register(client, "change@example.com", password="password1234")
+    access = body["access_token"]
+    refresh = client.cookies.get("aab_refresh")
+
+    wrong = client.post("/api/v1/auth/password", headers=auth_header(access),
+                        json={"current_password": "wrong-password",
+                              "new_password": "new-password-1234"})
+    assert wrong.status_code == 401
+
+    changed = client.post("/api/v1/auth/password", headers=auth_header(access),
+                          json={"current_password": "password1234",
+                                "new_password": "new-password-1234"})
+    assert changed.status_code == 204
+
+    # The old password and every rotated refresh token stop working.
+    assert client.post("/api/v1/auth/login",
+                       json={"email": "change@example.com",
+                             "password": "password1234"}).status_code == 401
+    replay = make_client(auth_settings)
+    replay.cookies.set("aab_refresh", refresh)
+    assert replay.post("/api/v1/auth/refresh").status_code == 401
+
+    fresh = make_client(auth_settings)
+    assert fresh.post("/api/v1/auth/login",
+                      json={"email": "change@example.com",
+                            "password": "new-password-1234"}).status_code == 200
+
+
+# ---------------------------------------------------------------- native (mobile) auth
+
+def test_mobile_register_login_refresh_and_logout(auth_settings) -> None:
+    client = make_client(auth_settings)
+    r = client.post("/api/v1/auth/mobile/register",
+                    json={"email": "mobile@example.com", "password": "password1234"})
+    assert r.status_code == 201, r.text
+    first = r.json()
+    assert first["refresh_token"]
+    assert "aab_refresh" not in client.cookies       # no browser jar for native clients
+    assert client.get("/api/v1/auth/me",
+                      headers=auth_header(first["access_token"])).json()["email"] == \
+        "mobile@example.com"
+
+    rotated = client.post("/api/v1/auth/mobile/refresh",
+                          json={"refresh_token": first["refresh_token"]})
+    assert rotated.status_code == 200
+    second = rotated.json()
+    assert second["refresh_token"] != first["refresh_token"]
+    assert second["access_token"]
+
+    # Rotation invalidates the old token: a stolen copy cannot be replayed.
+    assert client.post("/api/v1/auth/mobile/refresh",
+                       json={"refresh_token": first["refresh_token"]}).status_code == 401
+
+    assert client.post("/api/v1/auth/mobile/logout",
+                       json={"refresh_token": second["refresh_token"]}).status_code == 204
+    assert client.post("/api/v1/auth/mobile/refresh",
+                       json={"refresh_token": second["refresh_token"]}).status_code == 401
+
+
+def test_mobile_login_is_rate_limited_and_returns_refresh_token(auth_settings) -> None:
+    client = make_client(auth_settings)
+    client.post("/api/v1/auth/mobile/register",
+                json={"email": "mlogin@example.com", "password": "password1234"})
+    r = client.post("/api/v1/auth/mobile/login",
+                    json={"email": "mlogin@example.com", "password": "password1234"})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["refresh_token"] and body["user"]["email"] == "mlogin@example.com"
+
+    # Mobile routes are disabled with the rest of accounts when no secret is configured.
+    disabled = make_client(dataclasses.replace(auth_settings, jwt_secret=""))
+    assert disabled.post("/api/v1/auth/mobile/login",
+                         json={"email": "mlogin@example.com",
+                               "password": "password1234"}).status_code == 403
 
 
 # ---------------------------------------------------------------- owner visibility matrix
@@ -250,6 +356,7 @@ def test_library_add_list_remove(auth_settings) -> None:
     h = auth_header(user["access_token"])
     book = upload(client, user["access_token"], rights="public_domain_us")
     bid = book["book_id"]
+    run_jobs(client)
 
     assert client.get("/api/v1/library/", headers=h).json()["total"] == 0
     # The Next.js proxy normalises away trailing slashes; the bare path must not 307.
@@ -261,7 +368,14 @@ def test_library_add_list_remove(auth_settings) -> None:
     assert client.post(f"/api/v1/library/works/{bid}", headers=h).status_code == 201
     listed = client.get("/api/v1/library/", headers=h).json()
     assert listed["total"] == 1
-    assert listed["items"][0]["id"] == bid
+    item = listed["items"][0]
+    assert item["id"] == bid
+    # Shelf items carry the card metadata, so the mobile client needs no extra fetch.
+    assert item["chapters"] >= 1
+    assert item["word_count"] > 0
+    assert item["cover_url"] is None
+    assert item["series_id"] is None
+    assert item["series_title"] is None
 
     assert client.delete(f"/api/v1/library/works/{bid}", headers=h).status_code == 204
     assert client.get("/api/v1/library/", headers=h).json()["total"] == 0
@@ -270,6 +384,83 @@ def test_library_add_list_remove(auth_settings) -> None:
 def test_library_requires_login(auth_settings) -> None:
     client = make_client(auth_settings)
     assert client.get("/api/v1/library/").status_code == 401
+
+
+def test_hide_book_is_user_scoped_and_reversible(auth_settings) -> None:
+    client = make_client(auth_settings)
+    owner = register(client, "owner@example.com")
+    viewer = register(client, "viewer@example.com")
+    oh = auth_header(owner["access_token"])
+    vh = auth_header(viewer["access_token"])
+    book = upload(client, owner["access_token"], rights="public_domain_us")
+    bid = book["book_id"]
+    run_jobs(client)
+
+    def catalogue(headers: dict) -> list[str]:
+        return [item["id"] for item in client.get("/api/v1/books", headers=headers).json()["items"]]
+
+    assert bid in catalogue(vh)
+    assert client.post(f"/api/v1/library/works/{bid}", headers=vh).status_code == 201
+
+    assert client.post(f"/api/v1/library/works/{bid}/hide", headers=vh).status_code == 204
+    # Idempotent, and gone from both Home and the shelf for this user only.
+    assert client.post(f"/api/v1/library/works/{bid}/hide", headers=vh).status_code == 204
+    assert bid not in catalogue(vh)
+    assert client.get("/api/v1/library", headers=vh).json()["total"] == 0
+
+    hidden = client.get("/api/v1/library/hidden", headers=vh).json()
+    assert hidden["total"] == 1
+    assert hidden["items"][0]["id"] == bid
+
+    # The work is not deleted: other users still see it and the detail stays reachable.
+    assert bid in catalogue(oh)
+    assert client.get(f"/api/v1/books/{bid}", headers=vh).status_code == 200
+
+    assert client.delete(f"/api/v1/library/works/{bid}/hide", headers=vh).status_code == 204
+    assert bid in catalogue(vh)
+    assert client.get("/api/v1/library/hidden", headers=vh).json()["total"] == 0
+
+
+def test_adding_a_hidden_book_back_restores_it(auth_settings) -> None:
+    client = make_client(auth_settings)
+    user = register(client, "restore@example.com")
+    h = auth_header(user["access_token"])
+    book = upload(client, user["access_token"], rights="public_domain_us")
+    bid = book["book_id"]
+    run_jobs(client)
+
+    client.post(f"/api/v1/library/works/{bid}/hide", headers=h)
+    assert client.get("/api/v1/library/hidden", headers=h).json()["total"] == 1
+
+    # Opening a hidden book from a direct link and adding it back is the other restore path.
+    assert client.post(f"/api/v1/library/works/{bid}", headers=h).status_code == 201
+    assert client.get("/api/v1/library/hidden", headers=h).json()["total"] == 0
+
+
+def test_hide_unknown_book_is_404(auth_settings) -> None:
+    client = make_client(auth_settings)
+    user = register(client, "missing@example.com")
+    h = auth_header(user["access_token"])
+    assert client.post("/api/v1/library/works/bk_missing/hide", headers=h).status_code == 404
+    assert client.delete("/api/v1/library/works/bk_missing/hide", headers=h).status_code == 404
+
+
+def test_hidden_list_requires_login(auth_settings) -> None:
+    client = make_client(auth_settings)
+    assert client.get("/api/v1/library/hidden").status_code == 401
+
+
+def test_cannot_hide_another_users_private_book(auth_settings) -> None:
+    client = make_client(auth_settings)
+    owner = register(client, "private-owner@example.com")
+    other = register(client, "private-other@example.com")
+    h = auth_header(other["access_token"])
+    book = upload(client, owner["access_token"], rights="user_owned")
+    bid = book["book_id"]
+    run_jobs(client)
+
+    assert client.post(f"/api/v1/library/works/{bid}/hide", headers=h).status_code == 404
+    assert client.get("/api/v1/library/hidden", headers=h).json()["total"] == 0
 
 
 # ---------------------------------------------------------------- progress

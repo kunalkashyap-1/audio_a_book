@@ -11,9 +11,10 @@ import sqlalchemy as sa
 
 import aab_db as db
 import aab_jobs
-from aab_core import AabError, sha256_hex
+from aab_core import AabError, Paused, sha256_hex
 from aab_core.minhash import minhash_signature
-from aab_ingest import Chapter, ParsedBook, parse
+from aab_ingest import (COVER_EXT, Chapter, ParsedBook, detect_segment_language,
+                        language_code, parse)
 from aab_llm import registry as llm_registry
 from aab_llm import websearch
 from aab_llm.client import ChatClient
@@ -27,6 +28,7 @@ from aab_story import (Unit, analyse_chapter, collect_cast_context, dialogue_cer
                        merge_short, split_blocks)
 from aab_tts import speakable, split_for_tts
 
+from .. import killswitch
 from .common import get_provider
 
 log = logging.getLogger("aab.ingest")
@@ -75,7 +77,8 @@ def _resolve_clients(engine: sa.Engine, settings) -> _Clients:
     # for the deterministic test suite; it does not delete the admin-managed registry.
     if (settings.llm_provider or "").strip().lower() in {"none", "off"}:
         return _Clients()
-    config = llm_registry.load(engine, settings)
+    guard = killswitch.guard(engine)
+    config = llm_registry.load(engine, settings, guard=guard)
     return _Clients(
         vision=config.client("vision"),
         chapters=config.client("chapters"),
@@ -84,7 +87,23 @@ def _resolve_clients(engine: sa.Engine, settings) -> _Clients:
     )
 
 
+class _GuardedOcr:
+    """Re-checks the kill switch immediately before each OCR request."""
+
+    def __init__(self, provider, engine: sa.Engine):
+        self._provider = provider
+        self._engine = engine
+
+    def __getattr__(self, name):
+        return getattr(self._provider, name)
+
+    def ocr_page(self, pdf_path: str, page_number: int) -> str:
+        killswitch.ensure_allowed(self._engine)
+        return self._provider.ocr_page(pdf_path, page_number)
+
+
 def handle(engine: sa.Engine, job: dict, settings) -> None:
+    killswitch.ensure_allowed(engine)
     revision_id = job["target_id"]
     with engine.connect() as conn:
         revision = db.get_revision(conn, revision_id)
@@ -94,7 +113,11 @@ def handle(engine: sa.Engine, job: dict, settings) -> None:
     source = Path(revision["source_path"])
     clients = _resolve_clients(engine, settings)
     is_pdf = source.suffix.lower() == ".pdf"
-    ocr = ocr_provider_from_settings(settings, client=clients.vision) if is_pdf else None
+    ocr = (ocr_provider_from_settings(settings, client=clients.vision,
+                                      language=work["language"])
+           if is_pdf else None)
+    if ocr is not None:
+        ocr = _GuardedOcr(ocr, engine)
 
     parsed = None
     try:
@@ -111,29 +134,64 @@ def handle(engine: sa.Engine, job: dict, settings) -> None:
         structure = None
         try:
             structure = detect_structure(str(source), settings, clients.chapters,
-                                         ocr_provider=ocr)
+                                         language=work["language"], ocr_provider=ocr)
         except OcrError as ocr_exc:
             log.warning("scanned-PDF structure detection unavailable: %s", ocr_exc)
         if structure is not None:
             _ingest_streamed(engine, job, settings, work, revision_id, str(source),
                              structure, clients, provider, ocr)
             return
-        if clients.chapters is not None:
-            try:
-                scanned = parse_scanned_pdf(str(source), settings, clients.chapters,
-                                            language=work["language"], ocr_provider=ocr)
-            except OcrError as ocr_exc:
-                scanned = None
-                log.warning("scanned-PDF OCR unavailable: %s", ocr_exc)
-            if scanned is not None and scanned.chapters:
-                parsed = scanned
+        # OCR alone is enough: without an LLM chapter route, parse_scanned_pdf falls back
+        # to rule-based chapter splits over the OCR text (tesseract is the fast default).
+        try:
+            scanned = parse_scanned_pdf(str(source), settings, clients.chapters,
+                                        language=work["language"], ocr_provider=ocr)
+        except OcrError as ocr_exc:
+            scanned = None
+            log.warning("scanned-PDF OCR unavailable: %s", ocr_exc)
+        if scanned is not None and scanned.chapters:
+            parsed = scanned
         if parsed is None:
             with engine.begin() as conn:
                 db.set_revision_status(conn, revision_id, "failed", error=str(exc))
                 db.set_work_status(conn, work["id"], "failed")
             raise
 
+    if parsed is not None:
+        # The document's own metadata wins over the upload form: an EPUB declares its
+        # language, and the narrator bank/OCR/chapter rules must follow the text.
+        resolved = language_code(parsed.language) or work["language"]
+        if resolved != work["language"]:
+            with engine.begin() as conn:
+                db.set_work_language(conn, work["id"], resolved)
+                db.set_revision_language(conn, revision_id, resolved)
+            work["language"] = resolved
+
+    _store_cover(engine, settings, work, parsed)
     _ingest_parsed(engine, settings, work, revision_id, parsed, clients, provider)
+
+
+def _store_cover(engine: sa.Engine, settings, work: dict, parsed: ParsedBook) -> None:
+    """Cache embedded cover art beside the work's audio and record its media URL."""
+    cover = getattr(parsed, "cover", None)
+    if not cover:
+        return
+    data, mime = cover
+    ext = COVER_EXT.get(mime)
+    if not ext:
+        return
+    target = settings.media_dir / "books" / work["id"] / f"cover{ext}"
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+    except OSError:
+        log.warning("could not cache cover for %s", work["id"], exc_info=True)
+        return
+    try:
+        with engine.begin() as conn:
+            db.set_work_cover(conn, work["id"], f"/media/books/{work['id']}/cover{ext}")
+    except sa.exc.SQLAlchemyError:
+        log.warning("could not record cover for %s", work["id"], exc_info=True)
 
 
 # ---------------------------------------------------------------- cast resolution
@@ -147,8 +205,9 @@ def _voice_kwargs(provider, settings) -> dict:
 
 
 def _ensure_voices(conn, work_id: str, provider, settings) -> None:
+    language = db.get_work(conn, work_id).get("language")
     db.ensure_voices(conn, work_id, provider.model_id, provider.presets,
-                     **_voice_kwargs(provider, settings))
+                     language=language, **_voice_kwargs(provider, settings))
 
 
 def _resolve_cast(settings, client: ChatClient | None, candidates: list[CastCandidate],
@@ -351,6 +410,7 @@ def _ingest_parsed(engine: sa.Engine, settings, work: dict, revision_id: str,
         for chapter_row, source_chapter, blocks, units in zip(
                 chapter_rows, parsed.chapters, blocks_by_chapter, per_chapter_units):
             aab_jobs.check_cancelled()
+            killswitch.ensure_allowed(engine)
             _store_chapter(engine, work, revision_id, chapter_row, source_chapter.text,
                            blocks, units, state, provider, settings, clients)
         with engine.begin() as conn:
@@ -358,6 +418,9 @@ def _ingest_parsed(engine: sa.Engine, settings, work: dict, revision_id: str,
             db.record_duplicate_candidates(conn, revision_id)
             db.set_revision_status(conn, revision_id, "ready")
             db.set_work_status(conn, work["id"], "ready")
+    except Paused:
+        # The operator brake is engaged; requeue without marking the book failed.
+        raise
     except Exception as exc:
         _fail(engine, revision_id, work["id"], exc)
         raise
@@ -393,8 +456,12 @@ def _ingest_streamed(engine: sa.Engine, job: dict, settings, work: dict,
     try:
         for chapter in iter_chapters(
                 source, settings, structure, ocr_provider=ocr,
-                on_progress=lambda done, total: _progress(engine, job["id"], done, total)):
+                language=work["language"],
+                on_progress=lambda done, total: (
+                    _progress(engine, job["id"], done, total),
+                    killswitch.ensure_allowed(engine))):
             aab_jobs.check_cancelled()
+            killswitch.ensure_allowed(engine)
             row = rows_by_ordinal.get(chapter.ordinal)
             if row is None:
                 continue
@@ -421,6 +488,8 @@ def _ingest_streamed(engine: sa.Engine, job: dict, settings, work: dict,
             db.set_revision_minhash(conn, revision_id, minhash_signature(full_text))
             db.record_duplicate_candidates(conn, revision_id)
             db.set_work_status(conn, work["id"], "ready")
+    except Paused:
+        raise
     except Exception as exc:
         _fail(engine, revision_id, work["id"], exc)
         raise
@@ -475,7 +544,9 @@ def _store_chapter(engine: sa.Engine, work: dict, revision_id: str, chapter_row:
                          [{"kind": kind, "text": block} for kind, block in blocks])
 
         segments = _segments(units, state.name_to_id, provider.max_chars_per_line,
-                             work["language"])
+                             work["language"],
+                             detect_languages=bool(
+                                 db.get_flag_value(conn, "multilingual_enabled")))
         _apply_corrections(conn, work, segments, state, provider, settings)
         db.insert_segments(conn, revision_id, chapter_row["id"], segments)
 
@@ -532,7 +603,8 @@ def _apply_corrections(conn, work: dict, segments: list[dict], state: _State,
         traits = provider.voice_traits() if hasattr(provider, "voice_traits") else {}
         persona_voices = bool(getattr(settings, "persona_voices", True)) if settings else True
         db.ensure_voices(conn, work["id"], provider.model_id, provider.presets,
-                         voice_traits=traits, persona_voices=persona_voices)
+                         voice_traits=traits, persona_voices=persona_voices,
+                         language=work.get("language"))
 
 
 def _progress(engine: sa.Engine, job_id: str, done, total) -> None:
@@ -552,7 +624,7 @@ def _fail(engine: sa.Engine, revision_id: str, work_id: str, exc: Exception) -> 
 
 
 def _segments(units: list[Unit], name_to_id: dict[str, str], max_chars: int,
-              language: str) -> list[dict]:
+              language: str, *, detect_languages: bool = True) -> list[dict]:
     out: list[dict] = []
     for unit in units:
         chunks = split_for_tts(unit.text, max_chars)
@@ -563,7 +635,8 @@ def _segments(units: list[Unit], name_to_id: dict[str, str], max_chars: int,
                 "kind": "heading" if unit.kind == "heading" else unit.kind,
                 "text": chunk,
                 "phon": speakable(chunk),
-                "language": language,
+                "language": (detect_segment_language(chunk, language)
+                             if detect_languages else language),
                 "speaker_kind": "unattributed" if unattributed else "character",
                 "character_id": None if unattributed else name_to_id[key],
                 "gap_after_ms": unit.gap_after_ms if index == len(chunks) - 1 else 60,

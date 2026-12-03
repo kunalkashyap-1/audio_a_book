@@ -29,7 +29,9 @@ export function AuthControls() {
   return (
     <div className="flex items-center gap-2">
       <span className="chip" title={user.email}>
-        {user.email}
+        <Link href="/account" className="hover:text-mist-100">
+          {user.email}
+        </Link>
         <span className="font-semibold text-mint-400">{user.role}</span>
       </span>
       <button

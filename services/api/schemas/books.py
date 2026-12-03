@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import datetime
+
 from pydantic import BaseModel, Field
 
 
@@ -10,6 +12,14 @@ class BookSummary(BaseModel):
     language: str
     status: str
     chapters: int
+    rights_basis: str
+    word_count: int = 0
+    description: str | None = None
+    cover_url: str | None = None
+    series_id: str | None = None
+    series_title: str | None = None
+    series_position: int | None = None
+    created_at: datetime
 
 
 class BookPage(BaseModel):
@@ -28,6 +38,12 @@ class WorkInfo(BaseModel):
     language: str
     status: str
     rights_basis: str
+    description: str | None = None
+    cover_url: str | None = None
+    series_id: str | None = None
+    series_title: str | None = None
+    series_position: int | None = None
+    created_at: datetime | None = None
 
 
 class ChapterState(BaseModel):
@@ -41,6 +57,15 @@ class ChapterState(BaseModel):
     total: int
     rendering: bool = False
     audio_stale: bool = False
+    # Who reads the non-dialogue prose: the resolved POV in a first-person chapter, the
+    # base narrator in a third-person one. ``state`` may be ``bound``, ``manual``,
+    # ``third_person``, ``mixed``, ``unresolved`` or a ``shadow:`` preview.
+    narration_mode: str | None = None
+    narration_state: str | None = None
+    narration_character: str | None = None
+    narration_confidence: float | None = None
+    narration_override_character_id: str | None = None
+    narration_override_character: str | None = None
 
 
 class CastMember(BaseModel):

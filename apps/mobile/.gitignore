@@ -1,0 +1,14 @@
+# Expo / React Native build output and local native projects
+.expo/
+dist/
+web-build/
+android/
+ios/
+
+# Signing material — never commit these
+*.jks
+*.keystore
+*.p8
+*.p12
+*.key
+*.mobileprovision

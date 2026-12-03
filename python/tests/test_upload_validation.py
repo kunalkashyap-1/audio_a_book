@@ -36,6 +36,19 @@ def test_language_is_validated(settings, engine) -> None:
         _upload(settings, engine, language="english")
 
 
+def test_bcp47_language_is_normalised_to_the_voice_bank_base(settings, engine) -> None:
+    assert books_service.normalize_language("pt-BR") == "pt"
+    assert books_service.normalize_language("zh_Hans") == "zh"
+    assert books_service.normalize_language("EN") == "en"
+    assert books_service.normalize_language(None) == "en"
+    with pytest.raises(InvalidInput, match="BCP-47"):
+        books_service.normalize_language("english")
+    result = _upload(settings, engine, language="pt-BR")
+    with engine.connect() as conn:
+        work = db.get_work(conn, result["book_id"])
+    assert work["language"] == "pt"
+
+
 def test_title_and_author_are_capped(settings, engine) -> None:
     with pytest.raises(InvalidInput, match="title"):
         _upload(settings, engine, title="x" * 501)

@@ -9,6 +9,7 @@
  * transport + seek full-width below — and respects the device safe-area inset.
  */
 import { useEffect, useRef, useState } from "react";
+import { Bookmark, Pause, Play, SkipBack, SkipForward, Volume1, Volume2, VolumeX } from "lucide-react";
 
 import type { ChapterState } from "@aab/contracts";
 import { CoverTile } from "./CoverTile";
@@ -30,6 +31,7 @@ type Props = {
   sleepUntil: number | null;
   onSleepChange: (until: number | null) => void;
   onBookmark: () => void;
+  coverUrl?: string | null;
 };
 
 function sleepMinutesLeft(until: number): number {
@@ -59,6 +61,7 @@ export function PlayerBar({
   sleepUntil,
   onSleepChange,
   onBookmark,
+  coverUrl,
 }: Props) {
   const [isPlaying, setIsPlaying] = useState(false);
   const [current, setCurrent] = useState(0);
@@ -148,7 +151,7 @@ export function PlayerBar({
 
   const pct = Math.min(100, Math.max(0, progressPct));
 
-  const volumeIcon = volume === 0 ? "🔇" : volume < 0.5 ? "🔉" : "🔊";
+  const VolumeIcon = volume === 0 ? VolumeX : volume < 0.5 ? Volume1 : Volume2;
 
   return (
     <>
@@ -165,7 +168,7 @@ export function PlayerBar({
       <footer className="safe-bottom fixed inset-x-0 bottom-0 z-40 border-t border-ink-800 bg-ink-900/95 px-3 pb-2 pt-2 backdrop-blur sm:flex sm:h-20 sm:items-center sm:gap-4 sm:px-4 sm:pb-0 sm:pt-0">
         {/* left: now playing */}
         <div className="order-1 flex min-w-0 flex-1 basis-44 items-center gap-3">
-          <CoverTile seed={title} size={44} />
+          <CoverTile seed={title} src={coverUrl} size={44} />
           <div className="min-w-0">
             <div className="truncate text-sm font-semibold text-mist-100">{title}</div>
             <div className="truncate text-xs text-mist-400">{subtitle}</div>
@@ -181,7 +184,7 @@ export function PlayerBar({
             onClick={onBookmark}
             disabled={!playing}
           >
-            🔖
+            <Bookmark className="h-4 w-4" aria-hidden />
           </button>
         </div>
 
@@ -220,7 +223,7 @@ export function PlayerBar({
             className="rounded-full p-1.5 transition-colors hover:text-mist-100"
             onClick={toggleMute}
           >
-            <span aria-hidden>{volumeIcon}</span>
+            <VolumeIcon className="h-4 w-4" aria-hidden />
           </button>
           <input
             type="range"
@@ -244,7 +247,7 @@ export function PlayerBar({
               onClick={onPrev}
               disabled={!onPrev || !playing}
             >
-              ⏮
+              <SkipBack className="h-5 w-5 fill-current" aria-hidden />
             </button>
             <button
               type="button"
@@ -253,7 +256,9 @@ export function PlayerBar({
               onClick={togglePlay}
               disabled={!playing}
             >
-              {isPlaying ? "⏸" : "▶"}
+              {isPlaying
+                ? <Pause className="h-5 w-5 fill-current" aria-hidden />
+                : <Play className="ml-0.5 h-5 w-5 fill-current" aria-hidden />}
             </button>
             <button
               type="button"
@@ -262,7 +267,7 @@ export function PlayerBar({
               onClick={onNext ?? onEnded}
               disabled={!playing}
             >
-              ⏭
+              <SkipForward className="h-5 w-5 fill-current" aria-hidden />
             </button>
           </div>
           <div className="flex w-full items-center gap-2 text-[11px] tabular-nums text-mist-400">

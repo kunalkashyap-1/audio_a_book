@@ -109,6 +109,11 @@
             "format": "date-time",
             "title": "Updated At",
             "type": "string"
+          },
+          "used_ms": {
+            "default": 0,
+            "title": "Used Ms",
+            "type": "integer"
           }
         },
         "required": [
@@ -626,6 +631,208 @@
         "title": "AdminOverview",
         "type": "object"
       },
+      "AdminSeries": {
+        "properties": {
+          "author": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Author"
+          },
+          "characters": {
+            "default": 0,
+            "title": "Characters",
+            "type": "integer"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "works": {
+            "default": 0,
+            "title": "Works",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "author"
+        ],
+        "title": "AdminSeries",
+        "type": "object"
+      },
+      "AdminSeriesCharacter": {
+        "properties": {
+          "aliases": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Aliases",
+            "type": "array"
+          },
+          "canonical_name": {
+            "title": "Canonical Name",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "locked": {
+            "default": false,
+            "title": "Locked",
+            "type": "boolean"
+          },
+          "model_family": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model Family"
+          },
+          "preset_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Preset Id"
+          }
+        },
+        "required": [
+          "id",
+          "canonical_name"
+        ],
+        "title": "AdminSeriesCharacter",
+        "type": "object"
+      },
+      "AdminSeriesDetail": {
+        "properties": {
+          "characters": {
+            "items": {
+              "$ref": "#/components/schemas/AdminSeriesCharacter"
+            },
+            "title": "Characters",
+            "type": "array"
+          },
+          "series": {
+            "$ref": "#/components/schemas/AdminSeries"
+          },
+          "works": {
+            "items": {
+              "$ref": "#/components/schemas/AdminSeriesWork"
+            },
+            "title": "Works",
+            "type": "array"
+          }
+        },
+        "required": [
+          "series",
+          "works",
+          "characters"
+        ],
+        "title": "AdminSeriesDetail",
+        "type": "object"
+      },
+      "AdminSeriesMerge": {
+        "properties": {
+          "into": {
+            "title": "Into",
+            "type": "string"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "maxLength": 500,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          }
+        },
+        "required": [
+          "into"
+        ],
+        "title": "AdminSeriesMerge",
+        "type": "object"
+      },
+      "AdminSeriesPage": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/AdminSeries"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "AdminSeriesPage",
+        "type": "object"
+      },
+      "AdminSeriesWork": {
+        "properties": {
+          "author": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Author"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "position": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Position"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "author"
+        ],
+        "title": "AdminSeriesWork",
+        "type": "object"
+      },
       "AdminWork": {
         "properties": {
           "author": {
@@ -670,6 +877,39 @@
           "rights_basis": {
             "title": "Rights Basis",
             "type": "string"
+          },
+          "series_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Series Id"
+          },
+          "series_position": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Series Position"
+          },
+          "series_title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Series Title"
           },
           "shareable": {
             "title": "Shareable",
@@ -736,11 +976,72 @@
         "title": "AdminWorkPage",
         "type": "object"
       },
+      "AdminWorkSeriesSet": {
+        "description": "Link a work to a series (create it by title if needed), or pass no title to unlink.",
+        "properties": {
+          "author": {
+            "anyOf": [
+              {
+                "maxLength": 300,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Author"
+          },
+          "position": {
+            "anyOf": [
+              {
+                "maximum": 10000.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Position"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "maxLength": 500,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "maxLength": 300,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          }
+        },
+        "title": "AdminWorkSeriesSet",
+        "type": "object"
+      },
       "Body_create_book_api_books_post": {
         "properties": {
           "author": {
             "default": "",
             "title": "Author",
+            "type": "string"
+          },
+          "description": {
+            "default": "",
+            "title": "Description",
             "type": "string"
           },
           "file": {
@@ -756,6 +1057,22 @@
           "rights_basis": {
             "default": "public_domain_us",
             "title": "Rights Basis",
+            "type": "string"
+          },
+          "series_position": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Series Position"
+          },
+          "series_title": {
+            "default": "",
+            "title": "Series Title",
             "type": "string"
           },
           "title": {
@@ -777,6 +1094,11 @@
             "title": "Author",
             "type": "string"
           },
+          "description": {
+            "default": "",
+            "title": "Description",
+            "type": "string"
+          },
           "file": {
             "contentMediaType": "application/octet-stream",
             "title": "File",
@@ -790,6 +1112,22 @@
           "rights_basis": {
             "default": "public_domain_us",
             "title": "Rights Basis",
+            "type": "string"
+          },
+          "series_position": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Series Position"
+          },
+          "series_title": {
+            "default": "",
+            "title": "Series Title",
             "type": "string"
           },
           "title": {
@@ -811,6 +1149,11 @@
             "title": "Author",
             "type": "string"
           },
+          "description": {
+            "default": "",
+            "title": "Description",
+            "type": "string"
+          },
           "filename": {
             "title": "Filename",
             "type": "string"
@@ -823,6 +1166,22 @@
           "rights_basis": {
             "default": "public_domain_us",
             "title": "Rights Basis",
+            "type": "string"
+          },
+          "series_position": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Series Position"
+          },
+          "series_title": {
+            "default": "",
+            "title": "Series Title",
             "type": "string"
           },
           "title": {
@@ -844,6 +1203,11 @@
             "title": "Author",
             "type": "string"
           },
+          "description": {
+            "default": "",
+            "title": "Description",
+            "type": "string"
+          },
           "filename": {
             "title": "Filename",
             "type": "string"
@@ -856,6 +1220,22 @@
           "rights_basis": {
             "default": "public_domain_us",
             "title": "Rights Basis",
+            "type": "string"
+          },
+          "series_position": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Series Position"
+          },
+          "series_title": {
+            "default": "",
+            "title": "Series Title",
             "type": "string"
           },
           "title": {
@@ -1006,6 +1386,33 @@
             "title": "Chapters",
             "type": "integer"
           },
+          "cover_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cover Url"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
           "id": {
             "title": "Id",
             "type": "string"
@@ -1014,6 +1421,43 @@
             "title": "Language",
             "type": "string"
           },
+          "rights_basis": {
+            "title": "Rights Basis",
+            "type": "string"
+          },
+          "series_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Series Id"
+          },
+          "series_position": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Series Position"
+          },
+          "series_title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Series Title"
+          },
           "status": {
             "title": "Status",
             "type": "string"
@@ -1021,6 +1465,11 @@
           "title": {
             "title": "Title",
             "type": "string"
+          },
+          "word_count": {
+            "default": 0,
+            "title": "Word Count",
+            "type": "integer"
           }
         },
         "required": [
@@ -1029,7 +1478,9 @@
           "author",
           "language",
           "status",
-          "chapters"
+          "chapters",
+          "rights_basis",
+          "created_at"
         ],
         "title": "BookSummary",
         "type": "object"
@@ -1408,6 +1859,74 @@
         "title": "ChapterManifest",
         "type": "object"
       },
+      "ChapterNarrationResult": {
+        "properties": {
+          "chapter_id": {
+            "title": "Chapter Id",
+            "type": "string"
+          },
+          "cleared": {
+            "default": false,
+            "title": "Cleared",
+            "type": "boolean"
+          },
+          "override_character_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Override Character Id"
+          },
+          "override_character_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Override Character Name"
+          }
+        },
+        "required": [
+          "chapter_id"
+        ],
+        "title": "ChapterNarrationResult",
+        "type": "object"
+      },
+      "ChapterNarrationSet": {
+        "description": "Set or clear the chapter's narrative voice.\n\n``character_id`` wins over the model for this chapter. Omit it (or send null) to clear\nthe override and let automatic POV resolution take over again.",
+        "properties": {
+          "character_id": {
+            "anyOf": [
+              {
+                "maxLength": 40,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Character Id"
+          },
+          "reason": {
+            "maxLength": 500,
+            "minLength": 1,
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "title": "ChapterNarrationSet",
+        "type": "object"
+      },
       "ChapterRetitle": {
         "properties": {
           "confidence": {
@@ -1492,6 +2011,72 @@
           "id": {
             "title": "Id",
             "type": "string"
+          },
+          "narration_character": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Narration Character"
+          },
+          "narration_confidence": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Narration Confidence"
+          },
+          "narration_mode": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Narration Mode"
+          },
+          "narration_override_character": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Narration Override Character"
+          },
+          "narration_override_character_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Narration Override Character Id"
+          },
+          "narration_state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Narration State"
           },
           "ordinal": {
             "title": "Ordinal",
@@ -1790,6 +2375,10 @@
       },
       "Health": {
         "properties": {
+          "accounts_enabled": {
+            "title": "Accounts Enabled",
+            "type": "boolean"
+          },
           "auth_required": {
             "title": "Auth Required",
             "type": "boolean"
@@ -1822,9 +2411,32 @@
           "provider_version",
           "speech",
           "queue",
-          "auth_required"
+          "auth_required",
+          "accounts_enabled"
         ],
         "title": "Health",
+        "type": "object"
+      },
+      "HiddenBookPage": {
+        "description": "Books the caller removed from their own view; still present for everyone else.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/BookSummary"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "total"
+        ],
+        "title": "HiddenBookPage",
         "type": "object"
       },
       "JobAction": {
@@ -1922,6 +2534,66 @@
           "error"
         ],
         "title": "JobStatus",
+        "type": "object"
+      },
+      "KillSwitch": {
+        "properties": {
+          "mode": {
+            "enum": [
+              "normal",
+              "cache_only",
+              "hard_stop"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "updated_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Updated At"
+          }
+        },
+        "required": [
+          "mode"
+        ],
+        "title": "KillSwitch",
+        "type": "object"
+      },
+      "KillSwitchSet": {
+        "properties": {
+          "mode": {
+            "enum": [
+              "normal",
+              "cache_only",
+              "hard_stop"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "maxLength": 500,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          }
+        },
+        "required": [
+          "mode"
+        ],
+        "title": "KillSwitchSet",
         "type": "object"
       },
       "LLMConfigPage": {
@@ -2493,6 +3165,33 @@
             ],
             "title": "Author"
           },
+          "chapters": {
+            "default": 0,
+            "title": "Chapters",
+            "type": "integer"
+          },
+          "cover_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cover Url"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
           "id": {
             "title": "Id",
             "type": "string"
@@ -2505,6 +3204,39 @@
             "title": "Rights Basis",
             "type": "string"
           },
+          "series_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Series Id"
+          },
+          "series_position": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Series Position"
+          },
+          "series_title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Series Title"
+          },
           "status": {
             "title": "Status",
             "type": "string"
@@ -2512,6 +3244,11 @@
           "title": {
             "title": "Title",
             "type": "string"
+          },
+          "word_count": {
+            "default": 0,
+            "title": "Word Count",
+            "type": "integer"
           }
         },
         "required": [
@@ -2639,6 +3376,57 @@
         "title": "ManifestSegment",
         "type": "object"
       },
+      "MobileTokenPair": {
+        "description": "Native clients cannot rely on the browser cookie jar, so they receive the\nrotating refresh token in the body and keep it in secure device storage.",
+        "properties": {
+          "access_token": {
+            "title": "Access Token",
+            "type": "string"
+          },
+          "expires_in": {
+            "title": "Expires In",
+            "type": "integer"
+          },
+          "refresh_token": {
+            "title": "Refresh Token",
+            "type": "string"
+          },
+          "token_type": {
+            "title": "Token Type",
+            "type": "string"
+          },
+          "user": {
+            "$ref": "#/components/schemas/UserOut"
+          }
+        },
+        "required": [
+          "access_token",
+          "token_type",
+          "expires_in",
+          "user",
+          "refresh_token"
+        ],
+        "title": "MobileTokenPair",
+        "type": "object"
+      },
+      "PasswordChange": {
+        "properties": {
+          "current_password": {
+            "title": "Current Password",
+            "type": "string"
+          },
+          "new_password": {
+            "title": "New Password",
+            "type": "string"
+          }
+        },
+        "required": [
+          "current_password",
+          "new_password"
+        ],
+        "title": "PasswordChange",
+        "type": "object"
+      },
       "ProgressState": {
         "properties": {
           "chapter_id": {
@@ -2754,6 +3542,19 @@
         "title": "ProviderInfo",
         "type": "object"
       },
+      "RefreshToken": {
+        "properties": {
+          "refresh_token": {
+            "title": "Refresh Token",
+            "type": "string"
+          }
+        },
+        "required": [
+          "refresh_token"
+        ],
+        "title": "RefreshToken",
+        "type": "object"
+      },
       "RenderOptions": {
         "description": "Optional body for ``POST /chapters/{id}/audio``.\n\n``force`` re-renders only when the chapter's voice assignments changed since the\ncurrent master was produced. An unchanged chapter returns its ready audio.",
         "properties": {
@@ -2781,6 +3582,17 @@
       "RenderPending": {
         "description": "Response to ``GET /chapters/{id}/audio`` while there is no manifest yet.",
         "properties": {
+          "job_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Job Error"
+          },
           "job_id": {
             "anyOf": [
               {
@@ -2791,6 +3603,17 @@
               }
             ],
             "title": "Job Id"
+          },
+          "job_state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Job State"
           },
           "progress": {
             "default": 0,
@@ -3635,6 +4458,40 @@
             ],
             "title": "Author"
           },
+          "cover_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cover Url"
+          },
+          "created_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created At"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
           "id": {
             "title": "Id",
             "type": "string"
@@ -3646,6 +4503,39 @@
           "rights_basis": {
             "title": "Rights Basis",
             "type": "string"
+          },
+          "series_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Series Id"
+          },
+          "series_position": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Series Position"
+          },
+          "series_title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Series Title"
           },
           "status": {
             "title": "Status",
@@ -4306,7 +5196,7 @@
     },
     "/api/metrics": {
       "get": {
-        "description": "Prometheus exposition format: DB gauges plus process counters.",
+        "description": "Prometheus exposition format: DB gauges plus process counters.\n\nProtected on any deployment with credentials: scoped to ``AAB_METRICS_TOKEN`` when set,\notherwise to an admin caller. An unconfigured single-operator instance stays open so\nlocal scraping keeps working.",
         "operationId": "metrics_endpoint_api_metrics_get",
         "responses": {
           "200": {
@@ -4763,6 +5653,59 @@
           }
         },
         "summary": "Create Dialogue Correction",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/api/v1/admin/chapters/{chapter_id}/narration": {
+      "put": {
+        "description": "Force the voice that reads this chapter's prose, or clear the override.",
+        "operationId": "set_chapter_narration_api_v1_admin_chapters__chapter_id__narration_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "chapter_id",
+            "required": true,
+            "schema": {
+              "title": "Chapter Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChapterNarrationSet"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChapterNarrationResult"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Set Chapter Narration",
         "tags": [
           "admin"
         ]
@@ -5244,6 +6187,66 @@
         ]
       }
     },
+    "/api/v1/admin/kill-switch": {
+      "get": {
+        "operationId": "get_kill_switch_api_v1_admin_kill_switch_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/KillSwitch"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Kill Switch",
+        "tags": [
+          "admin"
+        ]
+      },
+      "put": {
+        "operationId": "set_kill_switch_api_v1_admin_kill_switch_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/KillSwitchSet"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/KillSwitch"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Set Kill Switch",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
     "/api/v1/admin/llm/config": {
       "get": {
         "operationId": "llm_config_api_v1_admin_llm_config_get",
@@ -5615,6 +6618,130 @@
         ]
       }
     },
+    "/api/v1/admin/series": {
+      "get": {
+        "operationId": "list_series_api_v1_admin_series_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminSeriesPage"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Series",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/api/v1/admin/series/{series_id}": {
+      "get": {
+        "operationId": "get_series_api_v1_admin_series__series_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "series_id",
+            "required": true,
+            "schema": {
+              "title": "Series Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminSeriesDetail"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Series",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/api/v1/admin/series/{series_id}/characters/{source_id}/merge": {
+      "post": {
+        "operationId": "merge_series_characters_api_v1_admin_series__series_id__characters__source_id__merge_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "series_id",
+            "required": true,
+            "schema": {
+              "title": "Series Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "source_id",
+            "required": true,
+            "schema": {
+              "title": "Source Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AdminSeriesMerge"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminSeriesDetail"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Merge Series Characters",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
     "/api/v1/admin/tts/config": {
       "get": {
         "operationId": "tts_config_api_v1_admin_tts_config_get",
@@ -5887,6 +7014,58 @@
         ]
       }
     },
+    "/api/v1/admin/works/{work_id}/series": {
+      "put": {
+        "operationId": "set_work_series_api_v1_admin_works__work_id__series_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "work_id",
+            "required": true,
+            "schema": {
+              "title": "Work Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AdminWorkSeriesSet"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminWork"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Set Work Series",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
     "/api/v1/admin/works/{work_id}/voices/recast": {
       "post": {
         "description": "Re-cast one book's voices for the active engine. Never automatic; per-book.",
@@ -5944,6 +7123,30 @@
         "summary": "Recast Work Voices",
         "tags": [
           "admin"
+        ]
+      }
+    },
+    "/api/v1/auth/export": {
+      "get": {
+        "description": "Download the signed-in account's library, progress and bookmarks as JSON.",
+        "operationId": "export_account_api_v1_auth_export_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Export Account Api V1 Auth Export Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Export Account",
+        "tags": [
+          "auth"
         ]
       }
     },
@@ -6018,6 +7221,198 @@
           }
         },
         "summary": "Me",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/v1/auth/mobile/login": {
+      "post": {
+        "operationId": "mobile_login_api_v1_auth_mobile_login_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Credentials"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MobileTokenPair"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Mobile Login",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/v1/auth/mobile/logout": {
+      "post": {
+        "operationId": "mobile_logout_api_v1_auth_mobile_logout_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RefreshToken"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Mobile Logout",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/v1/auth/mobile/refresh": {
+      "post": {
+        "operationId": "mobile_refresh_api_v1_auth_mobile_refresh_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RefreshToken"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MobileTokenPair"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Mobile Refresh",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/v1/auth/mobile/register": {
+      "post": {
+        "operationId": "mobile_register_api_v1_auth_mobile_register_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Credentials"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MobileTokenPair"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Mobile Register",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/v1/auth/password": {
+      "post": {
+        "description": "Change the signed-in account's password and revoke all refresh sessions.\n\nThe current access token remains valid until its short 15-minute expiry; every device\nmust sign in again once it tries to refresh.",
+        "operationId": "change_password_api_v1_auth_password_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PasswordChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Change Password",
         "tags": [
           "auth"
         ]
@@ -6829,6 +8224,27 @@
         ]
       }
     },
+    "/api/v1/library/hidden": {
+      "get": {
+        "operationId": "list_hidden_api_v1_library_hidden_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HiddenBookPage"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Hidden",
+        "tags": [
+          "library"
+        ]
+      }
+    },
     "/api/v1/library/progress/{chapter_id}": {
       "get": {
         "operationId": "get_progress_api_v1_library_progress__chapter_id__get",
@@ -7004,6 +8420,75 @@
         ]
       }
     },
+    "/api/v1/library/works/{work_id}/hide": {
+      "delete": {
+        "operationId": "unhide_book_api_v1_library_works__work_id__hide_delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "work_id",
+            "required": true,
+            "schema": {
+              "title": "Work Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Unhide Book",
+        "tags": [
+          "library"
+        ]
+      },
+      "post": {
+        "description": "Remove a book from this user's home and shelf without deleting the work.",
+        "operationId": "hide_book_api_v1_library_works__work_id__hide_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "work_id",
+            "required": true,
+            "schema": {
+              "title": "Work Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Hide Book",
+        "tags": [
+          "library"
+        ]
+      }
+    },
     "/api/v1/library/works/{work_id}/progress": {
       "get": {
         "operationId": "book_progress_api_v1_library_works__work_id__progress_get",
@@ -7048,7 +8533,7 @@
     },
     "/api/v1/metrics": {
       "get": {
-        "description": "Prometheus exposition format: DB gauges plus process counters.",
+        "description": "Prometheus exposition format: DB gauges plus process counters.\n\nProtected on any deployment with credentials: scoped to ``AAB_METRICS_TOKEN`` when set,\notherwise to an admin caller. An unconfigured single-operator instance stays open so\nlocal scraping keeps working.",
         "operationId": "metrics_endpoint_api_v1_metrics_get",
         "responses": {
           "200": {

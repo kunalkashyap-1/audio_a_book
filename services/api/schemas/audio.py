@@ -32,6 +32,10 @@ class RenderPending(BaseModel):
     progress: int = 0
     total: int = 0
     job_id: str | None = None
+    # The job state lets a client stop polling on a terminal failure instead of waiting
+    # for its own timeout. ``job_error`` carries the worker's message when there is one.
+    job_state: str | None = None
+    job_error: str | None = None
     render_generation: int | None = None
 
 

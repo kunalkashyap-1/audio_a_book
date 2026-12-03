@@ -1,68 +1,115 @@
 "use client";
 
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { ChevronLeft, ChevronRight, Home, Library } from "lucide-react";
 import type { Health } from "@aab/contracts";
 import { AuthControls } from "./AuthControls";
 import { CoverTile } from "./CoverTile";
-import { useAuth } from "@/lib/auth";
 
-export function Header({ health }: { health: Health | null }) {
-  const pathname = usePathname();
-  const { user } = useAuth();
+type View = "browse" | "library" | "book";
+
+type Props = {
+  health: Health | null;
+  view?: View;
+  onHome?: () => void;
+  onLibrary?: () => void;
+};
+
+/** Spotify-style top bar: history controls, identity, status and account controls. */
+export function Header({ health, view = "browse", onHome, onLibrary }: Props) {
   const queue = health?.queue ?? {};
   const queued = typeof queue.queued === "number" ? queue.queued : 0;
   const running = typeof queue.running === "number" ? queue.running : 0;
 
   const status = health
-    ? `${health.speech} · ${health.provider} · ${queued} queued, ${running} running` +
-      (health.auth_required ? " · accounts available" : "")
+    ? `${health.speech} · ${health.provider} · ${queued} queued, ${running} running`
     : "offline";
 
-  // Admin panel is a separate panel: only signed-in admins see the link; on
-  // single-operator instances (no accounts) the operator opens /admin by URL.
-  const isAdmin = user?.role === "admin";
-  const nav = [
-    { href: "/", label: "Listen" },
-    { href: "/library", label: "Library" },
-    ...(isAdmin ? [{ href: "/admin", label: "Admin" }] : []),
-  ];
-
   return (
-    <header className="sticky top-0 z-30 border-b border-ink-800/60 bg-ink-950/85 backdrop-blur">
-      <div className="flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-3 sm:px-5">
-        <Link href="/" className="flex items-center gap-2.5">
+    <header className="z-30 flex h-16 shrink-0 items-center gap-2 bg-ink-950/90 px-3 backdrop-blur sm:px-5">
+      {onHome ? (
+        <button
+          type="button"
+          onClick={onHome}
+          className="flex items-center gap-2.5"
+          aria-label="Open Audio Book — home"
+        >
           <CoverTile seed="Open Audio Book" size={30} className="rounded-md" />
-          <span className="text-lg font-bold tracking-tight text-mist-100">
+          <span className="hidden text-lg font-bold tracking-tight text-mist-100 sm:inline">
+            Open Audio Book
+          </span>
+        </button>
+      ) : (
+        <Link href="/" className="flex items-center gap-2.5" aria-label="Open Audio Book — home">
+          <CoverTile seed="Open Audio Book" size={30} className="rounded-md" />
+          <span className="hidden text-lg font-bold tracking-tight text-mist-100 sm:inline">
             Open Audio Book
           </span>
         </Link>
-        <span
-          className="hidden max-w-56 truncate text-xs text-mist-500 lg:inline"
-          title={status}
-        >
-          {status}
-        </span>
+      )}
 
-        <nav
-          className="ml-auto flex items-center gap-1"
-          aria-label="Main navigation"
+      <div className="ml-1 hidden items-center gap-1 sm:flex">
+        <button
+          type="button"
+          onClick={() => window.history.back()}
+          aria-label="Go back"
+          title="Go back"
+          className="grid h-8 w-8 place-items-center rounded-full bg-ink-900 text-mist-300 transition-colors hover:bg-ink-800 hover:text-mist-100"
         >
-          {nav.map((item) => (
-            <Link
-              key={item.href}
-              href={item.href}
-              className={`flex min-h-9 items-center rounded-full px-3.5 text-sm font-medium transition-colors sm:px-4 ${
-                pathname === item.href
-                  ? "bg-ink-800 text-mist-100"
-                  : "text-mist-400 hover:bg-ink-800/70 hover:text-mist-100"
-              }`}
-            >
-              {item.label}
-            </Link>
-          ))}
-        </nav>
+          <ChevronLeft className="h-5 w-5" aria-hidden />
+        </button>
+        <button
+          type="button"
+          onClick={() => window.history.forward()}
+          aria-label="Go forward"
+          title="Go forward"
+          className="grid h-8 w-8 place-items-center rounded-full bg-ink-900 text-mist-300 transition-colors hover:bg-ink-800 hover:text-mist-100"
+        >
+          <ChevronRight className="h-5 w-5" aria-hidden />
+        </button>
+      </div>
 
+      <span
+        className="ml-2 hidden max-w-64 truncate text-xs text-mist-500 md:inline"
+        title={status}
+      >
+        {status}
+      </span>
+
+      {(onHome || onLibrary) && (
+      <nav className="ml-auto flex items-center gap-1 lg:hidden" aria-label="Sections">
+        <button
+          type="button"
+          onClick={onHome ?? (() => {})}
+          aria-label="Home"
+          title="Home"
+          aria-current={view !== "library" ? "page" : undefined}
+          className={`grid h-9 w-9 place-items-center rounded-full transition-colors ${
+            view !== "library"
+              ? "bg-ink-800 text-mist-100"
+              : "text-mist-400 hover:bg-ink-900 hover:text-mist-100"
+          }`}
+        >
+          <Home className="h-5 w-5" aria-hidden />
+        </button>
+        <button
+          type="button"
+          onClick={onLibrary ?? (() => {})}
+          aria-label="Your Library"
+          title="Your Library"
+          aria-current={view === "library" ? "page" : undefined}
+          className={`grid h-9 w-9 place-items-center rounded-full transition-colors ${
+            view === "library"
+              ? "bg-ink-800 text-mist-100"
+              : "text-mist-400 hover:bg-ink-900 hover:text-mist-100"
+          }`}
+        >
+          <Library className="h-5 w-5" aria-hidden />
+        </button>
+      </nav>
+      )}
+
+      <div className="ml-auto flex items-center lg:ml-0">
         <AuthControls />
       </div>
     </header>

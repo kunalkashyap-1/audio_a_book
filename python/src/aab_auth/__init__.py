@@ -24,8 +24,8 @@ _hasher = PasswordHasher()          # argon2id with library defaults
 # 24 hours and is rotated on every refresh, which resets the 24h window. Token
 # expiration signs the caller out; only an explicit refresh before expiry keeps the
 # session alive. Nothing is usable while signed out.
-ACCESS_TTL_MINUTES = 1440          # 24 hours
-REFRESH_TTL_DAYS = 1               # 24 hours, rotated + extended on refresh
+ACCESS_TTL_MINUTES = 15           # short-lived bearer token; silent refresh renews it
+REFRESH_TTL_DAYS = 1              # absolute 24-hour session, rotated but never extended
 
 
 class InvalidCredentials(AabError):

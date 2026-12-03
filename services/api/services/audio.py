@@ -130,15 +130,42 @@ def request_render(engine: Engine, provider: TTSProvider, chapter_id: str, *,
 
 
 def render_status(settings: Settings, engine: Engine, chapter_id: str) -> tuple[int, dict]:
-    """``(200, manifest)`` when a manifest exists, else ``(202, pending-state)``."""
+    """``(200, manifest)`` when a manifest exists, else ``(202, pending-state)``.
+
+    The pending body includes the render job's state and error. Without them a failed
+    render looks identical to a slow one, so clients poll until their own timeout even
+    though the worker stopped minutes earlier.
+    """
     with engine.connect() as conn:
         render_set = db.active_render_set(conn, chapter_id)
+        job = None
+        if render_set and render_set.get("job_id"):
+            try:
+                job = db.get_job(conn, render_set["job_id"])
+            except AabError:
+                job = None
     if not render_set or not render_set["manifest_path"]:
+        status = render_set["status"] if render_set else "not_started"
+        job_state = job["state"] if job else None
+        job_error = None
+        if job:
+            if job["state"] in {"failed", "cancelled", "dead"}:
+                status = job["state"]
+                error = job.get("error")
+                if isinstance(error, dict):
+                    job_error = error.get("message") or error.get("code")
+                elif error:
+                    job_error = str(error)
+            elif job["state"] == "queued":
+                # A retryable failure is requeued, so do not keep reporting "failed".
+                status = "queued"
         return 202, {
-            "status": render_set["status"] if render_set else "not_started",
+            "status": status,
             "progress": render_set["progress"] if render_set else 0,
             "total": render_set["total"] if render_set else 0,
             "job_id": render_set["job_id"] if render_set else None,
+            "job_state": job_state,
+            "job_error": job_error,
             "render_generation": (render_set.get("render_generation", 1)
                                   if render_set else None),
         }

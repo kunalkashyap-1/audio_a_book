@@ -8,7 +8,7 @@ the API and the web app.
 
 | Request | Upstream |
 |---|---|
-| `/api/*` | `api:8000` (FastAPI — includes `/api/v1/metrics`) |
+| `/api/*` | `api:8000` (FastAPI — `/api/v1/metrics` requires `AAB_METRICS_TOKEN`) |
 | `/media/*` | `api:8000` (media) |
 | `/*` | `web:3000` (Next.js player) |
 

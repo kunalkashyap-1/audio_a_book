@@ -10,3 +10,4 @@ class Health(BaseModel):
     speech: str
     queue: dict
     auth_required: bool
+    accounts_enabled: bool

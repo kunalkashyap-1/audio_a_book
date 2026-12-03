@@ -5,8 +5,8 @@
  * route is /login. If this instance has accounts disabled there is no way to sign in,
  * so we say so plainly instead of silently letting everything through. A session that
  * expires (and cannot be refreshed) drops `user`, which sends the visitor back to
- * /login. After a 24h token the silent refresh keeps a live session going; a closed
- * app returns to /login once the token + refresh window has passed.
+ * /login. After the 15-minute access token expires the silent refresh keeps the session
+ * going; once the absolute 24-hour session ends, a closed app returns to /login.
  */
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect } from "react";

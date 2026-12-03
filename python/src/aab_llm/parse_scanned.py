@@ -222,7 +222,8 @@ def _join_parts(parts: list[str]) -> str:
 
 
 def detect_structure(pdf_path: str, settings: Settings, client: ChatClient | None,
-                     *, ocr_provider: OcrProvider | None = None
+                     *, language: str = "en",
+                     ocr_provider: OcrProvider | None = None
                      ) -> ScannedStructure | None:
     """Read only the front matter: chapter titles + the first chapter's start page.
 
@@ -230,7 +231,7 @@ def detect_structure(pdf_path: str, settings: Settings, client: ChatClient | Non
     then use the legacy full-book path. No LLM call is made when the Contents page
     parses (the common case), so time-to-first-chapter is OCR-bound, not model-bound.
     """
-    provider = ocr_provider or ocr_provider_from_settings(settings)
+    provider = ocr_provider or ocr_provider_from_settings(settings, language=language)
     if provider is None:
         return None
     total = page_count(pdf_path)
@@ -248,7 +249,7 @@ def detect_structure(pdf_path: str, settings: Settings, client: ChatClient | Non
                   if contents_pages else front[:max(5, settings.llm_scan_window)])
         refs = [ChapterRef(number=None, title=entry.title)
                 for entry in identify_chapters(window, client, settings,
-                                               total_pages=total)]
+                                               total_pages=total, language=language)]
     if not refs:
         return None
 
@@ -284,6 +285,7 @@ def _first_chapter_page(pdf_path: str, settings: Settings, provider: OcrProvider
 
 def iter_chapters(pdf_path: str, settings: Settings, structure: ScannedStructure,
                   *, ocr_provider: OcrProvider | None = None,
+                  language: str = "en",
                   on_progress: Callable[[int, int], None] | None = None
                   ) -> Iterator[StreamedChapter]:
     """OCR forward and yield each chapter as soon as its boundary is known.
@@ -292,7 +294,7 @@ def iter_chapters(pdf_path: str, settings: Settings, structure: ScannedStructure
     as their headings appear. Every title gets a yield (empty when OCR never found
     its heading), so the caller's pre-inserted chapter rows stay aligned.
     """
-    provider = ocr_provider or ocr_provider_from_settings(settings)
+    provider = ocr_provider or ocr_provider_from_settings(settings, language=language)
     if provider is None:
         raise OcrError("no OCR provider available")
     total = structure.total_pages
@@ -398,7 +400,7 @@ def parse_scanned_pdf(pdf_path: str, settings: Settings, client: ChatClient,
 
     Returns None when no OCR provider is available (caller falls back to rules).
     """
-    provider = ocr_provider or ocr_provider_from_settings(settings)
+    provider = ocr_provider or ocr_provider_from_settings(settings, language=language)
     if provider is None:
         return None
     total = page_count(pdf_path)
@@ -423,7 +425,8 @@ def parse_scanned_pdf(pdf_path: str, settings: Settings, client: ChatClient,
         pages.extend(window)
 
         if identifying and window:
-            entries = identify_chapters(window, client, settings, total_pages=total)
+            entries = identify_chapters(window, client, settings, total_pages=total,
+                                        language=language)
             if entries:
                 empty_runs = 0
                 for entry in entries:

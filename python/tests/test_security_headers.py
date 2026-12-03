@@ -32,6 +32,14 @@ def test_security_headers_present_on_media_404(settings) -> None:
     assert response.headers["X-Content-Type-Options"] == "nosniff"
 
 
+def test_request_id_is_generated_or_preserved(settings) -> None:
+    client = make_client(settings)
+    generated = client.get("/api/v1/health")
+    assert generated.headers["X-Request-ID"]
+    supplied = client.get("/api/v1/health", headers={"x-request-id": "edge-abc-123"})
+    assert supplied.headers["X-Request-ID"] == "edge-abc-123"
+
+
 def test_hsts_only_for_https_base_url(settings) -> None:
     plain = make_client(settings).get("/api/v1/health")
     assert "strict-transport-security" not in plain.headers

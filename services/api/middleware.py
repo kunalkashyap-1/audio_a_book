@@ -13,6 +13,7 @@ import math
 import re
 import threading
 import time
+import uuid
 from collections import defaultdict, deque
 from typing import Callable
 
@@ -46,6 +47,10 @@ async def http_metrics(request: Request, call_next: Callable) -> Response:
     """Count and time every API request; self-scrape endpoints are excluded."""
     if request.url.path.endswith("/metrics"):
         return await call_next(request)
+    # Correlate client reports, proxy access logs and server logs. An upstream-supplied id
+    # (Caddy, a load balancer) is preserved; otherwise generate one.
+    request_id = request.headers.get("x-request-id") or uuid.uuid4().hex
+    request.state.request_id = request_id
     started = time.perf_counter()
     try:
         response = await call_next(request)
@@ -55,6 +60,7 @@ async def http_metrics(request: Request, call_next: Callable) -> Response:
                          "status": "500"},
                         help_text="HTTP requests served by the API")
         raise
+    response.headers.setdefault("X-Request-ID", request_id)
     elapsed = time.perf_counter() - started
     route = route_template(request)
     aab_metrics.observe("aab_http_request_duration_seconds",

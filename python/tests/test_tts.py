@@ -17,7 +17,8 @@ from aab_providers.fake import FakeProvider
 from aab_providers.kokoro import KokoroProvider
 from aab_providers.router import ProviderRouter, build_provider_chain
 from aab_tts.qc import qc_part, qc_roundtrip
-from aab_tts.voices import persona_candidates, pick_voice, voice_for
+from aab_tts.voices import (persona_candidates, pick_voice, presets_for_language,
+                            voice_for)
 from services.api.app import create_app
 
 SAMPLE = Path(__file__).parent / "fixtures" / "sample.txt"
@@ -455,6 +456,54 @@ def test_voice_for_language_stub() -> None:
                      language="es").preset_id == spanish.preset_id
     # Without a language, the historical pick is unchanged.
     assert voice_for({"role": "base"}, provider, character_id="chr_1").preset_id == base.preset_id
+
+
+class _LanguageBankProvider(FakeProvider):
+    presets = ["en_f", "en_m", "es_f", "es_m"]
+
+    def voice_traits(self) -> dict[str, dict]:
+        return {
+            "en_f": {"gender": "f", "languages": ["en"]},
+            "en_m": {"gender": "m", "languages": ["en"]},
+            "es_f": {"gender": "f", "languages": ["es"]},
+            "es_m": {"gender": "m", "languages": ["es"]},
+        }
+
+
+def test_language_bank_filters_voice_candidates() -> None:
+    provider = _LanguageBankProvider()
+    spanish = voice_for({"role": "base"}, provider, character_id="chr_1",
+                        language="es")
+    english = voice_for({"role": "base"}, provider, character_id="chr_1",
+                        language="en")
+    assert spanish.preset_id in {"es_f", "es_m"}
+    assert english.preset_id in {"en_f", "en_m"}
+    assert {candidate.preset_id for candidate in
+            persona_candidates({"language": "es"}, provider)} <= {"es_f", "es_m"}
+    # A bank with no match keeps the full bank rather than failing.
+    assert presets_for_language(["en_f"], {"en_f": {"languages": ["en"]}}, "es") == \
+        ["en_f"]
+
+
+def test_ensure_voices_uses_the_book_language_bank(engine) -> None:
+    provider = _LanguageBankProvider()
+    traits = provider.voice_traits()
+    with engine.begin() as conn:
+        work = db.create_work(conn, title="Don Quijote", author=None, language="es",
+                              rights_basis="public_domain_us")
+        db.insert_characters(conn, work["id"], [
+            {"name": "Alonso", "persona": {"gender_presentation": "m",
+                                           "gender_confidence": 0.9}},
+            {"name": "Sancha", "persona": {"gender_presentation": "f",
+                                           "gender_confidence": 0.9}},
+        ])
+        db.ensure_voices(conn, work["id"], provider.model_id, provider.presets,
+                         voice_traits=traits, language="es")
+        profiles = db.list_voice_profiles(conn, work["id"])
+
+    assert {profile["preset_id"] for profile in profiles} <= {"es_f", "es_m"}
+    assert next(profile for profile in profiles
+                if profile["character_id"] is None)["preset_id"] in {"es_f", "es_m"}
 
 
 def test_multilingual_flag_renders(settings, engine) -> None:

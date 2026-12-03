@@ -1,7 +1,8 @@
 """Auth routes: register, login, refresh (rotating), logout, me.
 
-Mounted under ``/api/v1/auth``. The refresh token travels only in an
-``aab_refresh`` HttpOnly cookie; access tokens are bearer JWTs sent in
+Mounted under ``/api/v1/auth``. Browser clients keep the refresh token in an
+``aab_refresh`` HttpOnly cookie; native clients use the ``/mobile/*`` routes and keep the
+rotating refresh token in secure device storage. Access tokens are bearer JWTs sent in
 ``Authorization: Bearer <token>``. Routes return 403 ``auth_disabled`` when
 ``AAB_JWT_SECRET`` is unset.
 """
@@ -12,7 +13,8 @@ from fastapi import APIRouter, Depends, Request, Response
 
 from aab_core import Settings
 from services.api.dependencies import get_caller, get_engine, get_settings, require_user
-from services.api.schemas.auth import Credentials, TokenPair, UserOut
+from services.api.schemas.auth import (Credentials, MobileTokenPair, PasswordChange,
+                                       RefreshToken, TokenPair, UserOut)
 from services.api.services import auth as auth_service
 
 router = APIRouter(tags=["auth"])
@@ -78,7 +80,70 @@ def logout(response: Response, request: Request,
     _clear_refresh_cookie(response)
 
 
+# ---------------------------------------------------------------- native clients
+#
+# The browser flow above relies on an HttpOnly cookie, which is not portable to native
+# HTTP stacks (and background media downloads). These routes return the same rotating
+# refresh token in the body instead; the client is responsible for storing it in the
+# platform keystore. They never set a cookie, so a mobile session cannot leak into a
+# shared browser jar.
+
+@router.post("/mobile/register", status_code=201, response_model=MobileTokenPair)
+def mobile_register(credentials: Credentials,
+                    settings: Settings = Depends(get_settings),
+                    engine=Depends(get_engine)) -> dict:
+    return auth_service.register(settings, engine, email=credentials.email,
+                                 password=credentials.password)
+
+
+@router.post("/mobile/login", response_model=MobileTokenPair)
+def mobile_login(credentials: Credentials, request: Request,
+                 settings: Settings = Depends(get_settings),
+                 engine=Depends(get_engine)) -> dict:
+    return auth_service.login(settings, engine, email=credentials.email,
+                              password=credentials.password,
+                              client_ip=_client_ip(request))
+
+
+@router.post("/mobile/refresh", response_model=MobileTokenPair)
+def mobile_refresh(payload: RefreshToken,
+                   settings: Settings = Depends(get_settings),
+                   engine=Depends(get_engine)) -> dict:
+    return auth_service.refresh(settings, engine,
+                                refresh_token=payload.refresh_token)
+
+
+@router.post("/mobile/logout", status_code=204)
+def mobile_logout(payload: RefreshToken,
+                  settings: Settings = Depends(get_settings),
+                  engine=Depends(get_engine)) -> None:
+    auth_service.logout(settings, engine, refresh_token=payload.refresh_token)
+
+
 @router.get("/me", response_model=UserOut)
 def me(request: Request, caller=Depends(require_user),
        engine=Depends(get_engine)) -> dict:
     return auth_service.me(engine, caller.user_id)
+
+
+@router.get("/export")
+def export_account(caller=Depends(require_user),
+                   engine=Depends(get_engine)) -> dict:
+    """Download the signed-in account's library, progress and bookmarks as JSON."""
+    return auth_service.export_account(engine, caller.user_id)
+
+
+@router.post("/password", status_code=204)
+def change_password(payload: PasswordChange, response: Response,
+                    caller=Depends(require_user),
+                    settings: Settings = Depends(get_settings),
+                    engine=Depends(get_engine)) -> None:
+    """Change the signed-in account's password and revoke all refresh sessions.
+
+    The current access token remains valid until its short 15-minute expiry; every device
+    must sign in again once it tries to refresh.
+    """
+    auth_service.change_password(
+        settings, engine, user_id=caller.user_id,
+        current_password=payload.current_password, new_password=payload.new_password)
+    _clear_refresh_cookie(response)

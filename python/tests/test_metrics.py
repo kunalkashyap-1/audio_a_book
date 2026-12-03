@@ -1,11 +1,16 @@
-"""Metrics module tests: exposition format, DB samples, worker server."""
+"""Metrics module tests: exposition format, DB samples, worker server, scrape auth."""
 
 from __future__ import annotations
 
+import dataclasses
+import urllib.error
 import urllib.request
+
+from fastapi.testclient import TestClient
 
 import aab_db as db
 from aab_metrics import Registry
+from services.api.app import create_app
 
 
 def test_counter_render() -> None:
@@ -81,6 +86,63 @@ def test_worker_metrics_server_serves_prometheus_text(engine, settings) -> None:
             f"http://127.0.0.1:{port}/metrics").read().decode()
         assert "aab_media_bytes" in body
         assert "aab_users_total" in body
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_api_metrics_require_admin_when_accounts_are_enabled(settings) -> None:
+    secured = dataclasses.replace(settings, admin_token="secret")
+    client = TestClient(create_app(secured))
+    assert client.get("/api/v1/metrics").status_code == 401
+    assert client.get("/api/v1/metrics",
+                      headers={"x-admin-token": "wrong"}).status_code == 401
+    assert client.get("/api/v1/metrics",
+                      headers={"x-admin-token": "secret"}).status_code == 200
+
+
+def test_api_metrics_use_scoped_scrape_token(settings) -> None:
+    secured = dataclasses.replace(settings, admin_token="secret",
+                                  metrics_token="scrape-token")
+    client = TestClient(create_app(secured))
+    assert client.get("/api/v1/metrics").status_code == 401
+    assert client.get("/api/v1/metrics",
+                      headers={"authorization": "Bearer wrong"}).status_code == 401
+    response = client.get("/api/v1/metrics",
+                          headers={"authorization": "Bearer scrape-token"})
+    assert response.status_code == 200
+    assert "aab_media_bytes" in response.text
+    # The operator token is not the scrape credential.
+    assert client.get("/api/v1/metrics",
+                      headers={"x-admin-token": "secret"}).status_code == 401
+
+
+def test_open_instance_metrics_stay_available(settings) -> None:
+    client = TestClient(create_app(settings))
+    response = client.get("/api/v1/metrics")
+    assert response.status_code == 200
+    assert "aab_media_bytes" in response.text
+
+
+def test_worker_metrics_server_requires_scrape_token(engine, settings) -> None:
+    from services.worker.worker.metrics_server import start_metrics_server
+
+    secured = dataclasses.replace(settings, metrics_token="scrape-token")
+    server = start_metrics_server(secured, port=0)
+    try:
+        assert server is not None
+        port = server.server_address[1]
+        url = f"http://127.0.0.1:{port}/metrics"
+        try:
+            urllib.request.urlopen(url)
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 401
+        else:
+            raise AssertionError("unauthenticated scrape should be rejected")
+        request = urllib.request.Request(
+            url, headers={"Authorization": "Bearer scrape-token"})
+        body = urllib.request.urlopen(request).read().decode()
+        assert "aab_media_bytes" in body
     finally:
         server.shutdown()
         server.server_close()

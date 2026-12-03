@@ -20,24 +20,85 @@ from . import AudioPart, ProviderError, ProviderUnavailable, TTSLine, TTSProvide
 log = logging.getLogger("aab.tts")
 
 VOICE_BANK = [
+    # English (US/UK) — the original casting bank.
     "af_heart", "am_michael", "bf_emma", "bm_george", "af_bella",
     "am_adam", "bf_isabella", "bm_lewis", "af_nicole", "am_onyx",
+    # Multilingual bank; `languages` in VOICE_TRAITS drives the per-language pick.
+    "ef_dora", "em_alex", "ff_siwis", "hf_alpha", "hm_omega",
+    "if_sara", "im_nicola", "pf_dora", "pm_alex", "jf_alpha",
+    "jm_kumo", "zf_xiaobei", "zm_yunjian",
 ]
 _LANGS = {"en": "en-us", "en-us": "en-us", "en-gb": "en-gb", "es": "es",
           "fr": "fr-fr", "it": "it", "pt": "pt-br", "hi": "hi", "ja": "ja", "zh": "cmn"}
+_SUPPORTED_LANGS = frozenset({"en", "es", "fr", "it", "pt", "hi", "ja", "zh"})
+
+
+def _base_lang(code: str | None) -> str:
+    return (code or "en").strip().lower().replace("_", "-").split("-")[0]
+
+
+def _voice_for_language(requested: str, language: str | None,
+                        available: list[str]) -> str:
+    """Keep the persona voice when it speaks ``language``, else use a compatible one."""
+    want = _base_lang(language)
+    traits = VOICE_TRAITS.get(requested) or {}
+    languages = traits.get("languages")
+    if not languages or want in {_base_lang(code) for code in languages}:
+        return requested
+    for candidate in available:
+        candidate_langs = (VOICE_TRAITS.get(candidate) or {}).get("languages") or []
+        if want in {_base_lang(code) for code in candidate_langs}:
+            return candidate
+    return requested
 # Explicit casting metadata. The prefixes are conventional (af/am = US, bf/bm = UK), but
 # keeping the map here means the rest of the app never has to parse vendor voice names.
 VOICE_TRAITS: dict[str, dict] = {
-    "af_heart": {"gender": "f", "accent": "us", "age": "adult", "tags": ["warm", "calm"]},
-    "af_bella": {"gender": "f", "accent": "us", "age": "adult", "tags": ["bright", "expressive"]},
-    "af_nicole": {"gender": "f", "accent": "us", "age": "adult", "tags": ["clear", "neutral"]},
-    "bf_emma": {"gender": "f", "accent": "gb", "age": "adult", "tags": ["warm", "calm"]},
-    "bf_isabella": {"gender": "f", "accent": "gb", "age": "adult", "tags": ["expressive"]},
-    "am_michael": {"gender": "m", "accent": "us", "age": "adult", "tags": ["warm", "deep"]},
-    "am_adam": {"gender": "m", "accent": "us", "age": "adult", "tags": ["neutral"]},
-    "am_onyx": {"gender": "m", "accent": "us", "age": "adult", "tags": ["deep", "steady"]},
-    "bm_george": {"gender": "m", "accent": "gb", "age": "adult", "tags": ["warm"]},
-    "bm_lewis": {"gender": "m", "accent": "gb", "age": "adult", "tags": ["deep", "steady"]},
+    "af_heart": {"gender": "f", "accent": "us", "age": "adult",
+                 "tags": ["warm", "calm"], "languages": ["en"]},
+    "af_bella": {"gender": "f", "accent": "us", "age": "adult",
+                 "tags": ["bright", "expressive"], "languages": ["en"]},
+    "af_nicole": {"gender": "f", "accent": "us", "age": "adult",
+                  "tags": ["clear", "neutral"], "languages": ["en"]},
+    "bf_emma": {"gender": "f", "accent": "gb", "age": "adult",
+                "tags": ["warm", "calm"], "languages": ["en"]},
+    "bf_isabella": {"gender": "f", "accent": "gb", "age": "adult",
+                    "tags": ["expressive"], "languages": ["en"]},
+    "am_michael": {"gender": "m", "accent": "us", "age": "adult",
+                   "tags": ["warm", "deep"], "languages": ["en"]},
+    "am_adam": {"gender": "m", "accent": "us", "age": "adult",
+                "tags": ["neutral"], "languages": ["en"]},
+    "am_onyx": {"gender": "m", "accent": "us", "age": "adult",
+                "tags": ["deep", "steady"], "languages": ["en"]},
+    "bm_george": {"gender": "m", "accent": "gb", "age": "adult",
+                  "tags": ["warm"], "languages": ["en"]},
+    "bm_lewis": {"gender": "m", "accent": "gb", "age": "adult",
+                 "tags": ["deep", "steady"], "languages": ["en"]},
+    "ef_dora": {"gender": "f", "age": "adult", "tags": ["warm"],
+                "languages": ["es"]},
+    "em_alex": {"gender": "m", "age": "adult", "tags": ["neutral"],
+                "languages": ["es"]},
+    "ff_siwis": {"gender": "f", "age": "adult", "tags": ["clear"],
+                 "languages": ["fr"]},
+    "hf_alpha": {"gender": "f", "age": "adult", "tags": ["warm"],
+                 "languages": ["hi"]},
+    "hm_omega": {"gender": "m", "age": "adult", "tags": ["steady"],
+                 "languages": ["hi"]},
+    "if_sara": {"gender": "f", "age": "adult", "tags": ["bright"],
+                "languages": ["it"]},
+    "im_nicola": {"gender": "m", "age": "adult", "tags": ["neutral"],
+                  "languages": ["it"]},
+    "pf_dora": {"gender": "f", "age": "adult", "tags": ["warm"],
+                "languages": ["pt"]},
+    "pm_alex": {"gender": "m", "age": "adult", "tags": ["neutral"],
+                "languages": ["pt"]},
+    "jf_alpha": {"gender": "f", "age": "adult", "tags": ["clear"],
+                 "languages": ["ja"]},
+    "jm_kumo": {"gender": "m", "age": "adult", "tags": ["steady"],
+                "languages": ["ja"]},
+    "zf_xiaobei": {"gender": "f", "age": "adult", "tags": ["bright"],
+                   "languages": ["zh"]},
+    "zm_yunjian": {"gender": "m", "age": "adult", "tags": ["neutral"],
+                   "languages": ["zh"]},
 }
 _CUDA = "CUDAExecutionProvider"
 _CPU = "CPUExecutionProvider"
@@ -169,6 +230,16 @@ class KokoroProvider(TTSProvider):
     def synthesize(self, lines: list[TTSLine], voice: Voice) -> list[AudioPart]:
         import numpy as np
 
+        unsupported = sorted({_base_lang(line.lang) for line in lines} - _SUPPORTED_LANGS)
+        if unsupported:
+            # Kokoro has no phonemizer for these; synthesising anyway would narrate the
+            # text with English pronunciation. Let the provider chain try a real
+            # multilingual engine (supertonic3) instead of shipping gibberish.
+            raise ProviderUnavailable(
+                "kokoro cannot narrate "
+                + ", ".join(unsupported)
+                + "; install/select supertonic3 for this language")
+
         requested = voice.preset_id or self.presets[0]
         available = self._voices()
         if requested not in available:
@@ -179,9 +250,10 @@ class KokoroProvider(TTSProvider):
             for line in lines:
                 speed = voice.speed * {"slow": 0.9, "fast": 1.1}.get(line.pace, 1.0)
                 speed = max(0.6, min(1.6, speed))
-                lang = _LANGS.get(line.lang.lower(), "en-us")
+                lang = _LANGS[_base_lang(line.lang)]
+                voice_id = _voice_for_language(requested, line.lang, available)
                 samples, sr = self._kokoro.create(
-                    line.text, voice=requested, speed=speed, lang=lang)
+                    line.text, voice=voice_id, speed=speed, lang=lang)
                 pcm = (np.clip(samples, -1.0, 1.0) * 32767).astype("<i2").tobytes()
                 duration_ms = int(len(samples) / sr * 1000)
                 parts.append(AudioPart(line_id=line.line_id, pcm=pcm,

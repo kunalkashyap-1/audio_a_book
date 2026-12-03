@@ -68,6 +68,18 @@ def check(settings: Settings, *, role: str = "api",
         issues.append(Issue(
             "warning", "weak_admin_token",
             "AAB_ADMIN_TOKEN is short; use at least 16 random characters"))
+    if settings.metrics_token and len(settings.metrics_token) < 16:
+        issues.append(Issue(
+            "warning", "weak_metrics_token",
+            "AAB_METRICS_TOKEN is short; use at least 16 random characters"))
+    if not settings.metrics_token:
+        detail = ("the metrics endpoints are unauthenticated"
+                  if not settings.admin_token and not settings.jwt_secret
+                  else "Prometheus must send an admin credential")
+        issues.append(Issue(
+            "warning", "metrics_token",
+            f"AAB_METRICS_TOKEN is empty; {detail}. Set a scoped scrape token for "
+            "production."))
 
     try:
         secretbox.master_key(settings.home, settings.secrets_key)

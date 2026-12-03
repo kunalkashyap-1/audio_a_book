@@ -6,8 +6,10 @@
  * components. All network calls go through `api`, so API shapes stay generated.
  */
 import { useCallback, useEffect, useRef, useState } from "react";
+import { X } from "lucide-react";
 import type {
   BookDetail as BookDetailType,
+  BookProgress,
   BookSummary,
   BookmarkOut,
   ChapterManifest,
@@ -23,21 +25,47 @@ import {
 import { hueFor } from "@/lib/cover";
 import { useMediaSession } from "@/lib/useMediaSession";
 import { BookDetail } from "./BookDetail";
+import { BrowseView } from "./BrowseView";
 import { Header } from "./Header";
+import { LibraryView } from "./LibraryView";
 import { PlayerBar } from "./PlayerBar";
 import { Sidebar } from "./Sidebar";
+
+type View = "browse" | "library" | "book";
+
+function pushUrl(url: string): void {
+  if (typeof window === "undefined") return;
+  const current = `${window.location.pathname}${window.location.search}`;
+  if (current === url) return;
+  window.history.pushState({}, "", url);
+}
+
+function playableChapter(detail: BookDetailType): string | null {
+  const first = detail.chapters.find(
+    (chapter) => chapter.status !== "processing" && chapter.status !== "empty",
+  );
+  return first?.id ?? detail.chapters[0]?.id ?? null;
+}
 
 export function PlayerApp() {
   const [health, setHealth] = useState<Health | null>(null);
   const [books, setBooks] = useState<BookSummary[]>([]);
+  const [booksLoading, setBooksLoading] = useState(true);
+  const [libraryIds, setLibraryIds] = useState<Set<string>>(() => new Set());
+  const [hiddenBooks, setHiddenBooks] = useState<BookSummary[]>([]);
+  const [view, setView] = useState<View>("browse");
   const [bookId, setBookId] = useState<string | null>(null);
   const [book, setBook] = useState<BookDetailType | null>(null);
+  const [bookProgress, setBookProgress] = useState<BookProgress | null>(null);
+  const [uploadOpen, setUploadOpen] = useState(false);
   const [playingId, setPlayingId] = useState<string | null>(null);
+  // The detail for the book that owns the audio: opening another book while
+  // listening must not clear the bar or misroute next/previous.
+  const [playbackBook, setPlaybackBook] = useState<BookDetailType | null>(null);
   const [manifest, setManifest] = useState<ChapterManifest | null>(null);
   const [nowState, setNowState] = useState("");
   const [progressPct, setProgressPct] = useState(0);
   const [chapterStates, setChapterStates] = useState<Record<string, string>>({});
-  const [search, setSearch] = useState("");
   const [error, setError] = useState("");
   const [generating, setGenerating] = useState(false);
   const [bookmarks, setBookmarks] = useState<BookmarkOut[]>([]);
@@ -67,6 +95,11 @@ export function PlayerApp() {
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const lastSavedRef = useRef(0);
   const prefetchInFlight = useRef(false);
+  const listViewRef = useRef<"browse" | "library">("browse");
+
+  useEffect(() => () => {
+    if (pollRef.current) clearInterval(pollRef.current);
+  }, []);
 
   const setChapterState = useCallback((id: string, text: string) => {
     setChapterStates((previous) => ({ ...previous, [id]: text }));
@@ -78,19 +111,61 @@ export function PlayerApp() {
       setBooks(page.items);
     } catch (err) {
       setError(messageOf(err));
+    } finally {
+      setBooksLoading(false);
     }
   }, []);
 
-  const openBook = useCallback(async (id: string) => {
+  const loadLibrary = useCallback(async () => {
+    if (!getAccessToken()) return;
+    try {
+      const page = await api.library();
+      setLibraryIds(new Set(page.items.map((item) => item.id)));
+    } catch {
+      // A signed-in user can still browse when the shelf call fails transiently.
+    }
+  }, []);
+
+  const loadHidden = useCallback(async () => {
+    if (!getAccessToken()) return;
+    try {
+      const page = await api.hiddenBooks();
+      setHiddenBooks(page.items);
+    } catch {
+      // Hidden is a convenience view; a transient failure must not block browsing.
+    }
+  }, []);
+
+  const loadProgress = useCallback(async (workId: string) => {
+    try {
+      setBookProgress(await api.bookProgress(workId));
+    } catch {
+      setBookProgress(null);
+    }
+  }, []);
+
+  const loadBookmarks = useCallback(async () => {
+    try {
+      const page = await api.bookmarks();
+      setBookmarks(page.items);
+    } catch {
+      // Best-effort: keep the previous list on transient errors.
+    }
+  }, []);
+
+  const openBook = useCallback(async (id: string, options?: { push?: boolean }) => {
     try {
       const detail = await api.book(id);
       setBookId(id);
       setBook(detail);
+      setView("book");
       setError("");
+      if (options?.push !== false) pushUrl(`/?book=${encodeURIComponent(id)}`);
+      void loadProgress(id);
     } catch (err) {
       setError(messageOf(err));
     }
-  }, []);
+  }, [loadProgress]);
 
   const refreshBook = useCallback(async () => {
     if (!bookId) return;
@@ -101,7 +176,7 @@ export function PlayerApp() {
     }
   }, [bookId]);
 
-  // Boot: health, catalogue, and an optional ?book=<id> deep link from the library.
+  // Boot: health, catalogue, shelf, bookmarks, and a deep link (?book= / ?view=library).
   useEffect(() => {
     let cancelled = false;
     void (async () => {
@@ -111,17 +186,23 @@ export function PlayerApp() {
         // health text falls back to "offline"
       }
       await loadBooks();
+      void loadLibrary();
+      void loadHidden();
       void loadBookmarks();
-      const requested =
-        typeof window !== "undefined"
-          ? new URLSearchParams(window.location.search).get("book")
-          : null;
-      if (requested && !cancelled) await openBook(requested);
+      if (cancelled || typeof window === "undefined") return;
+      const params = new URLSearchParams(window.location.search);
+      const requested = params.get("book");
+      if (requested) {
+        await openBook(requested, { push: false });
+      } else if (params.get("view") === "library") {
+        listViewRef.current = "library";
+        setView("library");
+      }
     })();
     return () => {
       cancelled = true;
     };
-  }, [loadBooks, openBook]);
+  }, [loadBooks, loadLibrary, loadHidden, loadBookmarks, openBook]);
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -143,6 +224,23 @@ export function PlayerApp() {
     },
     [],
   );
+
+  // Browser back/forward: keep the visible view in sync with the URL.
+  useEffect(() => {
+    const onPop = () => {
+      const params = new URLSearchParams(window.location.search);
+      const requested = params.get("book");
+      if (requested) {
+        void openBook(requested, { push: false });
+        return;
+      }
+      const next = params.get("view") === "library" ? "library" : "browse";
+      listViewRef.current = next;
+      setView(next);
+    };
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, [openBook]);
 
   // Start playback from a finished manifest, restoring the saved position first.
   const start = useCallback(
@@ -192,18 +290,17 @@ export function PlayerApp() {
     [refreshBook, setChapterState],
   );
 
-  // poll a rendering chapter until its manifest is ready.
+  // Poll a rendering chapter until its manifest is ready. There is deliberately no
+  // wall-clock cap: an edge-class CPU can take hours for a long chapter, and a fixed
+  // "timeout" only hides a healthy, progressing job. We stop on a manifest, on a
+  // terminal job failure, and otherwise keep going; a stall is surfaced as a note.
   const startPolling = useCallback(
     (chapterId: string) => {
       if (pollRef.current) clearInterval(pollRef.current);
-      let attempts = 0;
+      let lastProgress = -1;
+      let lastStatus = "";
+      let lastChangeAt = Date.now();
       pollRef.current = setInterval(() => {
-        attempts += 1;
-        if (attempts > 400) {
-          if (pollRef.current) clearInterval(pollRef.current);
-          setNowState("render timed out");
-          return;
-        }
         void (async () => {
           try {
             const { status, data } = await api.renderStatus(chapterId);
@@ -213,13 +310,30 @@ export function PlayerApp() {
               return;
             }
             const info = data as RenderPending;
+            // A terminal job failure is not a timeout: stop polling and show why.
+            if (info.status === "failed" || info.status === "dead"
+                || info.status === "cancelled") {
+              if (pollRef.current) clearInterval(pollRef.current);
+              setChapterState(chapterId, "failed");
+              setNowState(info.job_error
+                ? `render failed: ${info.job_error}`
+                : "render failed");
+              return;
+            }
+            if (info.progress !== lastProgress || info.status !== lastStatus) {
+              lastProgress = info.progress;
+              lastStatus = info.status;
+              lastChangeAt = Date.now();
+            }
+            const idleMin = Math.floor((Date.now() - lastChangeAt) / 60_000);
+            const note = idleMin >= 10 ? ` · no change for ${idleMin} min` : "";
             if (info.total) {
               setChapterState(chapterId, `${info.progress}/${info.total}`);
-              setNowState(`rendering ${info.progress}/${info.total}`);
+              setNowState(`rendering ${info.progress}/${info.total}${note}`);
               setProgressPct((100 * info.progress) / info.total);
             } else {
               setChapterState(chapterId, info.status || "queued");
-              setNowState(info.status || "queued");
+              setNowState(`${info.status || "queued"}${note}`);
             }
           } catch {
             // Keep polling through transient errors.
@@ -231,7 +345,8 @@ export function PlayerApp() {
   );
 
   const playChapter = useCallback(
-    async (chapterId: string) => {
+    async (chapterId: string, fromBook?: BookDetailType) => {
+      if (fromBook) setPlaybackBook(fromBook);
       if (pollRef.current) clearInterval(pollRef.current);
       const audio = audioRef.current;
       if (audio) {
@@ -264,13 +379,13 @@ export function PlayerApp() {
   );
 
   const prevChapter = useCallback(() => {
-    const chapters = book?.chapters ?? [];
+    const chapters = playbackBook?.chapters ?? [];
     const index = chapters.findIndex((chapter) => chapter.id === playingId);
-    if (index > 0) void playChapter(chapters[index - 1].id);
-  }, [book, playingId, playChapter]);
+    if (index > 0) void playChapter(chapters[index - 1].id, playbackBook ?? undefined);
+  }, [playbackBook, playingId, playChapter]);
 
   const nextChapter = useCallback(() => {
-    const chapters = book?.chapters ?? [];
+    const chapters = playbackBook?.chapters ?? [];
     const index = chapters.findIndex((chapter) => chapter.id === playingId);
     if (index >= 0 && index + 1 < chapters.length) {
       const nextId = chapters[index + 1].id;
@@ -280,9 +395,54 @@ export function PlayerApp() {
         void start(nextId, prefetched.manifest);
         return;
       }
-      void playChapter(nextId);
+      void playChapter(nextId, playbackBook ?? undefined);
     }
-  }, [book, playingId, prefetched, playChapter, start]);
+  }, [playbackBook, playingId, prefetched, playChapter, start]);
+
+  // Card play button: open the book and start its first renderable chapter.
+  const playBook = useCallback(
+    async (id: string) => {
+      try {
+        const detail = await api.book(id);
+        setBookId(id);
+        setBook(detail);
+        setView("book");
+        setError("");
+        pushUrl(`/?book=${encodeURIComponent(id)}`);
+        let resume: string | null = playableChapter(detail);
+        try {
+          const progress = await api.bookProgress(id);
+          setBookProgress(progress);
+          if (progress.last) resume = progress.last.chapter_id;
+        } catch {
+          // No saved position: start at the first renderable chapter.
+        }
+        if (resume) void playChapter(resume, detail);
+      } catch (err) {
+        setError(messageOf(err));
+      }
+    },
+    [loadProgress, playChapter],
+  );
+
+  // Card play button: play/resume this book, or pause it when it is the one playing.
+  const toggleBookPlayback = useCallback(
+    async (id: string) => {
+      if (playbackBook?.work.id === id && playingId) {
+        const audio = audioRef.current;
+        if (!audio) return;
+        if (audio.ended) {
+          void playChapter(playingId, playbackBook);
+          return;
+        }
+        if (audio.paused) void audio.play().catch(() => {});
+        else audio.pause();
+        return;
+      }
+      await playBook(id);
+    },
+    [playbackBook, playingId, playBook, playChapter],
+  );
 
   const setRate = useCallback((value: number) => {
     setRateState(value);
@@ -314,15 +474,6 @@ export function PlayerApp() {
     return () => clearInterval(timer);
   }, [sleepUntil, setSleepUntil]);
 
-  const loadBookmarks = useCallback(async () => {
-    try {
-      const page = await api.bookmarks();
-      setBookmarks(page.items);
-    } catch {
-      // Best-effort: keep the previous list on transient errors.
-    }
-  }, []);
-
   const bookmarkCurrent = useCallback(() => {
     const chapterId = playingId ?? book?.chapters[0]?.id;
     if (!chapterId) return;
@@ -347,8 +498,8 @@ export function PlayerApp() {
       }
       return;
     }
-    void playChapter(bm.chapter_id);
-  }, [manifest, playingId, playChapter]);
+    void playChapter(bm.chapter_id, book ?? undefined);
+  }, [book, manifest, playingId, playChapter]);
 
   const deleteBookmark = useCallback((chapterId: string) => {
     void api
@@ -373,7 +524,7 @@ export function PlayerApp() {
   const prefetchNext = useCallback(
     (currentChapterId: string) => {
       if (prefetchInFlight.current || prefetched) return;
-      const chapters = book?.chapters ?? [];
+      const chapters = playbackBook?.chapters ?? [];
       const index = chapters.findIndex((chapter) => chapter.id === currentChapterId);
       const next = index >= 0 ? chapters[index + 1] : undefined;
       if (!next) return;
@@ -390,7 +541,7 @@ export function PlayerApp() {
         prefetchInFlight.current = false;
       })();
     },
-    [book, prefetched],
+    [playbackBook, prefetched],
   );
 
   const onTimeUpdate = useCallback(() => {
@@ -434,20 +585,125 @@ export function PlayerApp() {
     async (id: string) => {
       await loadBooks();
       await openBook(id);
+      setUploadOpen(false);
       setTimeout(() => {
         void api
           .book(id)
-          .then(setBook)
+          .then((detail) => {
+            setBook(detail);
+            void loadLibrary();
+          })
           .catch(() => {});
       }, 2500);
     },
-    [loadBooks, openBook],
+    [loadBooks, loadLibrary, openBook],
   );
 
-  const playing = book?.chapters.find((chapter) => chapter.id === playingId) ?? null;
+  const toggleLibrary = useCallback(async () => {
+    const id = book?.work.id;
+    if (!id) return;
+    const has = libraryIds.has(id);
+    try {
+      if (has) {
+        await api.libraryRemove(id);
+        setLibraryIds((previous) => {
+          const next = new Set(previous);
+          next.delete(id);
+          return next;
+        });
+      } else {
+        await api.libraryAdd(id);
+        setLibraryIds((previous) => new Set(previous).add(id));
+        // A hidden book is absent from the catalogue list; adding it back unhides it.
+        void loadBooks();
+        void loadHidden();
+      }
+    } catch (err) {
+      setError(messageOf(err));
+    }
+  }, [book, libraryIds, loadBooks, loadHidden]);
+
+  const removeFromLibrary = useCallback(async (id: string) => {
+    try {
+      await api.libraryRemove(id);
+      setLibraryIds((previous) => {
+        const next = new Set(previous);
+        next.delete(id);
+        return next;
+      });
+    } catch (err) {
+      setError(messageOf(err));
+    }
+  }, []);
+
+  const goHome = useCallback(() => {
+    listViewRef.current = "browse";
+    setView("browse");
+    pushUrl("/");
+  }, []);
+
+  const goLibrary = useCallback(() => {
+    listViewRef.current = "library";
+    setView("library");
+    pushUrl("/?view=library");
+  }, []);
+
+  const goBack = useCallback(() => {
+    if (listViewRef.current === "library") {
+      setView("library");
+      pushUrl("/?view=library");
+    } else {
+      setView("browse");
+      pushUrl("/");
+    }
+  }, []);
+
+  const hideBook = useCallback(async (id: string) => {
+    const title =
+      books.find((item) => item.id === id)?.title ??
+      hiddenBooks.find((item) => item.id === id)?.title ??
+      (book?.work.id === id ? book.work.title : "this book");
+    if (!window.confirm(
+      `Remove “${title}” from your home?\n\n` +
+      "It stays available to other listeners and you can restore it from “Hidden from " +
+      "your home” in your Library. Its audio is kept.",
+    )) return;
+    try {
+      await api.hideBook(id);
+      setBooks((previous) => previous.filter((item) => item.id !== id));
+      setLibraryIds((previous) => {
+        const next = new Set(previous);
+        next.delete(id);
+        return next;
+      });
+      void loadHidden();
+      if (bookId === id) goBack();
+    } catch (err) {
+      setError(messageOf(err));
+    }
+  }, [books, hiddenBooks, book, bookId, goBack, loadHidden]);
+
+  const restoreBook = useCallback(async (id: string) => {
+    try {
+      await api.unhideBook(id);
+      setHiddenBooks((previous) => previous.filter((item) => item.id !== id));
+      await loadBooks();
+    } catch (err) {
+      setError(messageOf(err));
+    }
+  }, [loadBooks]);
+
+  const playing =
+    playbackBook?.chapters.find((chapter) => chapter.id === playingId) ?? null;
+  const playingBookId = playing ? playbackBook?.work.id ?? null : null;
+  const libraryBooks = books.filter((item) => libraryIds.has(item.id));
+  const heroHue = hueFor(book?.work.title ?? playing?.title ?? "Open Audio Book");
+  const coverUrl = playbackBook?.work.cover_url
+    ? mediaUrl(playbackBook.work.cover_url)
+    : null;
 
   useMediaSession({
-    book,
+    book: playbackBook,
     playing,
     audioRef,
     onNext: nextChapter,
@@ -508,70 +764,105 @@ export function PlayerApp() {
     return () => window.removeEventListener("keydown", onKey);
   }, [playing, audioRef, nextChapter, prevChapter]);
 
-  const heroHue = hueFor(book?.work.title ?? playing?.title ?? "Open Audio Book");
-
   return (
-    <div
-      className="hero-tint min-h-screen transition-[background] duration-700"
-      style={{ "--hero-hue": heroHue } as React.CSSProperties}
-    >
-      <Header health={health} />
+    <div className="flex h-[100dvh] flex-col overflow-hidden bg-ink-950">
+      <Header health={health} view={view} onHome={goHome} onLibrary={goLibrary} />
 
-      {error && (
-        <div className="mx-5 mt-3 flex items-center justify-between gap-3 rounded-lg border border-rose-400/40 bg-rose-400/10 px-4 py-2 text-sm text-rose-400">
-          <span>{error}</span>
-          <button type="button" aria-label="Dismiss" onClick={() => setError("")}>
-            ✕
-          </button>
-        </div>
-      )}
-
-      <main className="grid pb-28 lg:grid-cols-[300px_minmax(0,1fr)] lg:pb-32">
+      <div className="flex min-h-0 flex-1">
         <Sidebar
-          books={books}
-          activeId={bookId}
-          search={search}
-          onSearch={setSearch}
-          onRefresh={() => void loadBooks()}
+          view={view}
+          activeId={view === "book" ? bookId : null}
+          libraryBooks={libraryBooks}
+          uploadOpen={uploadOpen}
+          onUploadOpenChange={setUploadOpen}
+          onHome={goHome}
+          onLibrary={goLibrary}
           onOpen={(id) => void openBook(id)}
           onUploaded={(id) => void onUploaded(id)}
         />
 
-        <section className="min-w-0 max-w-5xl p-4 sm:p-6 lg:p-8">
-          {book ? (
-            <BookDetail
-              book={book}
-              playingId={playingId}
-              chapterStates={chapterStates}
-              onPlay={(id) => void playChapter(id)}
-              onGenerate={() => void generateAll()}
-              generating={generating}
-              bookmarks={bookmarks}
-              onBookmarkCurrent={bookmarkCurrent}
-              onOpenBookmark={openBookmark}
-              onDeleteBookmark={deleteBookmark}
-            />
-          ) : (
-            <p className="text-mist-400">Choose a book to begin.</p>
-          )}
+        <main
+          className="hero-tint min-h-0 flex-1 overflow-y-auto transition-[background] duration-700"
+          style={{ "--hero-hue": heroHue } as React.CSSProperties}
+        >
+          <div className="mx-auto w-full max-w-[1400px] px-4 pb-40 pt-2 sm:px-6 lg:px-8">
+            {error && (
+              <div className="sticky top-0 z-20 mb-4 flex items-center justify-between gap-3 rounded-lg border border-rose-400/40 bg-rose-950/90 px-4 py-2 text-sm text-rose-300 backdrop-blur">
+                <span>{error}</span>
+                <button
+                  type="button"
+                  aria-label="Dismiss"
+                  onClick={() => setError("")}
+                  className="rounded-full p-1 hover:bg-rose-400/10"
+                >
+                  <X className="h-4 w-4" aria-hidden />
+                </button>
+              </div>
+            )}
 
-          <PlayerBar
-            playing={playing}
-            nowState={nowState}
-            progressPct={progressPct}
-            audioRef={audioRef}
-            onTimeUpdate={onTimeUpdate}
-            onEnded={nextChapter}
-            onNext={nextChapter}
-            onPrev={prevChapter}
-            rate={rate}
-            onRateChange={setRate}
-            sleepUntil={sleepUntil}
-            onSleepChange={setSleepUntil}
-            onBookmark={bookmarkCurrent}
-          />
-        </section>
-      </main>
+            {view === "library" ? (
+              <LibraryView
+                books={libraryBooks}
+                hiddenBooks={hiddenBooks}
+                loading={booksLoading}
+                playingBookId={playingBookId}
+                onOpen={(id) => void openBook(id)}
+                onPlay={(id) => void toggleBookPlayback(id)}
+                onRemove={(id) => void removeFromLibrary(id)}
+                onHide={(id) => void hideBook(id)}
+                onRestore={(id) => void restoreBook(id)}
+                onBrowse={goHome}
+              />
+            ) : view === "book" && book ? (
+              <BookDetail
+                book={book}
+                playingId={playingId}
+                chapterStates={chapterStates}
+                progress={bookProgress}
+                inLibrary={libraryIds.has(book.work.id)}
+                onToggleLibrary={() => void toggleLibrary()}
+                onDeleteBook={() => void hideBook(book.work.id)}
+                onBack={goBack}
+                onPlay={(id) => void playChapter(id, book)}
+                onGenerate={() => void generateAll()}
+                generating={generating}
+                bookmarks={bookmarks}
+                onBookmarkCurrent={bookmarkCurrent}
+                onOpenBookmark={openBookmark}
+                onDeleteBookmark={deleteBookmark}
+              />
+            ) : (
+              <BrowseView
+                books={books}
+                loading={booksLoading}
+                libraryIds={libraryIds}
+                playingBookId={playingBookId}
+                onOpen={(id) => void openBook(id)}
+                onPlay={(id) => void toggleBookPlayback(id)}
+                onHide={(id) => void hideBook(id)}
+                onUploaded={(id) => void onUploaded(id)}
+              />
+            )}
+          </div>
+        </main>
+      </div>
+
+      <PlayerBar
+        playing={playing}
+        coverUrl={coverUrl}
+        nowState={nowState}
+        progressPct={progressPct}
+        audioRef={audioRef}
+        onTimeUpdate={onTimeUpdate}
+        onEnded={nextChapter}
+        onNext={nextChapter}
+        onPrev={prevChapter}
+        rate={rate}
+        onRateChange={setRate}
+        sleepUntil={sleepUntil}
+        onSleepChange={setSleepUntil}
+        onBookmark={bookmarkCurrent}
+      />
     </div>
   );
 }

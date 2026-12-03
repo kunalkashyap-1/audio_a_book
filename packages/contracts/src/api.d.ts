@@ -213,6 +213,10 @@ export interface paths {
         /**
          * Metrics Endpoint
          * @description Prometheus exposition format: DB gauges plus process counters.
+         *
+         *     Protected on any deployment with credentials: scoped to ``AAB_METRICS_TOKEN`` when set,
+         *     otherwise to an admin caller. An unconfigured single-operator instance stays open so
+         *     local scraping keeps working.
          */
         get: operations["metrics_endpoint_api_metrics_get"];
         put?: never;
@@ -338,6 +342,26 @@ export interface paths {
         put?: never;
         /** Create Dialogue Correction */
         post: operations["create_dialogue_correction_api_v1_admin_chapters__chapter_id__corrections_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/chapters/{chapter_id}/narration": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set Chapter Narration
+         * @description Force the voice that reads this chapter's prose, or clear the override.
+         */
+        put: operations["set_chapter_narration_api_v1_admin_chapters__chapter_id__narration_put"];
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -499,6 +523,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/kill-switch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Kill Switch */
+        get: operations["get_kill_switch_api_v1_admin_kill_switch_get"];
+        /** Set Kill Switch */
+        put: operations["set_kill_switch_api_v1_admin_kill_switch_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/llm/config": {
         parameters: {
             query?: never;
@@ -653,6 +695,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/series": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Series */
+        get: operations["list_series_api_v1_admin_series_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/series/{series_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Series */
+        get: operations["get_series_api_v1_admin_series__series_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/series/{series_id}/characters/{source_id}/merge": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Merge Series Characters */
+        post: operations["merge_series_characters_api_v1_admin_series__series_id__characters__source_id__merge_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/tts/config": {
         parameters: {
             query?: never;
@@ -756,6 +849,23 @@ export interface paths {
         patch: operations["update_work_api_v1_admin_works__work_id__patch"];
         trace?: never;
     };
+    "/api/v1/admin/works/{work_id}/series": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Set Work Series */
+        put: operations["set_work_series_api_v1_admin_works__work_id__series_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/works/{work_id}/voices/recast": {
         parameters: {
             query?: never;
@@ -770,6 +880,26 @@ export interface paths {
          * @description Re-cast one book's voices for the active engine. Never automatic; per-book.
          */
         post: operations["recast_work_voices_api_v1_admin_works__work_id__voices_recast_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/auth/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Export Account
+         * @description Download the signed-in account's library, progress and bookmarks as JSON.
+         */
+        get: operations["export_account_api_v1_auth_export_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -821,6 +951,97 @@ export interface paths {
         get: operations["me_api_v1_auth_me_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/auth/mobile/login": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Mobile Login */
+        post: operations["mobile_login_api_v1_auth_mobile_login_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/auth/mobile/logout": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Mobile Logout */
+        post: operations["mobile_logout_api_v1_auth_mobile_logout_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/auth/mobile/refresh": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Mobile Refresh */
+        post: operations["mobile_refresh_api_v1_auth_mobile_refresh_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/auth/mobile/register": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Mobile Register */
+        post: operations["mobile_register_api_v1_auth_mobile_register_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/auth/password": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Change Password
+         * @description Change the signed-in account's password and revoke all refresh sessions.
+         *
+         *     The current access token remains valid until its short 15-minute expiry; every device
+         *     must sign in again once it tries to refresh.
+         */
+        post: operations["change_password_api_v1_auth_password_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1112,6 +1333,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/library/hidden": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Hidden */
+        get: operations["list_hidden_api_v1_library_hidden_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/library/progress/{chapter_id}": {
         parameters: {
             query?: never;
@@ -1148,6 +1386,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/library/works/{work_id}/hide": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Hide Book
+         * @description Remove a book from this user's home and shelf without deleting the work.
+         */
+        post: operations["hide_book_api_v1_library_works__work_id__hide_post"];
+        /** Unhide Book */
+        delete: operations["unhide_book_api_v1_library_works__work_id__hide_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/library/works/{work_id}/progress": {
         parameters: {
             query?: never;
@@ -1175,6 +1434,10 @@ export interface paths {
         /**
          * Metrics Endpoint
          * @description Prometheus exposition format: DB gauges plus process counters.
+         *
+         *     Protected on any deployment with credentials: scoped to ``AAB_METRICS_TOKEN`` when set,
+         *     otherwise to an admin caller. An unconfigured single-operator instance stays open so
+         *     local scraping keeps working.
          */
         get: operations["metrics_endpoint_api_v1_metrics_get"];
         put?: never;
@@ -1280,6 +1543,11 @@ export interface components {
              * Format: date-time
              */
             updated_at: string;
+            /**
+             * Used Ms
+             * @default 0
+             */
+            used_ms: number;
         };
         /** AdminBudgetPage */
         AdminBudgetPage: {
@@ -1461,6 +1729,74 @@ export interface components {
                 [key: string]: number;
             };
         };
+        /** AdminSeries */
+        AdminSeries: {
+            /** Author */
+            author: string | null;
+            /**
+             * Characters
+             * @default 0
+             */
+            characters: number;
+            /** Id */
+            id: string;
+            /** Title */
+            title: string;
+            /**
+             * Works
+             * @default 0
+             */
+            works: number;
+        };
+        /** AdminSeriesCharacter */
+        AdminSeriesCharacter: {
+            /** Aliases */
+            aliases?: string[];
+            /** Canonical Name */
+            canonical_name: string;
+            /** Id */
+            id: string;
+            /**
+             * Locked
+             * @default false
+             */
+            locked: boolean;
+            /** Model Family */
+            model_family?: string | null;
+            /** Preset Id */
+            preset_id?: string | null;
+        };
+        /** AdminSeriesDetail */
+        AdminSeriesDetail: {
+            /** Characters */
+            characters: components["schemas"]["AdminSeriesCharacter"][];
+            series: components["schemas"]["AdminSeries"];
+            /** Works */
+            works: components["schemas"]["AdminSeriesWork"][];
+        };
+        /** AdminSeriesMerge */
+        AdminSeriesMerge: {
+            /** Into */
+            into: string;
+            /** Reason */
+            reason?: string | null;
+        };
+        /** AdminSeriesPage */
+        AdminSeriesPage: {
+            /** Items */
+            items: components["schemas"]["AdminSeries"][];
+        };
+        /** AdminSeriesWork */
+        AdminSeriesWork: {
+            /** Author */
+            author: string | null;
+            /** Id */
+            id: string;
+            /** Position */
+            position?: number | null;
+            /** Title */
+            title: string;
+        };
         /** AdminWork */
         AdminWork: {
             /** Author */
@@ -1480,6 +1816,12 @@ export interface components {
             owner_id: string | null;
             /** Rights Basis */
             rights_basis: string;
+            /** Series Id */
+            series_id?: string | null;
+            /** Series Position */
+            series_position?: number | null;
+            /** Series Title */
+            series_title?: string | null;
             /** Shareable */
             shareable: boolean;
             /** Status */
@@ -1501,6 +1843,20 @@ export interface components {
             /** Total */
             total: number;
         };
+        /**
+         * AdminWorkSeriesSet
+         * @description Link a work to a series (create it by title if needed), or pass no title to unlink.
+         */
+        AdminWorkSeriesSet: {
+            /** Author */
+            author?: string | null;
+            /** Position */
+            position?: number | null;
+            /** Reason */
+            reason?: string | null;
+            /** Title */
+            title?: string | null;
+        };
         /** Body_create_book_api_books_post */
         Body_create_book_api_books_post: {
             /**
@@ -1508,6 +1864,11 @@ export interface components {
              * @default
              */
             author: string;
+            /**
+             * Description
+             * @default
+             */
+            description: string;
             /** File */
             file: string;
             /**
@@ -1520,6 +1881,13 @@ export interface components {
              * @default public_domain_us
              */
             rights_basis: string;
+            /** Series Position */
+            series_position?: number | null;
+            /**
+             * Series Title
+             * @default
+             */
+            series_title: string;
             /**
              * Title
              * @default
@@ -1533,6 +1901,11 @@ export interface components {
              * @default
              */
             author: string;
+            /**
+             * Description
+             * @default
+             */
+            description: string;
             /** File */
             file: string;
             /**
@@ -1545,6 +1918,13 @@ export interface components {
              * @default public_domain_us
              */
             rights_basis: string;
+            /** Series Position */
+            series_position?: number | null;
+            /**
+             * Series Title
+             * @default
+             */
+            series_title: string;
             /**
              * Title
              * @default
@@ -1558,6 +1938,11 @@ export interface components {
              * @default
              */
             author: string;
+            /**
+             * Description
+             * @default
+             */
+            description: string;
             /** Filename */
             filename: string;
             /**
@@ -1570,6 +1955,13 @@ export interface components {
              * @default public_domain_us
              */
             rights_basis: string;
+            /** Series Position */
+            series_position?: number | null;
+            /**
+             * Series Title
+             * @default
+             */
+            series_title: string;
             /**
              * Title
              * @default
@@ -1583,6 +1975,11 @@ export interface components {
              * @default
              */
             author: string;
+            /**
+             * Description
+             * @default
+             */
+            description: string;
             /** Filename */
             filename: string;
             /**
@@ -1595,6 +1992,13 @@ export interface components {
              * @default public_domain_us
              */
             rights_basis: string;
+            /** Series Position */
+            series_position?: number | null;
+            /**
+             * Series Title
+             * @default
+             */
+            series_title: string;
             /**
              * Title
              * @default
@@ -1646,14 +2050,36 @@ export interface components {
             author: string | null;
             /** Chapters */
             chapters: number;
+            /** Cover Url */
+            cover_url?: string | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Description */
+            description?: string | null;
             /** Id */
             id: string;
             /** Language */
             language: string;
+            /** Rights Basis */
+            rights_basis: string;
+            /** Series Id */
+            series_id?: string | null;
+            /** Series Position */
+            series_position?: number | null;
+            /** Series Title */
+            series_title?: string | null;
             /** Status */
             status: string;
             /** Title */
             title: string;
+            /**
+             * Word Count
+             * @default 0
+             */
+            word_count: number;
         };
         /** BookmarkCreate */
         BookmarkCreate: {
@@ -1771,6 +2197,33 @@ export interface components {
             /** Work Id */
             work_id: string;
         };
+        /** ChapterNarrationResult */
+        ChapterNarrationResult: {
+            /** Chapter Id */
+            chapter_id: string;
+            /**
+             * Cleared
+             * @default false
+             */
+            cleared: boolean;
+            /** Override Character Id */
+            override_character_id?: string | null;
+            /** Override Character Name */
+            override_character_name?: string | null;
+        };
+        /**
+         * ChapterNarrationSet
+         * @description Set or clear the chapter's narrative voice.
+         *
+         *     ``character_id`` wins over the model for this chapter. Omit it (or send null) to clear
+         *     the override and let automatic POV resolution take over again.
+         */
+        ChapterNarrationSet: {
+            /** Character Id */
+            character_id?: string | null;
+            /** Reason */
+            reason: string;
+        };
         /** ChapterRetitle */
         ChapterRetitle: {
             /** Confidence */
@@ -1803,6 +2256,18 @@ export interface components {
             audio_stale: boolean;
             /** Id */
             id: string;
+            /** Narration Character */
+            narration_character?: string | null;
+            /** Narration Confidence */
+            narration_confidence?: number | null;
+            /** Narration Mode */
+            narration_mode?: string | null;
+            /** Narration Override Character */
+            narration_override_character?: string | null;
+            /** Narration Override Character Id */
+            narration_override_character_id?: string | null;
+            /** Narration State */
+            narration_state?: string | null;
             /** Ordinal */
             ordinal: number;
             /** Pov Label */
@@ -1909,6 +2374,8 @@ export interface components {
         };
         /** Health */
         Health: {
+            /** Accounts Enabled */
+            accounts_enabled: boolean;
             /** Auth Required */
             auth_required: boolean;
             /** Provider */
@@ -1923,6 +2390,16 @@ export interface components {
             speech: string;
             /** Status */
             status: string;
+        };
+        /**
+         * HiddenBookPage
+         * @description Books the caller removed from their own view; still present for everyone else.
+         */
+        HiddenBookPage: {
+            /** Items */
+            items: components["schemas"]["BookSummary"][];
+            /** Total */
+            total: number;
         };
         /**
          * JobAction
@@ -1962,6 +2439,26 @@ export interface components {
             state: string;
             /** Total */
             total: number;
+        };
+        /** KillSwitch */
+        KillSwitch: {
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "normal" | "cache_only" | "hard_stop";
+            /** Updated At */
+            updated_at?: string | null;
+        };
+        /** KillSwitchSet */
+        KillSwitchSet: {
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "normal" | "cache_only" | "hard_stop";
+            /** Reason */
+            reason?: string | null;
         };
         /** LLMConfigPage */
         LLMConfigPage: {
@@ -2147,16 +2644,36 @@ export interface components {
             added_at: string;
             /** Author */
             author: string | null;
+            /**
+             * Chapters
+             * @default 0
+             */
+            chapters: number;
+            /** Cover Url */
+            cover_url?: string | null;
+            /** Description */
+            description?: string | null;
             /** Id */
             id: string;
             /** Language */
             language: string;
             /** Rights Basis */
             rights_basis: string;
+            /** Series Id */
+            series_id?: string | null;
+            /** Series Position */
+            series_position?: number | null;
+            /** Series Title */
+            series_title?: string | null;
             /** Status */
             status: string;
             /** Title */
             title: string;
+            /**
+             * Word Count
+             * @default 0
+             */
+            word_count: number;
         };
         /** LibraryPage */
         LibraryPage: {
@@ -2201,6 +2718,29 @@ export interface components {
             /** Text */
             text: string;
         };
+        /**
+         * MobileTokenPair
+         * @description Native clients cannot rely on the browser cookie jar, so they receive the
+         *     rotating refresh token in the body and keep it in secure device storage.
+         */
+        MobileTokenPair: {
+            /** Access Token */
+            access_token: string;
+            /** Expires In */
+            expires_in: number;
+            /** Refresh Token */
+            refresh_token: string;
+            /** Token Type */
+            token_type: string;
+            user: components["schemas"]["UserOut"];
+        };
+        /** PasswordChange */
+        PasswordChange: {
+            /** Current Password */
+            current_password: string;
+            /** New Password */
+            new_password: string;
+        };
         /** ProgressState */
         ProgressState: {
             /** Chapter Id */
@@ -2241,6 +2781,11 @@ export interface components {
             /** Presets */
             presets: number;
         };
+        /** RefreshToken */
+        RefreshToken: {
+            /** Refresh Token */
+            refresh_token: string;
+        };
         /**
          * RenderOptions
          * @description Optional body for ``POST /chapters/{id}/audio``.
@@ -2262,8 +2807,12 @@ export interface components {
          * @description Response to ``GET /chapters/{id}/audio`` while there is no manifest yet.
          */
         RenderPending: {
+            /** Job Error */
+            job_error?: string | null;
             /** Job Id */
             job_id?: string | null;
+            /** Job State */
+            job_state?: string | null;
             /**
              * Progress
              * @default 0
@@ -2539,12 +3088,24 @@ export interface components {
         WorkInfo: {
             /** Author */
             author: string | null;
+            /** Cover Url */
+            cover_url?: string | null;
+            /** Created At */
+            created_at?: string | null;
+            /** Description */
+            description?: string | null;
             /** Id */
             id: string;
             /** Language */
             language: string;
             /** Rights Basis */
             rights_basis: string;
+            /** Series Id */
+            series_id?: string | null;
+            /** Series Position */
+            series_position?: number | null;
+            /** Series Title */
+            series_title?: string | null;
             /** Status */
             status: string;
             /** Title */
@@ -3300,6 +3861,41 @@ export interface operations {
             };
         };
     };
+    set_chapter_narration_api_v1_admin_chapters__chapter_id__narration_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                chapter_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ChapterNarrationSet"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChapterNarrationResult"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_characters_api_v1_admin_characters_get: {
         parameters: {
             query?: never;
@@ -3614,6 +4210,59 @@ export interface operations {
             };
         };
     };
+    get_kill_switch_api_v1_admin_kill_switch_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["KillSwitch"];
+                };
+            };
+        };
+    };
+    set_kill_switch_api_v1_admin_kill_switch_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["KillSwitchSet"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["KillSwitch"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     llm_config_api_v1_admin_llm_config_get: {
         parameters: {
             query?: never;
@@ -3899,6 +4548,93 @@ export interface operations {
             };
         };
     };
+    list_series_api_v1_admin_series_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminSeriesPage"];
+                };
+            };
+        };
+    };
+    get_series_api_v1_admin_series__series_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                series_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminSeriesDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    merge_series_characters_api_v1_admin_series__series_id__characters__source_id__merge_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                series_id: string;
+                source_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AdminSeriesMerge"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminSeriesDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     tts_config_api_v1_admin_tts_config_get: {
         parameters: {
             query?: never;
@@ -4106,6 +4842,41 @@ export interface operations {
             };
         };
     };
+    set_work_series_api_v1_admin_works__work_id__series_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                work_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AdminWorkSeriesSet"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminWork"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     recast_work_voices_api_v1_admin_works__work_id__voices_recast_post: {
         parameters: {
             query?: never;
@@ -4137,6 +4908,28 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    export_account_api_v1_auth_export_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
                 };
             };
         };
@@ -4208,6 +5001,167 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["UserOut"];
+                };
+            };
+        };
+    };
+    mobile_login_api_v1_auth_mobile_login_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Credentials"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MobileTokenPair"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    mobile_logout_api_v1_auth_mobile_logout_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RefreshToken"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    mobile_refresh_api_v1_auth_mobile_refresh_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RefreshToken"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MobileTokenPair"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    mobile_register_api_v1_auth_mobile_register_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Credentials"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MobileTokenPair"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    change_password_api_v1_auth_password_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PasswordChange"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -4811,6 +5765,26 @@ export interface operations {
             };
         };
     };
+    list_hidden_api_v1_library_hidden_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HiddenBookPage"];
+                };
+            };
+        };
+    };
     get_progress_api_v1_library_progress__chapter_id__get: {
         parameters: {
             query?: never;
@@ -4909,6 +5883,64 @@ export interface operations {
         };
     };
     remove_from_library_api_v1_library_works__work_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                work_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    hide_book_api_v1_library_works__work_id__hide_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                work_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    unhide_book_api_v1_library_works__work_id__hide_delete: {
         parameters: {
             query?: never;
             header?: never;

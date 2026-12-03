@@ -162,9 +162,11 @@ def refresh(settings: Settings, engine: Engine, *, refresh_token: str | None) ->
             raise InvalidCredentials("refresh token is invalid or expired")
         user = db.get_user(conn, session["user_id"])
         # Rotation: this token dies with the transaction; the response carries its successor.
+        # The session keeps its original absolute expiry, so refresh cannot extend a login
+        # beyond REFRESH_TTL_DAYS.
         new_refresh, new_digest = create_refresh_token()
         db.rotate_session(conn, session["id"], token_hash=new_digest,
-                          expires_at=expiry_from_now())
+                          expires_at=session["expires_at"])
         db.record_audit(conn, actor=user["email"], action="user.refresh",
                         target_type="user", target_id=user["id"])
     return {
@@ -192,3 +194,36 @@ def logout(settings: Settings, engine: Engine, *, refresh_token: str | None) -> 
 def me(engine: Engine, user_id: str) -> dict:
     with engine.connect() as conn:
         return _public(db.get_user(conn, user_id))
+
+
+def change_password(settings: Settings, engine: Engine, *, user_id: str,
+                    current_password: str, new_password: str) -> None:
+    """Change a password and revoke every refresh session owned by the account."""
+    _guard(settings)
+    if len(new_password) < settings.min_password_length:
+        raise InvalidInput(
+            f"password must be at least {settings.min_password_length} characters")
+    if current_password == new_password:
+        raise InvalidInput("the new password must be different")
+    with engine.begin() as conn:
+        user = db.get_user(conn, user_id)
+        if not verify_password(user["password_hash"], current_password):
+            raise InvalidCredentials("current password is incorrect")
+        db.update_user_password(conn, user_id, password_hash=hash_password(new_password))
+        revoked = db.revoke_user_sessions(conn, user_id)
+        db.record_audit(conn, actor=user["email"], action="user.password_change",
+                        target_type="user", target_id=user_id)
+    log.info("auth.password.changed", extra={"user_id": user_id, "sessions": revoked})
+
+
+def export_account(engine: Engine, user_id: str) -> dict:
+    """A portable JSON snapshot of the account's own data (no password or session data)."""
+    with engine.connect() as conn:
+        user = _public(db.get_user(conn, user_id))
+        return {
+            "exported_at": utcnow().isoformat() + "Z",
+            "user": user,
+            "library": db.list_library(conn, user_id),
+            "progress": db.list_user_progress(conn, user_id),
+            "bookmarks": db.list_bookmarks(conn, user_id),
+        }

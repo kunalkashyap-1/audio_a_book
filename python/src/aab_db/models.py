@@ -20,6 +20,33 @@ users = sa.Table(
     sa.Column("created_at", sa.DateTime, nullable=False),
 )
 
+series = sa.Table(
+    "series", metadata,
+    sa.Column("id", sa.String(40), primary_key=True),
+    sa.Column("title", sa.String(300), nullable=False),
+    sa.Column("author", sa.String(300)),
+    sa.Column("created_at", sa.DateTime, nullable=False),
+    sa.UniqueConstraint("title", "author", name="uq_series_title_author"),
+)
+
+# A series character owns the voice across every book in the series. The first book that
+# introduces the character binds the preset; later books reuse that binding instead of
+# re-picking from the bank, so "Darcy" sounds identical in books one through three.
+series_characters = sa.Table(
+    "series_characters", metadata,
+    sa.Column("id", sa.String(40), primary_key=True),
+    sa.Column("series_id", sa.String(40), sa.ForeignKey("series.id"), nullable=False),
+    sa.Column("canonical_name", sa.String(200), nullable=False),
+    sa.Column("aliases", sa.JSON),
+    sa.Column("preset_id", sa.String(80)),
+    sa.Column("model_family", sa.String(80)),
+    sa.Column("params", sa.JSON, nullable=False, server_default="{}"),
+    sa.Column("persona", sa.JSON, nullable=False, server_default="{}"),
+    sa.Column("locked", sa.Boolean, nullable=False, server_default=sa.false()),
+    sa.Column("created_at", sa.DateTime, nullable=False),
+    sa.UniqueConstraint("series_id", "canonical_name", name="uq_series_character_name"),
+)
+
 works = sa.Table(
     "works", metadata,
     sa.Column("id", sa.String(40), primary_key=True),
@@ -31,6 +58,9 @@ works = sa.Table(
     sa.Column("owner_id", sa.String(40)),
     sa.Column("status", sa.String(20), nullable=False, server_default="new"),
     sa.Column("description", sa.Text),
+    sa.Column("cover_url", sa.String(500)),
+    sa.Column("series_id", sa.String(40), sa.ForeignKey("series.id")),
+    sa.Column("series_position", sa.Integer),
     sa.Column("created_at", sa.DateTime, nullable=False),
 )
 
@@ -101,6 +131,9 @@ characters = sa.Table(
     sa.Column("status", sa.String(20), nullable=False, server_default="auto"),
     sa.Column("aliases", sa.JSON),
     sa.Column("evidence", sa.JSON),
+    # Links this book-local row to the series-wide identity that owns the voice.
+    sa.Column("series_character_id", sa.String(40),
+              sa.ForeignKey("series_characters.id")),
     # Verified voice-casting metadata, snapshotted into voice_profiles.persona at render.
     sa.Column("persona", sa.JSON, nullable=False, server_default="{}"),
     sa.UniqueConstraint("work_id", "canonical_name", name="uq_character_name"),
@@ -163,6 +196,39 @@ chapter_attributions = sa.Table(
     sa.Column("segments_attributed", sa.Integer, nullable=False, server_default="0"),
     sa.Column("windows", sa.Integer, nullable=False, server_default="0"),
     sa.Column("error", sa.Text),
+    sa.Column("updated_at", sa.DateTime, nullable=False),
+)
+
+# The resolved narrative voice of one chapter. Kept separate from the dialogue-attribution
+# cache so a cached dialogue pass can never hide a narration decision (or vice versa).
+# ``state`` is ``bound`` (first-person POV bound to ``character_id``), ``third_person``
+# (base narrator), ``mixed``/``unresolved`` (no safe chapter-level answer), ``manual``
+# (operator override) or ``off`` (feature disabled). Shadow-mode rows are prefixed
+# ``shadow:`` so auto mode never applies an unreviewed decision.
+chapter_narration_voices = sa.Table(
+    "chapter_narration_voices", metadata,
+    sa.Column("chapter_id", sa.String(40), sa.ForeignKey("chapters.id"), primary_key=True),
+    sa.Column("content_hash", sa.String(64), nullable=False),
+    sa.Column("cast_hash", sa.String(64), nullable=False),
+    sa.Column("prompt_version", sa.String(40), nullable=False),
+    sa.Column("route_stamp", sa.String(80), nullable=False),
+    sa.Column("mode", sa.String(20), nullable=False),
+    sa.Column("character_id", sa.String(40), sa.ForeignKey("characters.id")),
+    sa.Column("confidence", sa.Float, nullable=False, server_default="0"),
+    sa.Column("evidence", sa.Text),
+    sa.Column("state", sa.String(20), nullable=False),
+    sa.Column("error", sa.Text),
+    sa.Column("updated_at", sa.DateTime, nullable=False),
+)
+
+# Operator override for a chapter's narrative voice. Work-scoped by chapter ordinal so it
+# survives reprocessing (a new revision gets new chapter ids but keeps the same ordinals).
+narration_overrides = sa.Table(
+    "narration_overrides", metadata,
+    sa.Column("work_id", sa.String(40), sa.ForeignKey("works.id"), primary_key=True),
+    sa.Column("chapter_ordinal", sa.Integer, primary_key=True),
+    sa.Column("character_id", sa.String(40), sa.ForeignKey("characters.id"),
+              nullable=False),
     sa.Column("updated_at", sa.DateTime, nullable=False),
 )
 
@@ -468,6 +534,17 @@ library_entries = sa.Table(
     sa.Column("work_id", sa.String(40), sa.ForeignKey("works.id"), nullable=False),
     sa.Column("created_at", sa.DateTime, nullable=False),
     sa.UniqueConstraint("user_id", "work_id", name="uq_library_user_work"),
+)
+
+# Per-user "remove from my view". The work, its assets and audio stay intact so other
+# users keep seeing it and a later re-add reuses everything already rendered.
+hidden_works = sa.Table(
+    "hidden_works", metadata,
+    sa.Column("id", sa.String(40), primary_key=True),
+    sa.Column("user_id", sa.String(40), sa.ForeignKey("users.id"), nullable=False),
+    sa.Column("work_id", sa.String(40), sa.ForeignKey("works.id"), nullable=False),
+    sa.Column("created_at", sa.DateTime, nullable=False),
+    sa.UniqueConstraint("user_id", "work_id", name="uq_hidden_user_work"),
 )
 
 playback_progress = sa.Table(

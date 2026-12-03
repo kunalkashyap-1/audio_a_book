@@ -71,6 +71,12 @@ screen → can disable the provider without a deploy.
 Monthly cap is reached → generation queues pause → cached playback continues → admin is
 notified with burn rate and the top spenders.
 
+### 4.6 Remove a book from my view
+
+A signed-in user can remove a book from their home and shelf. This is per-user: the work,
+chapters, assets and rendered audio stay intact for other listeners, and re-adding the book
+reuses that work and compute. The book remains restorable from the Library's hidden list.
+
 ## 5. Functional requirements
 
 Priority: **M** must (MVP), **S** should (Phase 6–7), **C** could (later), **W** won't (now).
@@ -159,7 +165,8 @@ Priority: **M** must (MVP), **S** should (Phase 6–7), **C** could (later), **W
 chapter-scoped story analysis, base voice + 6–12 character voices, per-chapter audio with
 segment checkpoints, shared cache, web app, minimal admin, English, one region.
 
-**Out:** Android, voice cloning, OCR, multilingual UI, payments, social, SFX/music,
+**Out:** Android (a separate app-scale effort), voice cloning, multilingual UI,
+payments, social, SFX/music,
 real-time streaming TTS, multi-region, self-service API.
 
 The MVP is complete when a stranger can find a public-domain book, press play, and hear a

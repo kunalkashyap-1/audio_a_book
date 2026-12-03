@@ -414,7 +414,10 @@ The browser keeps the access token in memory only and calls `/auth/refresh` on m
 cookie is scoped to `/api/v1/auth` and is `Secure` when `AAB_PUBLIC_BASE_URL` is HTTPS. Roles are
 read from JWT claims at request time, not re-read from `users.role`. Works carry `owner_id`, while
 the table is `library_entries` and is scoped by `user_id`. Private works are visible to the owner,
-admins and the operator token only.
+admins and the operator token only. `hidden_works` is also scoped by `user_id`: removing a book
+from one user's home deletes only that user's shelf entry and hides the work from their catalogue
+query. The work, chapters, assets and rendered audio are never deleted, so other users keep
+seeing it and a later re-add reuses the existing compute.
 
 ## 13. Audio generation and playback flow
 
@@ -572,7 +575,7 @@ falls back to a `wave` frame count on any failure.
 
 ```mermaid
 flowchart LR
-  USER["signed-in user · require_user"] --> LIB["GET /api/v1/library/ · POST/DELETE works/{id}<br/>library_entries scoped by user_id"]
+  USER["signed-in user · require_user"] --> LIB["GET /api/v1/library/ · POST/DELETE works/{id}<br/>hidden_works + library_entries scoped by user_id"]
   USER --> PROG["PUT/GET /api/v1/library/progress/{chapter}<br/>GET works/{id}/progress<br/>playback_progress scoped by user_id"]
   LIB --> UI["apps/web/app/library/page.tsx<br/>shelf + deep link /?book=id"]
   PROG --> PLAY["apps/web/components/PlayerApp.tsx + PlayerBar.tsx<br/>resume playback"]
@@ -772,7 +775,7 @@ All other shared routes exist identically under both prefixes.
 | Render | `services/worker/worker/jobs/tts.py` | `audio_renders`, `assets`, `render_claims`, manifest |
 | Job lifecycle | `aab_jobs.run_once`, `aab_db.enqueue` | `jobs`, `job_events`, `render_claims` |
 | Mastering | `aab_audio.build_master` | `master.m4a` / `master.wav`, `manifest.json` |
-| Library | `/api/v1/library/*` | `library_entries`, `playback_progress` |
+| Library | `/api/v1/library/*` | `library_entries`, `hidden_works`, `playback_progress` |
 | Admin | 11 routes under `/api/v1/admin` | `admin_audit`, `job_events` |
 | Worker modes | `python -m services.worker.worker.main [--once]` | drain or signal-aware poll loop |
 | CLI import | `scripts/import_book.py` | work, revision, drain, manifest |

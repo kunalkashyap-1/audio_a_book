@@ -26,13 +26,96 @@ if TYPE_CHECKING:
 
 PARSER_VERSION = "ingest-0.3"
 
+_HEADING_WORDS = (
+    r"chapter|part|book|act|section|epilogue|prologue|interlude|volume|letter|scene|canto|"
+    r"cap[ií]tulo|parte|libro|acto|secci[oó]n|ep[ií]logo|pr[oó]logo|volumen|carta|escena|"
+    r"chapitre|partie|livre|acte|épilogue|prologue|volume|lettre|scène|"
+    r"kapitel|teil|buch|akt|abschnitt|epilog|nachwort|prolog|vorwort|band|brief|szene|"
+    r"capitolo|parte|libro|atto|sezione|epilogo|prologo|volume|lettera|scena|"
+    r"livro|ato|se[cç][aã]o|carta|cena|"
+    r"hoofdstuk|deel|boek|akte|sectie|epiloog|proloog|brief|"
+    r"глава|часть|книга|акт|раздел|эпилог|пролог|том|письмо|сцена|"
+    r"rozdzia[łl]|cz[eę][sś][cć]|ksi[eę]ga|sekcja|epilog|prolog|tom|list|"
+    r"b[oö]l[uü]m|k[iı]s[iı]m|kitap|perde|son s[oö]z|[oö]ns[oö]z|cilt|mektup|sahne"
+)
 _HEADING = re.compile(
-    r"^\s{0,3}((?:chapter|part|book|act|section|epilogue|prologue)\b[^\n]{0,80})\s*$",
+    rf"^\s{{0,3}}((?:{_HEADING_WORDS})\b[^\n]{{0,80}})\s*$",
     re.IGNORECASE,
+)
+# CJK headings are numbered rather than word-prefixed: 第1章 / 第三章 / 第一部 / 제3장.
+_CJK_HEADING = re.compile(
+    r"^\s{0,3}(?:第?\s*[0-9０-９一二三四五六七八九十百千]+\s*[章部話话回节節]"
+    r"|[序終终]章)\s*[:：.、\-]?\s*.{0,40}$"
 )
 _ALL_CAPS = re.compile(r"^\s{0,3}([A-Z][A-Z0-9 '’\-]{2,58})\s*$")
 _GUTENBERG_START = re.compile(r"\*\*\*\s*START OF (THE|THIS) PROJECT GUTENBERG.*?\*\*\*", re.I)
 _GUTENBERG_END = re.compile(r"\*\*\*\s*END OF (THE|THIS) PROJECT GUTENBERG.*?\*\*\*", re.I)
+
+
+def language_code(value: str | None) -> str | None:
+    """Normalise a BCP-47 tag to the base language used by the voice bank.
+
+    ``en-US`` → ``en``, ``zh_Hans`` → ``zh``. Returns ``None`` for junk so callers can
+    keep their fallback instead of silently defaulting the whole book to English.
+    """
+    text = (value or "").strip().replace("_", "-").lower()
+    if not text:
+        return None
+    base = text.split("-", 1)[0]
+    return base if re.fullmatch(r"[a-z]{2,3}", base) else None
+
+
+_SCRIPT_PATTERNS: dict[str, re.Pattern[str]] = {
+    "cyrillic": re.compile(r"[\u0400-\u052F]"),
+    "arabic": re.compile(r"[\u0600-\u06FF]"),
+    "devanagari": re.compile(r"[\u0900-\u097F]"),
+    "greek": re.compile(r"[\u0370-\u03FF]"),
+    "hebrew": re.compile(r"[\u0590-\u05FF]"),
+    "thai": re.compile(r"[\u0E00-\u0E7F]"),
+    "hangul": re.compile(r"[\uAC00-\uD7AF]"),
+    "kana": re.compile(r"[\u3040-\u30FF]"),
+    "han": re.compile(r"[\u4E00-\u9FFF]"),
+}
+_SCRIPT_LANGS = {
+    "cyrillic": {"ru", "uk", "bg", "sr", "mk"},
+    "arabic": {"ar", "fa", "ur"},
+    "devanagari": {"hi", "mr", "ne"},
+    "greek": {"el"},
+    "hebrew": {"he"},
+    "thai": {"th"},
+    "hangul": {"ko"},
+    "kana": {"ja"},
+    "han": {"zh", "ja"},
+}
+_SCRIPT_DEFAULT = {
+    "cyrillic": "ru", "arabic": "ar", "devanagari": "hi", "greek": "el",
+    "hebrew": "he", "thai": "th", "hangul": "ko", "kana": "ja", "han": "zh",
+}
+
+
+def detect_segment_language(text: str, fallback: str) -> str:
+    """Per-segment script detection for mixed-language books.
+
+    Latin-script languages cannot be told apart without a model, so those keep the
+    book language. A segment that is overwhelmingly Cyrillic, Arabic, Devanagari, CJK
+    and so on is narrated with a voice bank for that script instead of the wrong one.
+    """
+    letters = sum(1 for char in text if char.isalpha())
+    if letters < 20:
+        return fallback
+    counts = {name: len(pattern.findall(text)) for name, pattern in _SCRIPT_PATTERNS.items()}
+    script, count = max(counts.items(), key=lambda item: item[1])
+    if count == 0 or count / letters < 0.5:
+        return fallback
+    if script == "han" and "kana" in counts and counts["kana"] > 0:
+        script = "kana"
+    if script in {"han", "kana"} and fallback in {"ja", "zh"}:
+        return fallback
+    if fallback in _SCRIPT_LANGS[script]:
+        return fallback
+    return _SCRIPT_DEFAULT[script]
+
+
 
 
 @dataclass(frozen=True)
@@ -55,6 +138,8 @@ class ParsedBook:
     parser_version: str = PARSER_VERSION
     # Optional LLM-discovered cast (aab_llm), e.g. for scanned PDFs parsed via OCR.
     characters: list["LLMCharacter"] | None = None
+    # Embedded cover art as ``(bytes, mime)``; cached by the ingest worker.
+    cover: tuple[bytes, str] | None = None
 
     @property
     def word_count(self) -> int:
@@ -95,6 +180,8 @@ def parse(filename: str, content: bytes, language: str = "en") -> ParsedBook:
     text = content.decode("utf-8", errors="replace")
     if fmt == "html":
         text = html_to_text(text)
+    elif PurePosixPath(filename.lower()).suffix in {".md", ".markdown"}:
+        text = markdown_to_text(text)
     return ParsedBook(title=None, language=language,
                       chapters=split_chapters(normalise_text(text)))
 
@@ -122,6 +209,8 @@ def normalise(text: str) -> str:
 
 def is_heading(line: str) -> bool:
     stripped = line.strip()
+    if _CJK_HEADING.match(stripped):
+        return len(stripped) <= 70 and not stripped.endswith((".", "。"))
     if _HEADING.match(stripped):
         # "Part of me gets the feeling she made me wait on purpose, like a" is prose,
         # not a heading: heading labels are short and do not end like a sentence.
@@ -140,8 +229,7 @@ _ROMAN = re.compile(r"\b[IVXLCDM]{1,7}\b")
 _ROMAN_TOKEN = re.compile(r"\b([ivxlcdm]{1,7})\b", re.I)
 _ROMAN_VALID = re.compile(
     r"^M{0,4}(CM|CD|D?C{0,3})(XC|XL|L?X{0,3})(IX|IV|V?I{0,3})$")
-_HEADING_LEAD = re.compile(r"^(chapter|part|book|act|section|volume|letter|scene|canto)\b",
-                           re.I)
+_HEADING_LEAD = re.compile(rf"^(?:{_HEADING_WORDS})\b", re.I)
 
 
 def display_title(raw: str) -> str:
@@ -222,7 +310,7 @@ def split_chapters(text: str) -> list[Chapter]:
 # ---------------------------------------------------------------- structure hints
 
 _GENERIC_TITLE = re.compile(
-    r"^(chapter|part|book|act|section|volume|prologue|epilogue|interlude|contents)\b", re.I)
+    rf"^(?:{_HEADING_WORDS})\b", re.I)
 _TITLE_WORD = re.compile(r"^[A-Z][A-Za-z'’\-]*$")
 _ALLCAPS_LABEL = re.compile(r"^\s*([A-Z][A-Z0-9 '’\-]{2,40})\s*$")
 _PART_TITLE = re.compile(r"^(part|book|act|volume)\b", re.I)
@@ -376,6 +464,21 @@ def html_to_text(markup: str) -> str:
     return html.unescape("".join(parser.parts))
 
 
+_ATX_HEADING = re.compile(r"^[ \t]{0,3}#{1,6}[ \t]+(.*?)[ \t#]*$", re.MULTILINE)
+_MD_LINK = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
+_MD_EMPHASIS = re.compile(r"(\*\*|__|\*|_|`)([^*_`\n]+)\1")
+
+
+def markdown_to_text(text: str) -> str:
+    """Plain text from Markdown, keeping heading lines recognisable to ``split_chapters``."""
+    text = re.sub(r"^[ \t]{0,3}([-*_][ \t]*){3,}$", "", text, flags=re.MULTILINE)
+    text = _ATX_HEADING.sub(lambda match: match.group(1).strip(), text)
+    text = re.sub(r"^[ \t]{0,3}>[ \t]?", "", text, flags=re.MULTILINE)
+    text = _MD_LINK.sub(lambda match: match.group(1), text)
+    text = _MD_EMPHASIS.sub(lambda match: match.group(2), text)
+    return text
+
+
 # ---------------------------------------------------------------- epub
 
 # Decompression caps: the source file is ≤25 MB, but a crafted archive may
@@ -406,7 +509,8 @@ def parse_epub(content: bytes, language: str = "en") -> ParsedBook:
 
     opf = ET.fromstring(archive.read(rootfile))
     ns = {"opf": "http://www.idpf.org/2007/opf"}
-    title = _text(opf.find(".//opf:metadata/opf:title", ns)) or None
+    title = _metadata_value(opf, "title") or None
+    embedded_language = language_code(_metadata_value(opf, "language"))
     base = PurePosixPath(rootfile).parent
 
     manifest: dict[str, str] = {}
@@ -433,8 +537,66 @@ def parse_epub(content: bytes, language: str = "en") -> ParsedBook:
 
     if not chapters:
         raise InvalidInput("EPUB contains no readable chapters")
-    return ParsedBook(title=title, language=language,
-                      chapters=_apply_structure_hints(chapters))
+    return ParsedBook(title=title, language=embedded_language or language,
+                      chapters=_apply_structure_hints(chapters),
+                      cover=_epub_cover(archive, opf, ns, manifest, media_type, names))
+
+
+COVER_EXT = {
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/png": ".png",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+}
+COVER_MAX_BYTES = 8 * 1024 * 1024
+
+
+def _epub_cover(archive: zipfile.ZipFile, opf, ns: dict, manifest: dict[str, str],
+                media_type: dict[str, str], names: set[str]) -> tuple[bytes, str] | None:
+    """Best-effort embedded cover: EPUB 2 ``meta name=cover`` or EPUB 3 properties."""
+    items = opf.findall(".//opf:manifest/opf:item", ns)
+    cover_id = None
+    for meta in opf.findall(".//opf:metadata/opf:meta", ns):
+        if (meta.get("name") or "").strip().lower() == "cover":
+            cover_id = (meta.get("content") or "").strip()
+            break
+
+    item = None
+    if cover_id:
+        item = next((i for i in items if i.get("id") == cover_id), None)
+    if item is None:
+        item = next((i for i in items
+                     if "cover-image" in (i.get("properties") or "")), None)
+    if item is None:
+        item = next((i for i in items
+                     if (i.get("media-type") or "").startswith("image/")
+                     and "cover" in f"{i.get('id', '')} {i.get('href', '')}".lower()),
+                    None)
+    if item is None:
+        return None
+
+    iid, href = item.get("id"), item.get("href")
+    if not iid or not href:
+        return None
+    path = manifest.get(iid)
+    if path is None or path not in names:
+        return None
+    info = archive.getinfo(path)
+    if info.file_size <= 0 or info.file_size > COVER_MAX_BYTES:
+        return None
+
+    mime = (media_type.get(iid) or "").split(";", 1)[0].strip().lower()
+    if mime not in COVER_EXT:
+        suffix = PurePosixPath(path.lower()).suffix
+        mime = next((m for m, ext in _COVER_EXT.items() if ext == suffix), "")
+    if mime not in COVER_EXT:
+        return None
+    try:
+        data = archive.read(path)
+    except (KeyError, OSError, zipfile.BadZipFile):
+        return None
+    return (data, mime) if data else None
 
 
 def _first_attr(tree, tag: str, attr: str) -> str | None:
@@ -448,6 +610,22 @@ def _text(element) -> str:
     if element is None:
         return ""
     return "".join(element.itertext()).strip()
+
+
+def _metadata_value(opf, name: str) -> str:
+    """Read a package-metadata field regardless of its namespace.
+
+    EPUB 2/3 put ``title`` and ``language`` under the Dublin Core namespace
+    (``dc:title``, ``dc:language``), not the OPF default namespace. Matching by local
+    name keeps both real EPUBs and the minimal test fixtures working.
+    """
+    for element in opf.iter():
+        local = element.tag.rsplit("}", 1)[-1].lower()
+        if local == name:
+            value = _text(element)
+            if value:
+                return value
+    return ""
 
 
 def _first_heading(markup: str) -> str | None:
@@ -560,8 +738,8 @@ def parse_pdf(content: bytes, language: str = "en") -> ParsedBook:
                       chapters=split_chapters("\n\n".join(pages)))
 
 
-_NO_PDF_TEXT = ("no readable text found in PDF; set AAB_LLM_PROVIDER to enable OCR "
-                "of scanned pages, or convert the scan to an image-free PDF")
+_NO_PDF_TEXT = ("no readable text found in PDF; install poppler and tesseract for "
+                "scanned-page OCR, or convert the scan to an image-free PDF")
 
 
 def _pdftotext_pages(content: bytes) -> list[str] | None:
