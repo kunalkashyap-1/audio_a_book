@@ -411,7 +411,7 @@ def test_audio_delivery_with_ranges(settings) -> None:
     assert partial.headers["content-range"] == f"bytes 1000-2999/{len(full.content)}"
     assert len(partial.content) == 2000
 
-    bad = client.get(url, headers={"Range": "bytes=999999-"})
+    bad = client.get(url, headers={"Range": f"bytes={len(full.content) + 1000}-"})
     assert bad.status_code == 416
     assert bad.json()["code"] == "range_not_satisfiable"
 

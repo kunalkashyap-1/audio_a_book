@@ -77,6 +77,12 @@ jobs:
 
   docker:
     runs-on: ubuntu-latest
+    env:
+      # CI proves the stack builds and boots; the CUDA/cuDNN layers of the GPU image
+      # do not fit a standard runner's disk and the fake-provider smoke does not
+      # need them. Production/default builds keep AAB_TTS_GPU=1.
+      AAB_TTS_GPU: "0"
+      AAB_PY_EXTRAS: "dev"
     steps:
       - uses: actions/checkout@v4
 
