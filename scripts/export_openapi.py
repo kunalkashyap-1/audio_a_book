@@ -21,11 +21,28 @@ from aab_core import Settings  # noqa: E402
 from services.api.app import create_app  # noqa: E402
 
 
+def _strip_binary_format(value):
+    """Drop ``format: binary`` markers on ``UploadFile`` fields.
+
+    FastAPI versions disagree on emitting them; the generated TypeScript is ``string``
+    either way, so keeping them would make the committed contract depend on whichever
+    version CI resolved. Other formats (``date-time`` and friends) are preserved.
+    """
+    if isinstance(value, dict):
+        if value.get("format") == "binary":
+            value = {key: item for key, item in value.items() if key != "format"}
+        return {key: _strip_binary_format(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_strip_binary_format(item) for item in value]
+    return value
+
+
 def main() -> None:
     base = Settings.load()
     settings = dataclasses.replace(base, tts_provider="fake",
                                    database_url="sqlite://")
-    json.dump(create_app(settings).openapi(), sys.stdout, indent=2, sort_keys=True)
+    schema = _strip_binary_format(create_app(settings).openapi())
+    json.dump(schema, sys.stdout, indent=2, sort_keys=True)
     sys.stdout.write("\n")
 
 

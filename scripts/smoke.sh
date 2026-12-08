@@ -41,7 +41,7 @@ echo "smoke: provider=$PROVIDER home=$HOME_DIR"
 # smoke's own worker would collide, so it runs without its metrics server (the smoke only
 # checks API metrics).
 AAB_HOME="$HOME_DIR" AAB_TTS_PROVIDER="$PROVIDER" PORT="$PORT" AAB_WORKER_METRICS_PORT=0 \
-  ./scripts/dev.sh >"$LOG" 2>&1 &
+  bash ./scripts/dev.sh >"$LOG" 2>&1 &
 SERVER_PID=$!
 
 # ---- health

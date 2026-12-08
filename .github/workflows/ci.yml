@@ -40,11 +40,11 @@ jobs:
           AAB_LLM_PROVIDER: none
           AAB_TTS_PROVIDER: fake
           AAB_TTS_AUTO_INSTALL: off
-        run: ./scripts/smoke.sh
+        run: bash ./scripts/smoke.sh
 
       - name: Generated contracts are current
         run: |
-          ./scripts/generate_contracts.sh
+          bash ./scripts/generate_contracts.sh
           git diff --exit-code -- packages/contracts/openapi.json packages/contracts/src/api.d.ts
 
       - name: Web typecheck

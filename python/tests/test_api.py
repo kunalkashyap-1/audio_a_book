@@ -810,3 +810,18 @@ def test_enqueued_jobs_record_requester_and_request_ip(engine) -> None:
     assert job["requested_by"] == "usr_context"
     assert job["request_ip"] == "203.0.113.7"
     assert job["request_user_agent"] == "UnitTest/1.0"
+
+
+def test_openapi_export_is_independent_of_fastapi_upload_format() -> None:
+    """CI resolves the newest FastAPI; the committed contract must not depend on it."""
+    from scripts.export_openapi import _strip_binary_format
+
+    schema = {"components": {"schemas": {"Body": {"properties": {
+        "file": {"contentMediaType": "application/octet-stream",
+                 "format": "binary", "title": "File", "type": "string"},
+        "when": {"format": "date-time", "type": "string"},
+    }}}}}
+    properties = _strip_binary_format(schema)["components"]["schemas"]["Body"]["properties"]
+    assert "format" not in properties["file"]
+    assert properties["file"]["type"] == "string"
+    assert properties["when"]["format"] == "date-time"
