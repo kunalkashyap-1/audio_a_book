@@ -772,3 +772,41 @@ def test_dialogue_correction_applies_on_reprocess(settings) -> None:
     assert corrected
     assert corrected[0]["speaker_kind"] == "character"
     assert corrected[0]["attribution_state"] == "certain"
+
+
+def test_media_budget_refuses_new_work_when_full(tmp_path) -> None:
+    from aab_core import Settings, StorageFull, ensure_media_bytes
+
+    media = tmp_path / "media"
+    media.mkdir()
+    (media / "chapter.wav").write_bytes(b"0" * 4096)
+    generous = Settings(home=tmp_path, database_url="sqlite://", media_dir=media,
+                        models_dir=tmp_path / "models", media_budget_gb=1.0)
+    ensure_media_bytes(generous)  # under budget: no error
+    unlimited = Settings(home=tmp_path, database_url="sqlite://", media_dir=media,
+                         models_dir=tmp_path / "models", media_budget_gb=0)
+    ensure_media_bytes(unlimited)  # 0 disables the check (plain docker compose)
+    tight = Settings(home=tmp_path, database_url="sqlite://", media_dir=media,
+                     models_dir=tmp_path / "models", media_budget_gb=1e-6)
+    with pytest.raises(StorageFull) as excinfo:
+        ensure_media_bytes(tight)
+    assert excinfo.value.code == "storage_full"
+
+
+def test_enqueued_jobs_record_requester_and_request_ip(engine) -> None:
+    from aab_core import reset_request_context, set_request_context
+
+    token = set_request_context(ip="203.0.113.7", user_agent="UnitTest/1.0")
+    try:
+        with engine.begin() as conn:
+            job_id, _ = db.enqueue(
+                conn, kind="tts.chapter", target_type="render_set",
+                target_id="rs_context", idempotency_key="ctx:1",
+                requested_by="usr_context")
+    finally:
+        reset_request_context(token)
+    with engine.connect() as conn:
+        job = db.get_job(conn, job_id)
+    assert job["requested_by"] == "usr_context"
+    assert job["request_ip"] == "203.0.113.7"
+    assert job["request_user_agent"] == "UnitTest/1.0"

@@ -25,6 +25,7 @@ export default function LoginScreen() {
   const { login, register, authEnabled } = useAuth();
   const [mode, setMode] = useState<Mode>("login");
   const [email, setEmail] = useState("");
+  const [displayName, setDisplayName] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -39,7 +40,11 @@ export default function LoginScreen() {
     setBusy(true);
     try {
       if (mode === "login") await login({ email: email.trim(), password });
-      else await register({ email: email.trim(), password });
+      else await register({
+        email: email.trim(),
+        password,
+        display_name: displayName.trim() || undefined,
+      });
       if (router.canGoBack()) router.back();
       else router.replace("/");
     } catch (err) {
@@ -100,6 +105,21 @@ export default function LoginScreen() {
               accessibilityLabel="Email"
             />
           </View>
+
+          {mode === "register" ? (
+            <View style={styles.field}>
+              <TextInput
+                value={displayName}
+                onChangeText={setDisplayName}
+                placeholder="Your name (optional)"
+                placeholderTextColor={colors.mist500}
+                autoComplete="name"
+                maxLength={120}
+                style={styles.input}
+                accessibilityLabel="Your name"
+              />
+            </View>
+          ) : null}
 
           <View style={styles.field}>
             <Lock color={colors.mist500} size={17} />

@@ -161,6 +161,10 @@ class KokoroProvider(TTSProvider):
         log.info("kokoro device=%s provider=%s model=%s voices=%d",
                  device, self.device, model.name, len(self.presets))
 
+    def close(self) -> None:
+        """Drop the loaded model so the caller can reclaim its ONNX session memory."""
+        self._kokoro = None
+
     @staticmethod
     def _session(rt, model: Path, device: str):
         """Return an ONNX session on the requested device, or a clear error."""

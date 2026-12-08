@@ -10,8 +10,9 @@ from pathlib import Path
 import sqlalchemy as sa
 
 import aab_db as db
-from aab_audio import build_master, duration_ms, write_wav
-from aab_ingest import detect_document_language, detect_segment_language
+from aab_audio import SAMPLE_RATE, build_master, duration_ms, silence, write_wav
+from aab_ingest import (clean_ocr_texts, detect_document_language,
+                        detect_segment_language)
 from aab_llm import attribution
 from aab_llm import context as llm_context
 from aab_llm import registry as llm_registry
@@ -21,7 +22,7 @@ from aab_providers import UnsupportedLanguage, require_supported_languages
 from aab_tts import (model_block, params_block, perf_block, render_key, speakable,
                      speaker_identity, voice_block)
 from aab_tts.qc import QCResult, qc_part, qc_roundtrip
-from aab_core import BudgetExceeded, Paused, sha256_hex
+from aab_core import BudgetExceeded, Paused, ensure_media_bytes, sha256_hex
 
 from .. import killswitch
 from .common import get_provider
@@ -440,8 +441,50 @@ def _attribute_chapter(engine: sa.Engine, settings, chapter: dict, work: dict) -
                          route_stamp=stamp)
 
 
+def _has_speech(text: str) -> bool:
+    """Letters or digits; a segment that is only OCR punctuation has nothing to say."""
+    return any(char.isalnum() for char in text)
+
+
+def _heal_chapter_text(engine: sa.Engine, chapter: dict, segments: list[dict],
+                       work_language: str) -> str:
+    """Persist cleaned text and per-segment language before planning a render.
+
+    A wrong stored language is not cosmetic: the provider routes a segment to that
+    language's phonemizer. Cleaning here heals books ingested before the OCR/script
+    fixes, and the stored hashes keep the segment cache truthful.
+    """
+    cleaned = clean_ocr_texts([segment["text"] for segment in segments])
+    chapter_language = detect_document_language("\n".join(cleaned), work_language)
+    changes: list[tuple[str, str, str, str, int, str]] = []
+    for segment, text in zip(segments, cleaned):
+        language = detect_segment_language(text, chapter_language)
+        if text == segment["text"] and language == segment["language"]:
+            continue
+        phon = speakable(text)
+        changes.append((segment["id"], text, sha256_hex(text), sha256_hex(phon),
+                        len(text), language))
+        segment["text"] = text
+        segment["language"] = language
+        segment["text_hash"] = changes[-1][2]
+        segment["phon_hash"] = changes[-1][3]
+        segment["char_count"] = len(text)
+    if changes:
+        with engine.begin() as conn:
+            for segment_id, text, text_hash, phon_hash, char_count, language in changes:
+                conn.execute(sa.update(db.narration_segments)
+                             .where(db.narration_segments.c.id == segment_id)
+                             .values(text=text, text_hash=text_hash,
+                                     phon_hash=phon_hash, char_count=char_count,
+                                     language=language))
+        log.info("text %s: %d segment(s) cleaned/relabelled from text",
+                 chapter["id"], len(changes))
+    return chapter_language
+
+
 def handle(engine: sa.Engine, job: dict, settings) -> None:
     killswitch.ensure_allowed(engine)
+    ensure_media_bytes(settings)
     provider = get_provider(settings, engine)
     render_set_id = job["target_id"]
 
@@ -461,26 +504,12 @@ def handle(engine: sa.Engine, job: dict, settings) -> None:
         multilingual = bool(db.get_flag_value(conn, "multilingual_enabled"))
         segments = db.chapter_segments(conn, chapter["id"])
 
-    # Legacy rows may still carry the upload/catalogue language: detection used to be
-    # gated behind a flag, and a wrong declaration stuck to every segment. Re-detect
-    # from the chapter text before planning so old books heal on their next render too.
-    # The render key includes the language, so relabelled rows cannot reuse wrong audio.
-    chapter_language = detect_document_language(
-        "\n".join(segment["text"] for segment in segments), work["language"])
-    changes = []
-    for segment in segments:
-        detected = detect_segment_language(segment["text"], chapter_language)
-        if detected != segment["language"]:
-            changes.append((segment["id"], detected))
-            segment["language"] = detected
-    if changes:
-        with engine.begin() as conn:
-            for segment_id, language in changes:
-                conn.execute(sa.update(db.narration_segments)
-                             .where(db.narration_segments.c.id == segment_id)
-                             .values(language=language))
-        log.info("language %s: %d segment(s) relabelled from text",
-                 chapter["id"], len(changes))
+    # Legacy rows may still carry OCR furniture and the upload/catalogue language:
+    # detection used to be gated behind a flag, and a wrong declaration stuck to every
+    # segment. Clean and re-detect before planning so old books heal on their next
+    # render too. The render key includes text, phon and language, so healed rows
+    # cannot reuse the wrong audio.
+    _heal_chapter_text(engine, chapter, segments, work["language"])
     languages = {segment["language"] for segment in segments}
 
     # Stop before attribution, planning or synthesis. The provider chain deliberately
@@ -554,6 +583,7 @@ def handle(engine: sa.Engine, job: dict, settings) -> None:
         plan.append({
             "segment": segment, "key": key, "profile": profile, "voice": voice,
             "speed": speed, "seed": seed,
+            "silent": not _has_speech(segment["text"]),
         })
 
     keys = [item["key"] for item in plan]
@@ -607,9 +637,10 @@ def _batches(items: list[dict]) -> list[list[dict]]:
 
 
 def _render_batch(engine, job, settings, provider, render_set, chapter, work, batch) -> None:
-    from aab_providers import TTSLine, Voice
+    from aab_providers import AudioPart, TTSLine, Voice
 
     first = batch[0]
+    voiced = [item for item in batch if not item.get("silent")]
     lines = [
         TTSLine(
             line_id=item["segment"]["id"],
@@ -621,27 +652,36 @@ def _render_batch(engine, job, settings, provider, render_set, chapter, work, ba
             style=item["segment"]["style"],
             seed=item["seed"],
         )
-        for item in batch
+        for item in voiced
     ]
     voice = Voice(preset_id=first["voice"]["preset_id"], revision=first["voice"]["rev"],
                   speed=first["speed"])
-    parts = provider.synthesize(lines, voice)
+    parts = provider.synthesize(lines, voice) if lines else []
     by_line = {part.line_id: part for part in parts}
+    silent_pcm = silence(60)
+    silent_part = AudioPart(line_id="", pcm=silent_pcm, sample_rate=SAMPLE_RATE,
+                            duration_ms=60)
 
     qc_failures: list[str] = []
     with engine.begin() as conn:
         for item in batch:
-            part = by_line.get(item["segment"]["id"])
+            if item.get("silent"):
+                part = silent_part
+            else:
+                part = by_line.get(item["segment"]["id"])
             if part is None:
                 continue
             safe = item["key"].replace(":", "_")
             path = settings.media_dir / "segments" / safe[:2] / f"{safe}.wav"
             write_wav(path, part.pcm, part.sample_rate)
             relative = str(path.relative_to(settings.media_dir))
-            qc = qc_part(part)
-            if settings.qc_asr:
-                asr = qc_roundtrip(part, item["segment"]["text"])
-                qc = QCResult(qc.passed and asr.passed, qc.notes + asr.notes)
+            if item.get("silent"):
+                qc = QCResult(True, [])
+            else:
+                qc = qc_part(part)
+                if settings.qc_asr:
+                    asr = qc_roundtrip(part, item["segment"]["text"])
+                    qc = QCResult(qc.passed and asr.passed, qc.notes + asr.notes)
             if not qc.passed:
                 # Per-segment status still lands in the DB/manifest; logs get one
                 # summary per batch instead of dozens of near-identical lines.
@@ -755,3 +795,26 @@ def _finalise(engine, settings, render_set, chapter, work, plan) -> None:
         )
     log.info("ready %s: %d/%d segments, master %s", render_set["id"],
              len(available), len(plan), master_rel)
+    if settings.prune_segments_after_master:
+        _prune_segment_audio(engine, settings, render_set["id"], chapter)
+
+
+def _prune_segment_audio(engine: sa.Engine, settings, render_set_id: str,
+                        chapter: dict) -> None:
+    """Delete per-segment WAVs once the chapter master is published.
+
+    The manifest and bookmarks point at the master, so segments are only a render
+    cache. Rows and files are removed together, never one without the other: a later
+    render re-synthesises instead of trusting audio that is gone.
+    """
+    with engine.begin() as conn:
+        paths = db.prune_renders(conn, render_set_id)
+    removed = 0
+    for relative in paths:
+        try:
+            (settings.media_dir / relative).unlink()
+            removed += 1
+        except OSError:
+            continue
+    if removed:
+        log.info("prune %s: %d segment render(s) removed", chapter["id"], removed)

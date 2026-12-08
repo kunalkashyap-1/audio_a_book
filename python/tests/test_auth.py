@@ -505,3 +505,20 @@ def test_progress_is_user_scoped(auth_settings) -> None:
                json={"position_ms": 5000})
     assert client.get(f"/api/v1/library/progress/{ch}",
                       headers=auth_header(bob["access_token"])).json() is None
+
+
+def test_display_name_is_the_only_profile_field(auth_settings) -> None:
+    client = make_client(auth_settings)
+    r = client.post("/api/v1/auth/register",
+                    json={"email": "profile@example.com", "password": "password1234",
+                          "display_name": "  Ada  "})
+    assert r.status_code == 201, r.text
+    assert r.json()["user"]["display_name"] == "Ada"
+    headers = auth_header(r.json()["access_token"])
+
+    assert client.get("/api/v1/auth/me", headers=headers).json()["display_name"] == "Ada"
+    r = client.patch("/api/v1/auth/me", headers=headers, json={"display_name": "Grace"})
+    assert r.status_code == 200 and r.json()["display_name"] == "Grace"
+    # An empty value clears it; there is nothing else to store.
+    r = client.patch("/api/v1/auth/me", headers=headers, json={"display_name": "   "})
+    assert r.status_code == 200 and r.json()["display_name"] is None

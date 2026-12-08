@@ -34,8 +34,12 @@ class CatalogueImportRequest(BaseModel):
 
 
 class CatalogueImportResult(BaseModel):
-    job_id: str
+    job_id: str | None
     created: bool
+    # A re-import of an item this account previously deleted restores the existing
+    # work instead of queueing a duplicate; job_id may then be the original job.
+    restored: bool = False
+    work_id: str | None = None
 
 
 class CatalogueHighlights(BaseModel):

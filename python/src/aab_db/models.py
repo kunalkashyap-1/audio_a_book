@@ -17,6 +17,9 @@ users = sa.Table(
     sa.Column("email", sa.String(320), nullable=False, unique=True),
     sa.Column("password_hash", sa.String(200), nullable=False),
     sa.Column("role", sa.String(20), nullable=False, server_default="user"),
+    # Optional name the person chose to be called by. Deliberately the only profile
+    # field: no avatars, phone numbers or preference blobs.
+    sa.Column("display_name", sa.String(120)),
     sa.Column("created_at", sa.DateTime, nullable=False),
     # Set once when the account has seen the introductory guide. NULL means "not yet";
     # the guide is per account, not per browser or device.
@@ -341,6 +344,10 @@ jobs = sa.Table(
     # Who asked for this job. Worker-side LLM resolution uses this account's private
     # provider when one exists; NULL means the system/operator configuration.
     sa.Column("requested_by", sa.String(40)),
+    # Where the request came from, captured by the API middleware for the audit trail
+    # (best effort behind a proxy: see the request-context helper in aab_core).
+    sa.Column("request_ip", sa.String(45)),
+    sa.Column("request_user_agent", sa.String(300)),
     sa.Index("ix_jobs_claim", "state", "priority", "created_at"),
 )
 

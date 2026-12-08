@@ -129,7 +129,12 @@ export function BrowseView({
         author: result.author,
         language: result.language,
       });
-      void followImport(queued.job_id, key);
+      if (queued.restored || !queued.job_id) {
+        // The existing copy is back on the shelf; there is no job to wait for.
+        onImported();
+      } else {
+        void followImport(queued.job_id, key);
+      }
     } catch (err) {
       // Do not leave an Import button that can only fail again this session.
       setFailedImports((current) => new Set(current).add(key));

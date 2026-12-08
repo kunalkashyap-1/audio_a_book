@@ -16,6 +16,7 @@ export default function LoginPage() {
   const [mode, setMode] = useState<Mode>("login");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [displayName, setDisplayName] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
@@ -44,7 +45,11 @@ export default function LoginPage() {
     setError("");
     try {
       if (mode === "login") await login({ email, password });
-      else await register({ email, password });
+      else await register({
+        email,
+        password,
+        display_name: displayName.trim() || undefined,
+      });
       router.replace(next);
     } catch (err) {
       setError(messageOf(err));
@@ -102,6 +107,18 @@ export default function LoginPage() {
                   onChange={(event) => setEmail(event.target.value)}
                 />
               </label>
+              {mode === "register" && (
+                <label className="grid gap-1 text-xs text-mist-400">
+                  Your name (optional)
+                  <input
+                    className="field"
+                    autoComplete="name"
+                    maxLength={120}
+                    value={displayName}
+                    onChange={(event) => setDisplayName(event.target.value)}
+                  />
+                </label>
+              )}
               <label className="grid gap-1 text-xs text-mist-400">
                 Password
                 <input

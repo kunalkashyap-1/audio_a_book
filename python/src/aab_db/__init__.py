@@ -15,8 +15,8 @@ from typing import Any, Sequence
 import sqlalchemy as sa
 from sqlalchemy import delete, func, insert, select, update
 
-from aab_core import (Conflict, InvalidInput, NotFound, new_id, sha256_hex,
-                      utcnow)
+from aab_core import (Conflict, InvalidInput, NotFound, current_request_context,
+                      new_id, sha256_hex, utcnow)
 from aab_core.minhash import signature_similarity
 
 from .models import (
@@ -436,12 +436,13 @@ def list_works(conn, *, shareable_only: bool = False,
 
 
 def create_revision(conn, *, work_id: str, source_path: str, language: str,
-                    rights_basis: str = "unknown", territories=None) -> dict:
+                    rights_basis: str = "unknown", territories=None,
+                    source: str = "upload", external_id: str | None = None) -> dict:
     rid = new_id("rev")
     eid = new_id("ed")
     conn.execute(insert(editions).values(
-        id=eid, work_id=work_id, source="upload", language=language,
-        rights_basis=rights_basis, territories=territories))
+        id=eid, work_id=work_id, source=source, external_id=external_id,
+        language=language, rights_basis=rights_basis, territories=territories))
     conn.execute(insert(revisions).values(
         id=rid, work_id=work_id, edition_id=eid, source_path=source_path,
         language=language, status="pending", created_at=utcnow(),
@@ -1627,6 +1628,27 @@ def renders_for_keys(conn, keys: Sequence[str]) -> dict[str, dict]:
     return {row["render_key"]: dict(row) for row in rows}
 
 
+def prune_renders(conn, render_set_id: str) -> list[str]:
+    """Delete one render set's cached segment audio rows; returns asset paths.
+
+    Only rows this render set produced are removed: a render key cached by another
+    chapter stays usable there. The caller deletes the files, so the cache never
+    claims audio that no longer exists on disk.
+    """
+    rows = conn.execute(
+        select(audio_renders.c.render_key, audio_renders.c.asset_id, assets.c.path)
+        .join(assets, assets.c.id == audio_renders.c.asset_id)
+        .where(audio_renders.c.render_set_id == render_set_id)
+    ).mappings().all()
+    if not rows:
+        return []
+    conn.execute(delete(audio_renders).where(
+        audio_renders.c.render_key.in_([row["render_key"] for row in rows])))
+    conn.execute(delete(assets).where(
+        assets.c.id.in_([row["asset_id"] for row in rows])))
+    return [row["path"] for row in rows]
+
+
 def set_render_outputs(conn, render_set_id: str, *, master_path: str | None,
                        manifest_path: str | None, status: str,
                        progress: int, total: int,
@@ -1718,14 +1740,21 @@ def chapter_progress(conn, chapter_id: str, render_set_id: str) -> tuple[int, in
 def enqueue(conn, *, kind: str, target_type: str, target_id: str,
             priority: int = 100, idempotency_key: str, total: int = 0,
             requested_by: str | None = None,
-            payload: dict | None = None) -> tuple[str, bool]:
+            payload: dict | None = None,
+            request_ip: str | None = None,
+            request_user_agent: str | None = None) -> tuple[str, bool]:
     """Returns (job_id, created). A duplicate enqueue is a no-op unless the previous
     attempt failed, in which case the existing job is requeued rather than duplicated.
 
     ``requested_by`` records whose private LLM configuration (if any) the worker should
     use. It is filled in on a re-request so an old queued/failed job does not keep a
     stale or missing attribution. ``payload`` is opaque handler input (JSON).
+    ``request_ip``/``request_user_agent`` default to the current HTTP request's
+    context (set by the API middleware) for the audit trail.
     """
+    context = current_request_context()
+    request_ip = request_ip or context.get("ip")
+    request_user_agent = request_user_agent or context.get("user_agent")
     existing = conn.execute(
         select(jobs.c.id, jobs.c.state, jobs.c.requested_by)
         .where(jobs.c.idempotency_key == idempotency_key)
@@ -1736,6 +1765,7 @@ def enqueue(conn, *, kind: str, target_type: str, target_id: str,
                 "state": "queued", "attempts": 0, "error": None,
                 "lease_owner": None, "lease_expires_at": None,
                 "requested_by": requested_by, "updated_at": utcnow(),
+                "request_ip": request_ip, "request_user_agent": request_user_agent,
             }
             if payload is not None:
                 values["payload"] = payload
@@ -1755,7 +1785,8 @@ def enqueue(conn, *, kind: str, target_type: str, target_id: str,
                 id=jid, kind=kind, target_type=target_type, target_id=target_id,
                 priority=priority, state="queued", idempotency_key=idempotency_key,
                 attempts=0, max_attempts=3, total=total, created_at=utcnow(),
-                updated_at=utcnow(), requested_by=requested_by, payload=payload))
+                updated_at=utcnow(), requested_by=requested_by, payload=payload,
+                request_ip=request_ip, request_user_agent=request_user_agent))
     except sa.exc.IntegrityError:
         jid = conn.execute(select(jobs.c.id).where(
             jobs.c.idempotency_key == idempotency_key)).scalar_one()
@@ -2062,16 +2093,23 @@ def count_users(conn) -> int:
     return int(conn.execute(select(func.count()).select_from(users)).scalar_one())
 
 
-def create_user(conn, *, email: str, password_hash: str, role: str = "user") -> dict:
+def create_user(conn, *, email: str, password_hash: str, role: str = "user",
+                display_name: str | None = None) -> dict:
     uid = new_id("usr")
     try:
         with conn.begin_nested():
             conn.execute(insert(users).values(
                 id=uid, email=email, password_hash=password_hash, role=role,
-                created_at=utcnow()))
+                display_name=display_name, created_at=utcnow()))
     except sa.exc.IntegrityError:
         raise Conflict("email already registered") from None
     return get_user(conn, uid)
+
+
+def update_user_display_name(conn, user_id: str, display_name: str | None) -> dict:
+    conn.execute(update(users).where(users.c.id == user_id)
+                 .values(display_name=display_name))
+    return get_user(conn, user_id)
 
 
 def get_user(conn, user_id: str) -> dict:
@@ -2163,6 +2201,54 @@ def add_library_entry(conn, *, user_id: str, work_id: str) -> dict:
                                       library_entries.c.work_id == work_id)
     ).mappings().one()
     return dict(row)
+
+
+def find_owned_catalogue_work(conn, *, owner_id: str, adapter_id: str,
+                              identifier: str) -> dict | None:
+    """A work this account previously imported from the same catalogue item.
+
+    Edition provenance is authoritative. Audit rows backfill imports made before that
+    provenance was stored, so deleting and re-importing an old book restores the same
+    copy (audio, cast, bookmarks and progress) instead of creating a duplicate.
+    """
+    row = conn.execute(
+        select(works)
+        .join(editions, editions.c.work_id == works.c.id)
+        .where(works.c.owner_id == owner_id,
+               editions.c.source == adapter_id,
+               editions.c.external_id == identifier)
+        .order_by(works.c.created_at)
+        .limit(1)
+    ).mappings().first()
+    if row:
+        return dict(row)
+
+    rows = conn.execute(
+        select(works, admin_audit.c.after)
+        .select_from(admin_audit.join(works, works.c.id == admin_audit.c.target_id))
+        .where(admin_audit.c.action == "book.catalogue_import",
+               works.c.owner_id == owner_id)
+        .order_by(admin_audit.c.created_at.desc())
+    ).mappings().all()
+    work_columns = set(works.c.keys())
+    for row in rows:
+        after = row["after"]
+        if (isinstance(after, dict)
+                and after.get("adapter") == adapter_id
+                and after.get("identifier") == identifier):
+            return {key: row[key] for key in work_columns}
+    return None
+
+
+def latest_job_for_work(conn, work_id: str) -> str | None:
+    """The most recent job that produced content for a work (for UI polling)."""
+    return conn.execute(
+        select(jobs.c.id)
+        .join(revisions, revisions.c.id == jobs.c.target_id)
+        .where(revisions.c.work_id == work_id)
+        .order_by(jobs.c.created_at.desc())
+        .limit(1)
+    ).scalar_one_or_none()
 
 
 def remove_library_entry(conn, *, user_id: str, work_id: str) -> bool:

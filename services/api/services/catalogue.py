@@ -16,7 +16,7 @@ from sqlalchemy import Engine
 
 import aab_catalogue
 import aab_db as db
-from aab_core import AabError, InvalidInput, NotFound, Settings
+from aab_core import AabError, InvalidInput, NotFound, Settings, ensure_media_bytes
 from services.api.dependencies import Caller
 from services.api.services import quota as quota_service
 
@@ -176,7 +176,8 @@ def highlights(limit: int = 12) -> dict:
 
 def import_public(engine: Engine, caller: Caller, *, adapter_id: str,
                   identifier: str, title: str | None = None,
-                  author: str | None = None, language: str | None = None) -> dict:
+                  author: str | None = None, language: str | None = None,
+                  settings: Settings | None = None) -> dict:
     """Queue a public-domain edition for ingest, owned by the importing account.
 
     The worker downloads the edition and creates the work, so the book slot is checked
@@ -186,6 +187,8 @@ def import_public(engine: Engine, caller: Caller, *, adapter_id: str,
     """
     if aab_catalogue.get_adapter(adapter_id) is None:
         raise NotFound("catalogue adapter not found")
+    if settings is not None:
+        ensure_media_bytes(settings)
     identifier = identifier.strip()
     if not identifier:
         raise NotFound("catalogue item not found")
@@ -195,6 +198,22 @@ def import_public(engine: Engine, caller: Caller, *, adapter_id: str,
     with engine.begin() as conn:
         if caller.user_id:
             db.lock_user(conn, caller.user_id)
+            prior = db.find_owned_catalogue_work(
+                conn, owner_id=caller.user_id, adapter_id=adapter_id,
+                identifier=identifier)
+            if prior is not None:
+                # "Delete" only hides a work. Re-importing the same catalogue item is
+                # an explicit request to bring that copy back, with its audio, cast,
+                # bookmarks and progress intact — never a second work and a new quota
+                # slot.
+                db.add_library_entry(conn, user_id=caller.user_id,
+                                     work_id=prior["id"])
+                db.record_audit(conn, actor=_actor(caller),
+                                action="catalogue.user_import_restored",
+                                target_type="work", target_id=prior["id"])
+                return {"job_id": db.latest_job_for_work(conn, prior["id"]),
+                        "created": False, "restored": True,
+                        "work_id": prior["id"]}
             quota_service.require_book_slot(
                 conn, caller.user_id, admin=caller.admin,
                 pending=db.pending_catalogue_imports(conn, caller.user_id))
@@ -207,4 +226,5 @@ def import_public(engine: Engine, caller: Caller, *, adapter_id: str,
         db.record_audit(conn, actor=_actor(caller), action="catalogue.user_import",
                         target_type="catalogue",
                         target_id=f"{adapter_id}:{identifier}")
-    return {"job_id": job_id, "created": created}
+    return {"job_id": job_id, "created": created,
+            "restored": False, "work_id": None}

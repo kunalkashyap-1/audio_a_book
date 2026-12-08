@@ -90,6 +90,7 @@ def _validate_email(email: str) -> str:
 
 def _public(user: dict) -> dict:
     return {"id": user["id"], "email": user["email"], "role": user["role"],
+            "display_name": user.get("display_name"),
             "created_at": user["created_at"],
             "onboarding_complete": bool(user.get("onboarded_at"))}
 
@@ -112,20 +113,40 @@ def _tokens(settings: Settings, conn, user: dict) -> dict:
     }
 
 
-def register(settings: Settings, engine: Engine, *, email: str, password: str) -> dict:
+def register(settings: Settings, engine: Engine, *, email: str, password: str,
+             display_name: str | None = None) -> dict:
     _guard(settings)
     email = _validate_email(email)
+    display_name = _clean_display_name(display_name)
     if len(password) < settings.min_password_length:
         raise InvalidInput(
             f"Use a password with at least {settings.min_password_length} characters.")
     with engine.begin() as conn:
         first = db.count_users(conn) == 0
         user = db.create_user(conn, email=email, password_hash=hash_password(password),
-                              role="admin" if first else "user")
+                              role="admin" if first else "user",
+                              display_name=display_name)
         tokens = _tokens(settings, conn, user)
         db.record_audit(conn, actor=email, action="user.register",
                         target_type="user", target_id=user["id"])
     return tokens
+
+
+def _clean_display_name(value: str | None) -> str | None:
+    text = (value or "").strip()
+    if not text:
+        return None
+    if len(text) > 120:
+        raise InvalidInput("Use a display name of at most 120 characters.")
+    return text
+
+
+def update_profile(engine: Engine, user_id: str, *, display_name: str | None) -> dict:
+    """Set the only profile field there is; an empty value clears it."""
+    with engine.begin() as conn:
+        user = db.update_user_display_name(
+            conn, user_id, _clean_display_name(display_name))
+    return _public(user)
 
 
 def login(settings: Settings, engine: Engine, *, email: str, password: str,

@@ -24,7 +24,7 @@ type AuthValue = {
   ready: boolean;
   authEnabled: boolean;
   login: (credentials: Credentials) => Promise<void>;
-  register: (credentials: Credentials) => Promise<void>;
+  register: (credentials: Credentials & { display_name?: string }) => Promise<void>;
   logout: () => Promise<void>;
   /** Mark the introductory guide seen; the server remembers it per account. */
   completeOnboarding: () => Promise<void>;
@@ -74,11 +74,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setAuthEnabled(true);
   }, []);
 
-  const register = useCallback(async (credentials: Credentials) => {
-    const pair = await registerMobile(credentials);
-    setUser(pair.user);
-    setAuthEnabled(true);
-  }, []);
+  const register = useCallback(
+    async (credentials: Credentials & { display_name?: string }) => {
+      const pair = await registerMobile(credentials);
+      setUser(pair.user);
+      setAuthEnabled(true);
+    },
+    [],
+  );
 
   const logout = useCallback(async () => {
     await logoutMobile();

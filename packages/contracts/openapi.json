@@ -472,6 +472,39 @@
             "title": "Progress",
             "type": "integer"
           },
+          "request_ip": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Ip"
+          },
+          "request_user_agent": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request User Agent"
+          },
+          "requested_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requested By"
+          },
           "state": {
             "title": "State",
             "type": "string"
@@ -2098,8 +2131,31 @@
             "type": "boolean"
           },
           "job_id": {
-            "title": "Job Id",
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Job Id"
+          },
+          "restored": {
+            "default": false,
+            "title": "Restored",
+            "type": "boolean"
+          },
+          "work_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Work Id"
           }
         },
         "required": [
@@ -2916,6 +2972,39 @@
           "total"
         ],
         "title": "HiddenBookPage",
+        "type": "object"
+      },
+      "HostMemory": {
+        "properties": {
+          "available_bytes": {
+            "title": "Available Bytes",
+            "type": "integer"
+          },
+          "swap_total_bytes": {
+            "title": "Swap Total Bytes",
+            "type": "integer"
+          },
+          "swap_used_bytes": {
+            "title": "Swap Used Bytes",
+            "type": "integer"
+          },
+          "total_bytes": {
+            "title": "Total Bytes",
+            "type": "integer"
+          },
+          "used_bytes": {
+            "title": "Used Bytes",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "total_bytes",
+          "available_bytes",
+          "used_bytes",
+          "swap_total_bytes",
+          "swap_used_bytes"
+        ],
+        "title": "HostMemory",
         "type": "object"
       },
       "JobAction": {
@@ -4239,6 +4328,24 @@
         "title": "PasswordChange",
         "type": "object"
       },
+      "ProfileUpdate": {
+        "properties": {
+          "display_name": {
+            "anyOf": [
+              {
+                "maxLength": 120,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Display Name"
+          }
+        },
+        "title": "ProfileUpdate",
+        "type": "object"
+      },
       "ProgressState": {
         "properties": {
           "chapter_id": {
@@ -4428,6 +4535,37 @@
           "refresh_token"
         ],
         "title": "RefreshToken",
+        "type": "object"
+      },
+      "RegisterRequest": {
+        "description": "Registration asks for one optional profile field, nothing more.",
+        "properties": {
+          "display_name": {
+            "anyOf": [
+              {
+                "maxLength": 120,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Display Name"
+          },
+          "email": {
+            "title": "Email",
+            "type": "string"
+          },
+          "password": {
+            "title": "Password",
+            "type": "string"
+          }
+        },
+        "required": [
+          "email",
+          "password"
+        ],
+        "title": "RegisterRequest",
         "type": "object"
       },
       "RenderOptions": {
@@ -4643,6 +4781,30 @@
         "title": "SegmentInfo",
         "type": "object"
       },
+      "ServiceStatus": {
+        "properties": {
+          "active": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Active"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "ServiceStatus",
+        "type": "object"
+      },
       "SharedModelQuotaInfo": {
         "properties": {
           "books_per_week": {
@@ -4713,6 +4875,164 @@
           "chapters_per_day"
         ],
         "title": "SharedModelQuotaSet",
+        "type": "object"
+      },
+      "StorageStatus": {
+        "description": "Media-directory usage against the optional budget, plus the filesystem.",
+        "properties": {
+          "budget_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Budget Bytes"
+          },
+          "disk_free_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Disk Free Bytes"
+          },
+          "disk_total_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Disk Total Bytes"
+          },
+          "media_bytes": {
+            "title": "Media Bytes",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "media_bytes"
+        ],
+        "title": "StorageStatus",
+        "type": "object"
+      },
+      "SystemStatus": {
+        "properties": {
+          "api_rss_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Api Rss Bytes"
+          },
+          "cpu_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cpu Count"
+          },
+          "load_average": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "number"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Load Average"
+          },
+          "memory": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/HostMemory"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "queue": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "default": {},
+            "title": "Queue",
+            "type": "object"
+          },
+          "services": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/ServiceStatus"
+            },
+            "title": "Services",
+            "type": "array"
+          },
+          "storage": {
+            "$ref": "#/components/schemas/StorageStatus"
+          },
+          "temperature_c": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Temperature C"
+          },
+          "throttled": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Throttled"
+          },
+          "uptime_seconds": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Uptime Seconds"
+          },
+          "worker": {
+            "$ref": "#/components/schemas/WorkerStatus"
+          }
+        },
+        "required": [
+          "storage",
+          "worker"
+        ],
+        "title": "SystemStatus",
         "type": "object"
       },
       "TTSConfigPage": {
@@ -5467,6 +5787,17 @@
             "title": "Created At",
             "type": "string"
           },
+          "display_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Display Name"
+          },
           "email": {
             "title": "Email",
             "type": "string"
@@ -5837,6 +6168,52 @@
           }
         },
         "title": "WorkUpdate",
+        "type": "object"
+      },
+      "WorkerStatus": {
+        "properties": {
+          "model_loaded": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model Loaded"
+          },
+          "online": {
+            "title": "Online",
+            "type": "boolean"
+          },
+          "rss_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rss Bytes"
+          },
+          "state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "State"
+          }
+        },
+        "required": [
+          "online"
+        ],
+        "title": "WorkerStatus",
         "type": "object"
       }
     }
@@ -8301,6 +8678,28 @@
         ]
       }
     },
+    "/api/v1/admin/system": {
+      "get": {
+        "description": "Host resources, storage budget, services and worker/model state.",
+        "operationId": "system_status_api_v1_admin_system_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SystemStatus"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "System Status",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
     "/api/v1/admin/tts/config": {
       "get": {
         "operationId": "tts_config_api_v1_admin_tts_config_get",
@@ -8783,6 +9182,46 @@
         "tags": [
           "auth"
         ]
+      },
+      "patch": {
+        "description": "Update the account's own profile (only the display name exists).",
+        "operationId": "update_me_api_v1_auth_me_patch",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProfileUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update Me",
+        "tags": [
+          "auth"
+        ]
       }
     },
     "/api/v1/auth/mobile/login": {
@@ -8908,7 +9347,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/Credentials"
+                "$ref": "#/components/schemas/RegisterRequest"
               }
             }
           },
@@ -9027,7 +9466,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/Credentials"
+                "$ref": "#/components/schemas/RegisterRequest"
               }
             }
           },

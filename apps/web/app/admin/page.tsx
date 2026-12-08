@@ -22,6 +22,7 @@ import type {
   LLMConfigPage,
   LLMProbeResult,
   SharedModelQuotaPage,
+  SystemStatus,
   TTSConfigPage,
   ProviderInfo,
 } from "@aab/contracts";
@@ -31,10 +32,11 @@ import { useAuth } from "@/lib/auth";
 import { shortDate, timeUntil } from "@/lib/format";
 import { useHealth } from "@/lib/useHealth";
 
-type Tab = "overview" | "users" | "jobs" | "books" | "spend" | "flags" | "providers" | "models" | "speech";
+type Tab = "overview" | "system" | "users" | "jobs" | "books" | "spend" | "flags" | "providers" | "models" | "speech";
 
 const TABS: Array<{ id: Tab; label: string }> = [
   { id: "overview", label: "Overview" },
+  { id: "system", label: "System" },
   { id: "users", label: "Users" },
   { id: "jobs", label: "Jobs" },
   { id: "books", label: "Books" },
@@ -445,6 +447,16 @@ function JobsTab() {
               <span className="text-xs text-mist-400">
                 {job.progress}/{job.total} · {job.attempts}/{job.max_attempts}
               </span>
+              {job.requested_by && (
+                <span className="font-mono text-[11px] text-mist-500" title="requested by">
+                  {job.requested_by}
+                </span>
+              )}
+              {job.request_ip && (
+                <span className="font-mono text-[11px] text-mist-500" title="request address">
+                  {job.request_ip}
+                </span>
+              )}
               {(job.state === "failed" || job.state === "cancelled" || job.state === "dead") && (
                 <button
                   type="button"
@@ -1376,6 +1388,161 @@ const EMPTY_PROVIDER: ProviderDraft = {
   api_key: "", timeout_s: "90", max_tokens: "1200", context_window: "",
 };
 
+function fmtBytes(value: number | null | undefined): string {
+  if (value === null || value === undefined) return "—";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let amount = value;
+  let unit = 0;
+  while (amount >= 1024 && unit < units.length - 1) {
+    amount /= 1024;
+    unit += 1;
+  }
+  return `${amount.toFixed(unit === 0 ? 0 : 1)} ${units[unit]}`;
+}
+
+function fmtUptime(seconds: number | null | undefined): string {
+  if (seconds === null || seconds === undefined) return "—";
+  const days = Math.floor(seconds / 86400);
+  const hours = Math.floor((seconds % 86400) / 3600);
+  return days ? `${days}d ${hours}h` : `${hours}h ${Math.floor((seconds % 3600) / 60)}m`;
+}
+
+function SystemTab() {
+  const [system, setSystem] = useState<SystemStatus | null>(null);
+  const [error, setError] = useState("");
+
+  const load = useCallback(async () => {
+    setError("");
+    try {
+      setSystem(await api.adminSystem());
+    } catch (err) {
+      setError(messageOf(err));
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  if (error && !system) return <Notice error={error} />;
+  if (!system) return <p className="mt-6 text-sm text-mist-400">Loading system status…</p>;
+
+  const memory = system.memory;
+  const storage = system.storage;
+  const worker = system.worker;
+  const budgetPct = storage.budget_bytes
+    ? Math.min(100, Math.round((storage.media_bytes / storage.budget_bytes) * 100))
+    : null;
+
+  return (
+    <div className="mt-6 space-y-4">
+      <div className="flex flex-wrap items-center gap-3">
+        <h2 className="text-sm font-semibold">Server</h2>
+        <button type="button" className="btn-ghost !px-2 !py-1 !text-xs"
+                onClick={() => void load()}>
+          Refresh
+        </button>
+        <span className="text-xs text-mist-500">
+          uptime {fmtUptime(system.uptime_seconds)} · {system.cpu_count ?? "?"} CPUs
+          {system.load_average
+            ? ` · load ${system.load_average.map((n) => n.toFixed(2)).join(" ")}`
+            : ""}
+        </span>
+      </div>
+      <Notice error={error} />
+
+      <div className="grid gap-4 sm:grid-cols-2">
+        <div className="panel p-4">
+          <h3 className="text-xs font-semibold uppercase tracking-wide text-mist-400">Memory</h3>
+          {memory ? (
+            <>
+              <p className="mt-2 text-sm">
+                {fmtBytes(memory.used_bytes)} used of {fmtBytes(memory.total_bytes)}
+              </p>
+              <p className="mt-1 text-xs text-mist-400">
+                {fmtBytes(memory.available_bytes)} available · swap{" "}
+                {fmtBytes(memory.swap_used_bytes)} / {fmtBytes(memory.swap_total_bytes)}
+              </p>
+            </>
+          ) : (
+            <p className="mt-2 text-xs text-mist-400">Not available on this host.</p>
+          )}
+        </div>
+
+        <div className="panel p-4">
+          <h3 className="text-xs font-semibold uppercase tracking-wide text-mist-400">Storage</h3>
+          <p className="mt-2 text-sm">
+            {fmtBytes(storage.media_bytes)} of media
+            {storage.budget_bytes ? ` / ${fmtBytes(storage.budget_bytes)} budget` : ""}
+          </p>
+          {budgetPct !== null && (
+            <div className="mt-2 h-1.5 overflow-hidden rounded bg-ink-800">
+              <div
+                className={`h-full ${budgetPct >= 80 ? "bg-rose-400" : "bg-mint-400"}`}
+                style={{ width: `${budgetPct}%` }}
+              />
+            </div>
+          )}
+          <p className="mt-1 text-xs text-mist-400">
+            {storage.disk_free_bytes !== null && storage.disk_free_bytes !== undefined
+              ? `${fmtBytes(storage.disk_free_bytes)} free on disk`
+              : "No filesystem data."}
+          </p>
+        </div>
+
+        <div className="panel p-4">
+          <h3 className="text-xs font-semibold uppercase tracking-wide text-mist-400">Services</h3>
+          <ul className="mt-2 space-y-1 text-sm">
+            {(system.services ?? []).map((service) => (
+              <li key={service.name} className="flex items-center justify-between gap-3">
+                <span>{service.name}</span>
+                <span className={
+                  service.active
+                    ? "text-mint-300"
+                    : service.active === false
+                      ? "text-rose-300"
+                      : "text-mist-400"
+                }>
+                  {service.active === null || service.active === undefined
+                    ? "unknown"
+                    : service.active ? "active" : "inactive"}
+                </span>
+              </li>
+            ))}
+            <li className="flex items-center justify-between gap-3">
+              <span>worker</span>
+              <span className={worker.online ? "text-mint-300" : "text-rose-300"}>
+                {worker.online
+                  ? `${worker.state ?? "online"}${worker.model_loaded ? " · model loaded" : ""}`
+                  : "offline"}
+              </span>
+            </li>
+            {worker.rss_bytes ? (
+              <li className="flex items-center justify-between gap-3 text-mist-400">
+                <span>worker RSS</span>
+                <span>{fmtBytes(worker.rss_bytes)}</span>
+              </li>
+            ) : null}
+          </ul>
+        </div>
+
+        <div className="panel p-4">
+          <h3 className="text-xs font-semibold uppercase tracking-wide text-mist-400">Thermals</h3>
+          <p className="mt-2 text-sm">
+            {system.temperature_c !== null && system.temperature_c !== undefined
+              ? `${system.temperature_c} °C`
+              : "Not available"}
+          </p>
+          <p className="mt-1 text-xs text-mist-400">{system.throttled ?? "no throttle data"}</p>
+          <p className="mt-1 text-xs text-mist-400">API RSS {fmtBytes(system.api_rss_bytes)}</p>
+        </div>
+      </div>
+
+      <Counts label="Queue" counts={system.queue ?? {}} />
+    </div>
+  );
+}
+
 function UsersTab() {
   const [page, setPage] = useState<SharedModelQuotaPage | null>(null);
   const [books, setBooks] = useState("1");
@@ -2042,6 +2209,7 @@ export default function AdminPage() {
             </nav>
 
             {tab === "overview" && <OverviewTab />}
+            {tab === "system" && <SystemTab />}
             {tab === "users" && <UsersTab />}
             {tab === "jobs" && <JobsTab />}
             {tab === "books" && <BooksTab />}

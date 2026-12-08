@@ -7,14 +7,19 @@ an untracked action behind.
 
 from __future__ import annotations
 
+import os
+import shutil
+import subprocess
 import time
+import urllib.request
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import Engine
 
 import aab_catalogue
 import aab_db as db
-from aab_core import Conflict, NotFound, Settings, secretbox
+from aab_core import Conflict, NotFound, Settings, directory_size, secretbox
 from aab_llm import registry as llm_registry
 from services.api.dependencies import Caller
 from services.api.services import quota as quota_service
@@ -32,6 +37,10 @@ def _job(row: dict) -> dict:
         "max_attempts": row["max_attempts"], "progress": row["progress"],
         "total": row["total"], "error": row["error"],
         "lease_owner": row["lease_owner"],
+        # Who asked for the job and where the request came from (audit trail).
+        "requested_by": row.get("requested_by"),
+        "request_ip": row.get("request_ip"),
+        "request_user_agent": row.get("request_user_agent"),
         "created_at": row["created_at"], "updated_at": row["updated_at"],
     }
 
@@ -1066,3 +1075,149 @@ def set_tts_route(engine: Engine, caller: Caller, task: str, *, provider_id: str
                 "fallback_provider_name":
                     providers.get(row.get("fallback_provider_id") or "", {}).get("name"),
                 "updated_at": row["updated_at"]}
+
+
+# ---------------------------------------------------------------- system status
+
+# Unit names installed by deploy/systemd (see deploy/README.md).
+SERVICE_UNITS = ("aab-api", "aab-worker")
+
+
+def _meminfo() -> dict | None:
+    try:
+        values: dict[str, int] = {}
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            key, _, rest = line.partition(":")
+            values[key] = int(rest.split()[0]) * 1024
+    except (OSError, ValueError, IndexError):
+        return None
+    total = values.get("MemTotal", 0)
+    available = values.get("MemAvailable", 0)
+    swap_total = values.get("SwapTotal", 0)
+    return {
+        "total_bytes": total,
+        "available_bytes": available,
+        "used_bytes": max(0, total - available),
+        "swap_total_bytes": swap_total,
+        "swap_used_bytes": max(0, swap_total - values.get("SwapFree", 0)),
+    }
+
+
+def _rss_bytes(pid: int | None = None) -> int | None:
+    try:
+        status = Path(f"/proc/{pid or 'self'}/status").read_text()
+    except OSError:
+        return None
+    for line in status.splitlines():
+        if line.startswith("VmRSS:"):
+            return int(line.split()[1]) * 1024
+    return None
+
+
+def _uptime_seconds() -> float | None:
+    try:
+        return float(Path("/proc/uptime").read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _cpu_temperature() -> float | None:
+    try:
+        raw = int(Path("/sys/class/thermal/thermal_zone0/temp").read_text().strip())
+    except (OSError, ValueError):
+        return None
+    return round(raw / 1000, 1)
+
+
+def _throttled() -> str | None:
+    """Raspberry Pi undervoltage/throttling flags, when vcgencmd exists."""
+    binary = shutil.which("vcgencmd")
+    if not binary:
+        return None
+    try:
+        result = subprocess.run([binary, "get_throttled"], capture_output=True,
+                                text=True, timeout=2, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return result.stdout.strip() or None
+
+
+def _service_active(name: str) -> bool | None:
+    binary = shutil.which("systemctl")
+    if not binary:
+        return None
+    try:
+        result = subprocess.run([binary, "is-active", name], capture_output=True,
+                                text=True, timeout=2, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return result.stdout.strip() == "active"
+
+
+def _worker_status(settings: Settings) -> dict:
+    """Scrape the local worker metrics endpoint for model/idle state.
+
+    The worker and API share a host in the supported deployment, so a loopback scrape
+    is enough; when unreachable the panel simply shows the worker as offline.
+    """
+    url = f"http://127.0.0.1:{settings.worker_metrics_port}/metrics"
+    headers = ({"Authorization": f"Bearer {settings.metrics_token}"}
+               if settings.metrics_token else {})
+    try:
+        with urllib.request.urlopen(
+                urllib.request.Request(url, headers=headers), timeout=1.0) as response:
+            text = response.read().decode("utf-8", "replace")
+    except Exception:
+        return {"online": False, "state": None, "model_loaded": None, "rss_bytes": None}
+    values: dict[str, float] = {}
+    for line in text.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        try:
+            name, value = line.rsplit(None, 1)
+            values[name.split("{", 1)[0]] = float(value)
+        except ValueError:
+            continue
+    states = {0: "cold", 1: "warm", 2: "rendering"}
+    return {
+        "online": True,
+        "state": states.get(int(values.get("aab_worker_state", 0)), "unknown"),
+        "model_loaded": bool(values.get("aab_worker_model_loaded", 0)),
+        "rss_bytes": int(values.get("aab_worker_rss_bytes", 0)) or None,
+    }
+
+
+def system_status(engine: Engine, settings: Settings) -> dict:
+    """Host, storage, service and worker state for the admin panel.
+
+    Best effort by design: Linux-only probes return null elsewhere, so a Docker
+    Compose deployment on any OS renders the same payload.
+    """
+    media_bytes = directory_size(settings.media_dir)
+    try:
+        disk = shutil.disk_usage(settings.media_dir)
+        disk_total, disk_free = disk.total, disk.free
+    except OSError:
+        disk_total = disk_free = None
+    with engine.connect() as conn:
+        queue = db.queue_depth(conn)
+    return {
+        "uptime_seconds": _uptime_seconds(),
+        "load_average": list(os.getloadavg()) if hasattr(os, "getloadavg") else None,
+        "cpu_count": os.cpu_count(),
+        "memory": _meminfo(),
+        "storage": {
+            "media_bytes": media_bytes,
+            "budget_bytes": (int(settings.media_budget_gb * 1024 ** 3)
+                             if settings.media_budget_gb > 0 else None),
+            "disk_total_bytes": disk_total,
+            "disk_free_bytes": disk_free,
+        },
+        "temperature_c": _cpu_temperature(),
+        "throttled": _throttled(),
+        "api_rss_bytes": _rss_bytes(),
+        "services": [{"name": name, "active": _service_active(name)}
+                     for name in SERVICE_UNITS],
+        "worker": _worker_status(settings),
+        "queue": {key: int(value) for key, value in queue.items()},
+    }

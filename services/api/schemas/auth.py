@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class Credentials(BaseModel):
@@ -10,10 +10,21 @@ class Credentials(BaseModel):
     password: str
 
 
+class RegisterRequest(Credentials):
+    """Registration asks for one optional profile field, nothing more."""
+
+    display_name: str | None = Field(default=None, max_length=120)
+
+
+class ProfileUpdate(BaseModel):
+    display_name: str | None = Field(default=None, max_length=120)
+
+
 class UserOut(BaseModel):
     id: str
     email: str
     role: str
+    display_name: str | None = None
     created_at: datetime
     onboarding_complete: bool = False
 

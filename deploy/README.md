@@ -1,0 +1,99 @@
+# Deploying AAB on a Raspberry Pi 5 (systemd + venv)
+
+This is the low-memory, always-on shape for a 4 GB Pi 5 running Debian 13 (arm64).
+It is **optional**: `docker compose up` remains the default and is unchanged. Every
+tuning knob below is off by default, so the same code runs normally elsewhere.
+
+## 1. Packages
+
+```bash
+sudo apt update
+sudo apt install -y python3-venv ffmpeg tesseract-ocr poppler-utils build-essential \
+                    systemd-zram-generator
+```
+
+## 2. Service account and code
+
+```bash
+sudo useradd --system --home /opt/aab --shell /usr/sbin/nologin aab
+sudo mkdir -p /opt/aab /var/lib/aab/media /var/lib/aab/models /etc/aab
+sudo chown -R aab:aab /opt/aab /var/lib/aab
+
+sudo -u aab git clone <repo-url> /opt/aab
+sudo -u aab python3 -m venv /opt/aab/venv
+sudo -u aab /opt/aab/venv/bin/pip install -e '/opt/aab/python[postgres,supertonic3]'
+```
+
+Model weights: run `scripts/setup_tts.sh` once as the `aab` user (Kokoro), and let
+Supertonic download its ~400 MB assets into `AAB_MODELS_DIR` on first use, or copy
+them from another install. The runtime auto-installer is disabled in production by
+having the package pre-installed - a missing import must fail loudly, not pip-install
+at 2 a.m.
+
+## 3. Configuration
+
+```bash
+sudo cp deploy/aab.env.example /etc/aab/aab.env
+sudo chmod 600 /etc/aab/aab.env
+sudo editor /etc/aab/aab.env        # set DATABASE_URL, secrets, LLM endpoint
+```
+
+`AAB_MEDIA_BUDGET_GB=50` caps the app's storage on the pen drive; the admin panel
+(System section) shows usage against it. `AAB_WORKER_IDLE_UNLOAD_SECONDS=300` unloads
+the TTS models after five idle minutes.
+
+## 4. Services
+
+```bash
+sudo cp deploy/systemd/aab-*.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now aab-api aab-worker
+systemctl status aab-api aab-worker
+journalctl -u aab-worker -f
+```
+
+They start automatically on boot (`enable`). The API listens on `127.0.0.1:8000`;
+expose it with a Cloudflare Tunnel / Tailscale Funnel and point the Vercel web app's
+`AAB_API_URL` at the public URL.
+
+## 5. Memory tuning
+
+- zram swap (recommended over the pen drive):
+  `/etc/systemd/zram-generator.conf` with `[zram0]` / `zram-size = min(ram / 2, 2048)`
+  then `sudo systemctl daemon-reload && sudo systemctl start systemd-zram-setup@zram0`.
+- Headless boot frees ~400-600 MB if the desktop is not needed:
+  `sudo systemctl set-default multi-user.target`.
+- Check throttling under load: `vcgencmd get_throttled` (`0x0` is healthy) and
+  `vcgencmd measure_temp`.
+
+## 6. Admin visibility
+
+The admin console's **System** section reads `GET /api/v1/admin/system`: host
+memory/swap, load, temperature/throttle flags, media usage against the budget,
+service state (`aab-api`, `aab-worker`), worker state (cold/warm/rendering) and the
+job queue. On non-Linux Docker hosts the Linux-only fields are simply `null`.
+
+## 7. Keeping the Pi in sync
+
+Until the Pi is wired to git, push this working tree to it with:
+
+```bash
+./deploy/sync-to-pi.sh            # mirror the repo, then restart both services
+./deploy/sync-to-pi.sh --no-restart
+```
+
+The mirror excludes local state (`venv`, `node_modules`, `.next`, caches,
+`var/`, the database, `.env`) so test data and secrets never travel. Dependency
+changes still need one command on the Pi:
+`~/open_audio_book/venv/bin/pip install -e ~/open_audio_book/python`.
+
+For a manual (non-systemd) run, `scripts/start-backend.sh start|stop|status|logs`
+launches API + worker with their logs in `$AAB_HOME/backend.log`, filtering the
+health-check access lines that would otherwise dominate the file.
+
+**Later (git-based)**: once the repositories are public/pullable, replace the rsync
+with a Pi-side update unit - a `aab-update.service` running
+`git -C ~/open_audio_book pull --ff-only && venv/bin/pip install -e python && sudo systemctl restart aab-api aab-worker`,
+triggered by an `aab-update.timer` (every few minutes) or a webhook. The rsync script
+keeps working meanwhile and stays useful for testing an uncommitted tree.
+

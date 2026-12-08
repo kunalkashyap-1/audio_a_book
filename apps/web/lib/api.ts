@@ -63,6 +63,7 @@ import type {
   SharedModelQuotaInfo,
   SharedModelQuotaPage,
   SharedModelQuotaSet,
+  SystemStatus,
   TTSConfigPage,
   TTSProviderCreate,
   TTSProviderInfo,
@@ -289,7 +290,7 @@ export const api = {
 
   job: (jobId: string) => call<JobStatus>(`/api/v1/jobs/${encodeURIComponent(jobId)}`),
 
-  register: (credentials: Credentials) =>
+  register: (credentials: Credentials & { display_name?: string }) =>
     call<TokenPair>("/api/v1/auth/register", { method: "POST", ...jsonBody(credentials) }),
 
   login: (credentials: Credentials) =>
@@ -304,6 +305,10 @@ export const api = {
   logout: () => call<void>("/api/v1/auth/logout", { method: "POST" }),
 
   me: () => call<UserOut>("/api/v1/auth/me"),
+
+  /** The only profile field: a display name (null clears it). */
+  updateProfile: (payload: { display_name: string | null }) =>
+    call<UserOut>("/api/v1/auth/me", { method: "PATCH", ...jsonBody(payload) }),
 
   completeOnboarding: () =>
     call<UserOut>("/api/v1/auth/onboarding/complete", { method: "POST" }),
@@ -386,6 +391,8 @@ export const api = {
   // ---- Phase D admin plane (canonical v1 only; gated by operator/admin credentials) ----
 
   adminOverview: () => call<AdminOverview>("/api/v1/admin/overview"),
+
+  adminSystem: () => call<SystemStatus>("/api/v1/admin/system"),
 
   adminJobs: (
     filters: { state?: string; kind?: string; limit?: number; offset?: number } = {},

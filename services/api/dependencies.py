@@ -36,7 +36,9 @@ def get_provider(request: Request):
 
         selection = tts_registry.selection(app.state.engine, app.state.settings)
         key = selection.stamp if selection is not None else "env"
-        if getattr(app.state, "tts_key", None) != key:
+        # ``provider`` is None after the idle reaper released it; rebuild on demand.
+        if (getattr(app.state, "provider", None) is None
+                or getattr(app.state, "tts_key", None) != key):
             app.state.provider = build_provider(app.state.settings, selection)
             app.state.tts_key = key
     except Exception:  # never let routing block API responses

@@ -878,6 +878,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/system": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * System Status
+         * @description Host resources, storage budget, services and worker/model state.
+         */
+        get: operations["system_status_api_v1_admin_system_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/tts/config": {
         parameters: {
             query?: never;
@@ -1086,7 +1106,11 @@ export interface paths {
         delete?: never;
         options?: never;
         head?: never;
-        patch?: never;
+        /**
+         * Update Me
+         * @description Update the account's own profile (only the display name exists).
+         */
+        patch: operations["update_me_api_v1_auth_me_patch"];
         trace?: never;
     };
     "/api/v1/auth/mobile/login": {
@@ -2040,6 +2064,12 @@ export interface components {
             priority: number;
             /** Progress */
             progress: number;
+            /** Request Ip */
+            request_ip?: string | null;
+            /** Request User Agent */
+            request_user_agent?: string | null;
+            /** Requested By */
+            requested_by?: string | null;
             /** State */
             state: string;
             /** Target Id */
@@ -2665,7 +2695,14 @@ export interface components {
             /** Created */
             created: boolean;
             /** Job Id */
-            job_id: string;
+            job_id: string | null;
+            /**
+             * Restored
+             * @default false
+             */
+            restored: boolean;
+            /** Work Id */
+            work_id?: string | null;
         };
         /** CatalogueResult */
         CatalogueResult: {
@@ -2941,6 +2978,19 @@ export interface components {
             items: components["schemas"]["BookSummary"][];
             /** Total */
             total: number;
+        };
+        /** HostMemory */
+        HostMemory: {
+            /** Available Bytes */
+            available_bytes: number;
+            /** Swap Total Bytes */
+            swap_total_bytes: number;
+            /** Swap Used Bytes */
+            swap_used_bytes: number;
+            /** Total Bytes */
+            total_bytes: number;
+            /** Used Bytes */
+            used_bytes: number;
         };
         /**
          * JobAction
@@ -3416,6 +3466,11 @@ export interface components {
             /** New Password */
             new_password: string;
         };
+        /** ProfileUpdate */
+        ProfileUpdate: {
+            /** Display Name */
+            display_name?: string | null;
+        };
         /** ProgressState */
         ProgressState: {
             /** Chapter Id */
@@ -3485,6 +3540,18 @@ export interface components {
         RefreshToken: {
             /** Refresh Token */
             refresh_token: string;
+        };
+        /**
+         * RegisterRequest
+         * @description Registration asks for one optional profile field, nothing more.
+         */
+        RegisterRequest: {
+            /** Display Name */
+            display_name?: string | null;
+            /** Email */
+            email: string;
+            /** Password */
+            password: string;
         };
         /**
          * RenderOptions
@@ -3566,6 +3633,13 @@ export interface components {
             /** Text Hash */
             text_hash: string;
         };
+        /** ServiceStatus */
+        ServiceStatus: {
+            /** Active */
+            active?: boolean | null;
+            /** Name */
+            name: string;
+        };
         /** SharedModelQuotaInfo */
         SharedModelQuotaInfo: {
             /** Books Per Week */
@@ -3587,6 +3661,50 @@ export interface components {
             chapters_per_day: number;
             /** Reason */
             reason?: string | null;
+        };
+        /**
+         * StorageStatus
+         * @description Media-directory usage against the optional budget, plus the filesystem.
+         */
+        StorageStatus: {
+            /** Budget Bytes */
+            budget_bytes?: number | null;
+            /** Disk Free Bytes */
+            disk_free_bytes?: number | null;
+            /** Disk Total Bytes */
+            disk_total_bytes?: number | null;
+            /** Media Bytes */
+            media_bytes: number;
+        };
+        /** SystemStatus */
+        SystemStatus: {
+            /** Api Rss Bytes */
+            api_rss_bytes?: number | null;
+            /** Cpu Count */
+            cpu_count?: number | null;
+            /** Load Average */
+            load_average?: number[] | null;
+            memory?: components["schemas"]["HostMemory"] | null;
+            /**
+             * Queue
+             * @default {}
+             */
+            queue: {
+                [key: string]: number;
+            };
+            /**
+             * Services
+             * @default []
+             */
+            services: components["schemas"]["ServiceStatus"][];
+            storage: components["schemas"]["StorageStatus"];
+            /** Temperature C */
+            temperature_c?: number | null;
+            /** Throttled */
+            throttled?: string | null;
+            /** Uptime Seconds */
+            uptime_seconds?: number | null;
+            worker: components["schemas"]["WorkerStatus"];
         };
         /** TTSConfigPage */
         TTSConfigPage: {
@@ -3846,6 +3964,8 @@ export interface components {
              * Format: date-time
              */
             created_at: string;
+            /** Display Name */
+            display_name?: string | null;
             /** Email */
             email: string;
             /** Id */
@@ -3952,6 +4072,17 @@ export interface components {
             shareable?: boolean | null;
             /** Status */
             status?: string | null;
+        };
+        /** WorkerStatus */
+        WorkerStatus: {
+            /** Model Loaded */
+            model_loaded?: boolean | null;
+            /** Online */
+            online: boolean;
+            /** Rss Bytes */
+            rss_bytes?: number | null;
+            /** State */
+            state?: string | null;
         };
     };
     responses: never;
@@ -5710,6 +5841,26 @@ export interface operations {
             };
         };
     };
+    system_status_api_v1_admin_system_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SystemStatus"];
+                };
+            };
+        };
+    };
     tts_config_api_v1_admin_tts_config_get: {
         parameters: {
             query?: never;
@@ -6080,6 +6231,39 @@ export interface operations {
             };
         };
     };
+    update_me_api_v1_auth_me_patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProfileUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UserOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     mobile_login_api_v1_auth_mobile_login_post: {
         parameters: {
             query?: never;
@@ -6186,7 +6370,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["Credentials"];
+                "application/json": components["schemas"]["RegisterRequest"];
             };
         };
         responses: {
@@ -6290,7 +6474,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["Credentials"];
+                "application/json": components["schemas"]["RegisterRequest"];
             };
         };
         responses: {

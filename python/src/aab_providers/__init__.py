@@ -73,6 +73,13 @@ class TTSProvider(ABC):
     def synthesize(self, lines: list[TTSLine], voice: Voice) -> list[AudioPart]:
         """One call, many lines. Batching is part of the contract, not an optimisation."""
 
+    def close(self) -> None:
+        """Release heavyweight runtime state (ONNX sessions) held by this provider.
+
+        The worker calls this when a low-memory host rolls the TTS engine down after
+        an idle period. Safe to call twice; a closed provider must not be used again.
+        """
+
     def voice_traits(self) -> dict[str, dict]:
         """Optional preset metadata for persona-based voice casting.
 

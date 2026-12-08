@@ -584,3 +584,30 @@ def test_book_budget_stops_render(settings, engine) -> None:
         job = db.get_job(conn, r.json()["job_id"])
     assert job["state"] == "failed"
     assert job["error"]["code"] == "budget_exceeded"
+
+
+def test_system_status_reports_host_storage_and_worker(open_settings) -> None:
+    client = make_client(open_settings)
+    r = client.get("/api/v1/admin/system")
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["storage"]["media_bytes"] >= 0
+    assert body["storage"]["budget_bytes"] is None  # no AAB_MEDIA_BUDGET_GB in tests
+    assert [service["name"] for service in body["services"]] == ["aab-api", "aab-worker"]
+    # No worker metrics server runs in this test process.
+    assert body["worker"]["online"] is False
+    assert body["cpu_count"]
+
+
+def test_system_status_degrades_when_linux_probes_are_missing(open_settings,
+                                                              monkeypatch) -> None:
+    """The endpoint must render on non-Linux Docker hosts too: nulls, not errors."""
+    import services.api.services.admin as admin_service
+
+    monkeypatch.setattr(admin_service, "_meminfo", lambda: None)
+    monkeypatch.setattr(admin_service, "_cpu_temperature", lambda: None)
+    client = make_client(open_settings)
+    r = client.get("/api/v1/admin/system")
+    assert r.status_code == 200, r.text
+    assert r.json()["memory"] is None
+    assert r.json()["temperature_c"] is None

@@ -9,7 +9,7 @@ import sqlalchemy as sa
 
 import aab_catalogue
 import aab_db as db
-from aab_core import AabError, NotFound, new_id, utcnow
+from aab_core import AabError, NotFound, ensure_media_bytes, new_id, utcnow
 from aab_ingest import language_code
 
 log = logging.getLogger("aab.catalogue")
@@ -40,6 +40,7 @@ def _metadata(record, payload: dict) -> tuple[str, str | None, str]:
 
 
 def handle(engine: sa.Engine, job: dict, settings) -> None:
+    ensure_media_bytes(settings)
     adapter_id, _, identifier = job["target_id"].partition(":")
     adapter = aab_catalogue.get_adapter(adapter_id)
     if adapter is None:
@@ -76,7 +77,9 @@ def handle(engine: sa.Engine, job: dict, settings) -> None:
         revision = db.create_revision(conn, work_id=work["id"], source_path=str(stored),
                                       language=language,
                                       rights_basis=record.rights_basis,
-                                      territories=record.territories)
+                                      territories=record.territories,
+                                      source=adapter_id,
+                                      external_id=record.identifier)
         db.insert_upload(conn, upload_id=upload_id,
                          filename=f"{title or 'book'}{record.source_extension}",
                          path=str(stored), size=len(content), work_id=work["id"])

@@ -15,9 +15,38 @@ from aab_llm import registry as llm_registry
 
 from . import killswitch
 from .jobs import catalogue, export, ingest, tts
+from .jobs.common import providers_loaded, release_providers
 from .metrics_server import start_metrics_server
 
 log = logging.getLogger("aab.worker")
+
+# Idle roll-down bookkeeping. The timer only moves when a TTS job is claimed or ends,
+# never per request, so a busy queue keeps the model warm and a quiet one releases it
+# once, after the configured window.
+_tts_idle_since = time.monotonic()
+_tts_released = False
+
+
+def _mark_tts_activity() -> None:
+    global _tts_idle_since, _tts_released
+    _tts_idle_since = time.monotonic()
+    _tts_released = False
+
+
+def _track_tts(handler):
+    """Record TTS activity (and the rendering state) around a TTS job."""
+
+    def wrapped(engine, job, settings):
+        aab_metrics.set_gauge("aab_worker_state", value=2,
+                              help_text="Worker state: 0 cold, 1 warm, 2 rendering")
+        try:
+            return handler(engine, job, settings)
+        finally:
+            _mark_tts_activity()
+            aab_metrics.set_gauge("aab_worker_state", value=1,
+                                  help_text="Worker state: 0 cold, 1 warm, 2 rendering")
+
+    return wrapped
 
 
 def _with_request_user(handler):
@@ -30,10 +59,56 @@ def _with_request_user(handler):
 
 HANDLERS = {
     "ingest.revision": _with_request_user(ingest.handle),
-    "tts.chapter": _with_request_user(tts.handle),
+    "tts.chapter": _with_request_user(_track_tts(tts.handle)),
     "catalogue.import": _with_request_user(catalogue.handle),
     "export.m4b": _with_request_user(export.handle),
 }
+
+
+def _process_rss_bytes() -> int:
+    try:
+        with open("/proc/self/status") as status:
+            for line in status:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0
+
+
+def _publish_worker_gauges() -> None:
+    aab_metrics.set_gauge("aab_worker_rss_bytes", value=_process_rss_bytes(),
+                          help_text="Worker process resident memory in bytes")
+    aab_metrics.set_gauge("aab_worker_model_loaded", value=providers_loaded(),
+                          help_text="TTS providers currently resident in the worker")
+
+
+def _roll_down(settings: Settings, *, allow_exit: bool) -> bool:
+    """Release idle TTS models and optionally exit for a cold restart.
+
+    Returns True when the worker should stop; the supervisor (systemd, compose)
+    starts a fresh, cold process, which is the only way to guarantee ONNX arena
+    memory goes back to the OS.
+    """
+    global _tts_released
+    idle_for = time.monotonic() - _tts_idle_since
+    # Exiting is only worth a restart when this process actually held a model: a worker
+    # that never loaded one has nothing to reclaim and must not restart in a loop.
+    if (allow_exit and settings.worker_idle_exit_seconds > 0
+            and idle_for >= settings.worker_idle_exit_seconds
+            and (_tts_released or providers_loaded())):
+        log.info("idle %.0fs: exiting so the supervisor restarts a cold worker",
+                 idle_for)
+        return True
+    if (settings.worker_idle_unload_seconds > 0 and not _tts_released
+            and idle_for >= settings.worker_idle_unload_seconds):
+        released = release_providers()
+        _tts_released = True
+        if released:
+            log.info("idle %.0fs: released %d TTS provider(s)", idle_for, released)
+            aab_metrics.set_gauge("aab_worker_state", value=0,
+                                  help_text="Worker state: 0 cold, 1 warm, 2 rendering")
+    return False
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -96,6 +171,9 @@ def main(argv: list[str] | None = None) -> int:
             log.exception("loop.error")
             time.sleep(2)
             continue
+        _publish_worker_gauges()
+        if _roll_down(settings, allow_exit=not worked):
+            break
         if not worked:
             time.sleep(1.0)
     log.info("worker.stopped")

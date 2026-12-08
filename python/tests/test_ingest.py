@@ -6,9 +6,10 @@ import zipfile
 import pytest
 
 from aab_core import InvalidInput
-from aab_ingest import (detect_document_language, detect_format, detect_segment_language,
-                        display_title, html_to_text, markdown_to_text, parse, parse_docx,
-                        parse_pdf, split_chapters, strip_gutenberg)
+from aab_ingest import (clean_ocr_texts, detect_document_language, detect_format,
+                        detect_segment_language, display_title, html_to_text,
+                        markdown_to_text, parse, parse_docx, parse_pdf, split_chapters,
+                        strip_gutenberg)
 
 SAMPLE = """CHAPTER I
 
@@ -380,3 +381,60 @@ def test_normalise_folds_ligatures() -> None:
     from aab_core import normalise_text
 
     assert normalise_text("ﬁrst ﬂow") == "first flow"
+
+
+def test_latin_front_matter_inside_a_devanagari_book_is_english() -> None:
+    """English copyright pages and scanner watermarks must not use the Hindi voice."""
+    assert detect_segment_language(
+        "CC-0. Nanaji Deshmukh Library, BJP, Jammu. Digitized by eGangotri", "hi") == "en"
+    assert detect_segment_language(
+        "Thirty-third Edition : 1999 Price : Rs. 100.00", "hi") == "en"
+    assert detect_segment_language(
+        "A long English sentence inside a Sanskrit edition.", "sa") == "en"
+    # Real Devanagari prose keeps the declared language, even with an English name.
+    assert detect_segment_language(
+        "यह पूरी तरह हिन्दी में लिखा हुआ एक लंबा वाक्य है जिसमें एक English नाम है।",
+        "hi") == "hi"
+
+
+def test_clean_ocr_texts_strips_watermarks_and_running_heads() -> None:
+    watermark = "CC-0. Nanaji Deshmukh Library, BJP, Jammu. Digitized by eGangotri"
+    texts = [
+        watermark,
+        watermark,
+        watermark,
+        "गुनाहों का देवता : 9",
+        "]0 : गुनाहों का देवता",
+        "76 : गुनाहों का देवता",
+        "गुनाहों का देवता ; 25",
+        f"CC-0. Nanaji Deshmukh Library, BJP, Jammu. Digitized by eGangotri मामाजी, लल्ली |",
+        "वह बोला कि यह बात सच है गुनाहों का देवता : ।!",
+        "उसने गुनाहों का देवता पढ़ी और बहुत रोया।",
+        "|”",
+    ]
+    cleaned = clean_ocr_texts(texts)
+
+    assert cleaned[:3] == ["", "", ""]
+    assert cleaned[3:7] == ["", "", "", ""]
+    assert cleaned[7] == "मामाजी, लल्ली |"
+    assert cleaned[8] == "वह बोला कि यह बात सच है"
+    # A title mentioned in a real sentence is not page furniture.
+    assert cleaned[9] == "उसने गुनाहों का देवता पढ़ी और बहुत रोया।"
+    assert cleaned[10] == ""
+
+
+def test_clean_ocr_texts_keeps_repeated_english_lines_in_english_books() -> None:
+    """A chorus is not scanner furniture; only hinted watermarks may be stripped."""
+    refrain = "I will always come back to you."
+    texts = [refrain, refrain, refrain, "The morning was quiet and cold."]
+    assert clean_ocr_texts(texts) == texts
+
+
+def test_normalise_speech_text_folds_unsupported_devanagari() -> None:
+    from aab_core import normalise_speech_text
+
+    assert normalise_speech_text("श्लोक ॥ २ ॥\u200d") == "श्लोक । 2 ।"
+    assert normalise_speech_text("बेदिङ्\u200c-गाउन") == "बेदिङ्-गाउन"
+    # Hindi OCR misreads candrabindu as candra e; an anusvara marks a loanword vowel.
+    assert normalise_speech_text("चन्दर हॅसा") == "चन्दर हँसा"
+    assert normalise_speech_text("बॅंक") == "बैंक"

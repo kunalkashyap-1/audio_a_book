@@ -21,6 +21,10 @@ class AdminJob(BaseModel):
     total: int
     error: dict | None
     lease_owner: str | None
+    # Identifiable requester data: the account, its address and client.
+    requested_by: str | None = None
+    request_ip: str | None = None
+    request_user_agent: str | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -560,3 +564,46 @@ class TTSConfigPage(BaseModel):
 
 class LLMModelsPage(BaseModel):
     models: list[str]
+
+
+class HostMemory(BaseModel):
+    total_bytes: int
+    available_bytes: int
+    used_bytes: int
+    swap_total_bytes: int
+    swap_used_bytes: int
+
+
+class StorageStatus(BaseModel):
+    """Media-directory usage against the optional budget, plus the filesystem."""
+
+    media_bytes: int
+    budget_bytes: int | None = None
+    disk_total_bytes: int | None = None
+    disk_free_bytes: int | None = None
+
+
+class ServiceStatus(BaseModel):
+    name: str
+    active: bool | None = None
+
+
+class WorkerStatus(BaseModel):
+    online: bool
+    state: str | None = None          # cold | warm | rendering | unknown
+    model_loaded: bool | None = None
+    rss_bytes: int | None = None
+
+
+class SystemStatus(BaseModel):
+    uptime_seconds: float | None = None
+    load_average: list[float] | None = None
+    cpu_count: int | None = None
+    memory: HostMemory | None = None
+    storage: StorageStatus
+    temperature_c: float | None = None
+    throttled: str | None = None
+    api_rss_bytes: int | None = None
+    services: list[ServiceStatus] = []
+    worker: WorkerStatus
+    queue: dict[str, int] = {}

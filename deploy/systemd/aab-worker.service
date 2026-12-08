@@ -1,0 +1,32 @@
+[Unit]
+Description=AAB background worker (ingest, TTS, catalogue, export)
+Documentation=https://github.com/open-audio-book
+After=network-online.target aab-api.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=aab
+Group=aab
+WorkingDirectory=/opt/aab
+EnvironmentFile=/etc/aab/aab.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/aab/venv/bin/python -m services.worker.worker.main
+# Restart=always is what makes AAB_WORKER_IDLE_EXIT_SECONDS work: the worker exits
+# after an idle period and systemd immediately starts a cold one, guaranteeing the
+# ONNX memory arena goes back to the OS.
+Restart=always
+RestartSec=2
+# This box is not a dedicated server: yield CPU to whatever else runs on it.
+Nice=10
+CPUWeight=50
+# Headroom on a 4 GB board (desktop session already uses ~850 MB). Rendering peaks
+# around 2.2 GB total system use; MemoryHigh starts reclaim before the hard cap.
+MemoryHigh=2200M
+MemoryMax=2560M
+# Ingest checkpoints between chapters; give a stop request time to requeue the job.
+TimeoutStopSec=90
+KillSignal=SIGTERM
+
+[Install]
+WantedBy=multi-user.target

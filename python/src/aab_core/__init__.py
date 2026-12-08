@@ -5,6 +5,7 @@ Every other package may import this one; this one imports nothing from the proje
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import os
 import re
@@ -16,6 +17,26 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+
+# Who/where made the current request. The API middleware binds it per request so
+# enqueue() can stamp jobs with the caller's address without threading it through
+# every service signature; the worker sees the empty default.
+_REQUEST_CONTEXT: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "aab_request_context", default=None)
+
+
+def set_request_context(*, ip: str | None, user_agent: str | None):
+    """Bind request client data for the current request; returns a reset token."""
+    return _REQUEST_CONTEXT.set({"ip": ip, "user_agent": user_agent})
+
+
+def reset_request_context(token) -> None:
+    _REQUEST_CONTEXT.reset(token)
+
+
+def current_request_context() -> dict:
+    return _REQUEST_CONTEXT.get() or {}
 
 
 def new_id(prefix: str) -> str:
@@ -46,6 +67,41 @@ def normalise_text(text: str) -> str:
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     text = text.replace("\u00ad", "")  # soft hyphen
     return text
+
+
+_DEVANAGARI_DIGITS = str.maketrans("०१२३४५६७८९", "0123456789")
+
+
+def normalise_speech_text(text: str) -> str:
+    """Characters a TTS model either mispronounces or cannot index at all.
+
+    Devanagari ``॥`` and the zero-width joiners are language-correct in print but absent
+    from many phonemizer alphabets; leaving them in makes a model fall back to a wrong
+    pronunciation (or drop the whole word). Hindi OCR often emits candra-e where the word
+    needs candrabindu, so it is folded back (loanword vowels keep their sound), and
+    Devanagari digits become ASCII so they are spoken.
+    """
+    text = normalise_text(text)
+    text = text.replace("\u200c", "").replace("\u200d", "")  # ZWNJ / ZWJ
+    text = text.replace("॥", "।").replace("ऽ", "")
+    # Candra e is a Marathi vowel, but Hindi OCR mostly emits it for candrabindu
+    # (हॅसा → हँसा). Before an anusvara it marks a loanword vowel instead (बॅंक → बैंक).
+    text = text.replace("\u0945\u0902", "\u0948\u0902")
+    text = text.replace("\u0945", "\u0901")
+    text = text.replace("\u0951", "").replace("\u0952", "")  # vedic stress marks
+    return text.translate(_DEVANAGARI_DIGITS)
+
+
+def directory_size(path: Path) -> int:
+    """Total bytes of regular files under ``path`` (missing files are skipped)."""
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(root, name))
+            except OSError:
+                continue
+    return total
 
 
 class AabError(Exception):
@@ -98,6 +154,17 @@ class BudgetExceeded(AabError):
 
     code = "budget_exceeded"
     status = 403
+
+
+class StorageFull(AabError):
+    """The media directory is over its configured budget.
+
+    Not retryable on its own: retrying would fill the disk. The operator or the
+    admin panel must free space (or raise ``AAB_MEDIA_BUDGET_GB``) first.
+    """
+
+    code = "storage_full"
+    status = 507
 
 
 class Paused(AabError):
@@ -179,6 +246,19 @@ class Settings:
     rate_limit_generate: tuple[int, int] = (4, 60)       # render requests
     rate_limit_auth: tuple[int, int] = (10, 60)          # login/register/refresh
     worker_metrics_port: int = 9100
+    # Low-memory hosts (a 4 GB Pi): unload TTS models after this many idle seconds and
+    # reload on the next TTS job. 0 keeps models warm forever (the default).
+    worker_idle_unload_seconds: float = 0.0   # AAB_WORKER_IDLE_UNLOAD_SECONDS
+    # Low-memory hosts: exit the worker after this many idle seconds so the supervisor
+    # restarts a cold process; guarantees the ONNX arena returns to the OS. 0 disables.
+    worker_idle_exit_seconds: float = 0.0     # AAB_WORKER_IDLE_EXIT_SECONDS
+    # Media-directory budget in GB (0 = unlimited). Ingest/render/upload refuse to start
+    # new work once the directory is over it, instead of filling the disk.
+    media_budget_gb: float = 0.0              # AAB_MEDIA_BUDGET_GB
+    # After a chapter master is published, delete its per-segment WAVs (rows and files).
+    # The master, manifest, bookmarks and progress stay; segments are a re-renderable
+    # cache. Off by default; on for storage-constrained hosts.
+    prune_segments_after_master: bool = False  # AAB_PRUNE_SEGMENTS_AFTER_MASTER
     # Shared secret for Prometheus scrapes (API and worker). Empty leaves metrics open on
     # an instance with no other credentials; production deployments should set it.
     metrics_token: str = ""                   # AAB_METRICS_TOKEN
@@ -268,6 +348,11 @@ class Settings:
             rate_limit_auth=_parse_rate_limit(
                 os.environ.get("AAB_RATE_LIMIT_AUTH"), (10, 60)),
             worker_metrics_port=_int_env("AAB_WORKER_METRICS_PORT", 9100),
+            worker_idle_unload_seconds=_float_env("AAB_WORKER_IDLE_UNLOAD_SECONDS", 0.0),
+            worker_idle_exit_seconds=_float_env("AAB_WORKER_IDLE_EXIT_SECONDS", 0.0),
+            media_budget_gb=_float_env("AAB_MEDIA_BUDGET_GB", 0.0),
+            prune_segments_after_master=os.environ.get(
+                "AAB_PRUNE_SEGMENTS_AFTER_MASTER", "").lower() in {"1", "true", "yes", "on"},
             metrics_token=os.environ.get("AAB_METRICS_TOKEN", ""),
             min_password_length=_int_env("AAB_MIN_PASSWORD_LENGTH", 12),
             login_max_attempts=_int_env("AAB_LOGIN_MAX_ATTEMPTS", 5),
@@ -310,3 +395,23 @@ class Settings:
     @property
     def is_sqlite(self) -> bool:
         return self.database_url.startswith("sqlite")
+
+
+def ensure_media_bytes(settings: Settings, incoming: int = 0) -> None:
+    """Raise StorageFull when the media directory is over its configured budget.
+
+    Checked before new work is accepted (upload, import, ingest, render) so a full
+    disk fails the request with a clear ``storage_full`` error instead of running out
+    of space halfway through a render. ``incoming`` reserves room for a file about to
+    be written. A budget of 0 disables the check.
+    """
+    budget = settings.media_budget_gb
+    if budget <= 0:
+        return
+    limit = int(budget * 1024 ** 3)
+    used = directory_size(settings.media_dir) + max(0, incoming)
+    if used >= limit:
+        raise StorageFull(
+            f"media storage is full: {used / 1024 ** 3:.1f} GB used of "
+            f"{budget:g} GB (AAB_MEDIA_BUDGET_GB). "
+            "Delete old books or raise the budget.")

@@ -22,7 +22,7 @@ from fastapi.responses import JSONResponse
 from starlette.responses import Response
 
 import aab_metrics
-from aab_core import AabError, Settings
+from aab_core import AabError, Settings, reset_request_context, set_request_context
 from services.api.dependencies import Caller, get_caller
 
 # ---------------------------------------------------------------- metrics
@@ -43,6 +43,20 @@ def route_template(request: Request) -> str:
 _ID_SEGMENT_RE = re.compile(r"[a-z]{2,3}_\w{6,}")
 
 
+def request_ip(request: Request) -> str | None:
+    """Best-effort client address for audit records.
+
+    Proxy headers are honoured because the API is expected to sit behind a tunnel or
+    Vercel rewrite. They are caller-controlled, so this is for the audit trail only -
+    authorization and rate limiting must not trust it.
+    """
+    forwarded = (request.headers.get("cf-connecting-ip")
+                 or request.headers.get("x-forwarded-for"))
+    if forwarded:
+        return forwarded.split(",")[0].strip()[:45] or None
+    return request.client.host if request.client else None
+
+
 async def http_metrics(request: Request, call_next: Callable) -> Response:
     """Count and time every API request; self-scrape endpoints are excluded."""
     if request.url.path.endswith("/metrics"):
@@ -51,6 +65,13 @@ async def http_metrics(request: Request, call_next: Callable) -> Response:
     # (Caddy, a load balancer) is preserved; otherwise generate one.
     request_id = request.headers.get("x-request-id") or uuid.uuid4().hex
     request.state.request_id = request_id
+    # Any request counts as activity for the API's idle TTS release.
+    request.app.state.last_activity = time.monotonic()
+    # Jobs enqueued while serving this request inherit who asked and from where, so the
+    # admin job view can show an accountable trail without every service passing it on.
+    context_token = set_request_context(
+        ip=request_ip(request),
+        user_agent=(request.headers.get("user-agent") or "")[:300] or None)
     started = time.perf_counter()
     try:
         response = await call_next(request)
@@ -60,6 +81,8 @@ async def http_metrics(request: Request, call_next: Callable) -> Response:
                          "status": "500"},
                         help_text="HTTP requests served by the API")
         raise
+    finally:
+        reset_request_context(context_token)
     response.headers.setdefault("X-Request-ID", request_id)
     elapsed = time.perf_counter() - started
     route = route_template(request)

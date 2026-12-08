@@ -10,6 +10,12 @@ x-aab-env: &aab-env
   AAB_TTS_DEVICE: ${AAB_TTS_DEVICE:-cpu}
   # Kokoro ONNX device: auto (CUDA when usable, else CPU), gpu (require CUDA), cpu.
   AAB_KOKORO_DEVICE: ${AAB_KOKORO_DEVICE:-auto}
+  # Low-memory host tuning - off by default, so a normal compose deployment is unchanged.
+  # See deploy/README.md for the Raspberry Pi profile.
+  AAB_WORKER_IDLE_UNLOAD_SECONDS: ${AAB_WORKER_IDLE_UNLOAD_SECONDS:-0}
+  AAB_WORKER_IDLE_EXIT_SECONDS: ${AAB_WORKER_IDLE_EXIT_SECONDS:-0}
+  AAB_MEDIA_BUDGET_GB: ${AAB_MEDIA_BUDGET_GB:-0}
+  AAB_PRUNE_SEGMENTS_AFTER_MASTER: ${AAB_PRUNE_SEGMENTS_AFTER_MASTER:-0}
   # Persist Supertonic 3 model assets (~400 MB) in the shared volume across rebuilds.
   SUPERTONIC_CACHE_DIR: ${SUPERTONIC_CACHE_DIR:-/data/models/supertonic3}
   AAB_ADMIN_TOKEN: ${AAB_ADMIN_TOKEN:-}

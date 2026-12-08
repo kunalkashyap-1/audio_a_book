@@ -16,8 +16,8 @@ from pathlib import Path
 from sqlalchemy import Engine
 
 import aab_db as db
-from aab_core import (AabError, Forbidden, InvalidInput, NotFound, Settings, new_id,
-                      sha256_hex, utcnow)
+from aab_core import (AabError, Forbidden, InvalidInput, NotFound, Settings,
+                      ensure_media_bytes, new_id, sha256_hex, utcnow)
 from aab_ingest import detect_format, extract_metadata
 from services.api.services import quota as quota_service
 
@@ -94,6 +94,7 @@ def create_upload(settings: Settings, engine: Engine, *, filename: str, content:
     """Validate, store the source bytes, create the work/revision and enqueue ingest."""
     if len(content) > MAX_UPLOAD:
         raise InvalidInput("That file is larger than 30 MB.")
+    ensure_media_bytes(settings, incoming=len(content))
     detect_format(filename, content)
     if rights_basis not in RIGHTS_BASIS:
         raise InvalidInput("Choose how you're allowed to share this book.")

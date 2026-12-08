@@ -51,6 +51,33 @@ def count_renders(engine) -> int:
             sa.select(sa.func.count()).select_from(db.audio_renders)).scalar_one())
 
 
+def test_ingest_cleans_scanned_ocr_furniture_before_storing(engine, settings,
+                                                            tmp_path) -> None:
+    """A scanned import stores clean segments, not page headers or scanner watermarks."""
+    watermark = "CC-0. Nanaji Deshmukh Library, BJP, Jammu. Digitized by eGangotri"
+    body = "वह बोला कि यह बात सच है और उसने बहुत देर तक सोचा।"
+    header = "गुनाहों का देवता"
+    paragraphs = [body]
+    for page in range(1, 7):
+        paragraphs.extend([f"{header} : {page}", watermark, body])
+    source = tmp_path / "scanned.txt"
+    source.write_text("अध्याय एक\n\n" + "\n\n".join(paragraphs))
+
+    seeded = seed_book(engine, settings, source, title="Scanned Hindi")
+    drain(engine, settings.worker_id, HANDLERS, settings)
+
+    with engine.connect() as conn:
+        work = db.get_work(conn, seeded["work"]["id"])
+        chapters = db.list_chapters(conn, work["id"])
+        segments = db.chapter_segments(conn, chapters[0]["id"])
+    texts = [segment["text"] for segment in segments]
+    assert work["language"] == "hi"
+    assert not any("eGangotri" in text for text in texts)
+    assert not any(text.startswith(header) for text in texts)
+    assert body in texts
+    assert any(text == "" for text in texts)
+
+
 HINDI = (
     "अध्याय एक\n\n"
     "यह एक लंबा हिन्दी गद्य है जिसमें भगवान श्रीकृष्ण के उपदेशों का वर्णन किया गया है। "

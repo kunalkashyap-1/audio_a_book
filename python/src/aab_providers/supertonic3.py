@@ -207,6 +207,12 @@ class Supertonic3Provider(TTSProvider):
                  self.device, self.requested_device, self.total_steps,
                  self.effective_providers or ["CPUExecutionProvider"])
 
+    # ------------------------------------------------------------------ lifecycle
+    def close(self) -> None:
+        """Drop the engine and cached voice styles so the caller can reclaim memory."""
+        self._styles.clear()
+        self._tts = None
+
     # ------------------------------------------------------------------ device
     def _apply_device_providers(self) -> None:
         """Best-effort re-selection of ONNX Runtime execution providers for inner sessions."""

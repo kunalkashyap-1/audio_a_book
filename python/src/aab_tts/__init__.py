@@ -12,6 +12,8 @@ import json
 import re
 import unicodedata
 
+from aab_core import normalise_speech_text
+
 KEY_VERSION = "rk1"
 POLICY_VERSION = "tts-0.2"
 PAYLOAD_FIELDS = ("v", "text", "phon", "lang", "spk", "voice", "model", "params",
@@ -131,7 +133,7 @@ def speakable(text: str) -> str:
     """The form sent to the model. Hashing this (not the raw text) is what makes
     ``phon_hash`` meaningful: changing "Mr." to "Mister" must not invalidate audio
     that already says the same thing."""
-    out = text
+    out = normalise_speech_text(text)
     def _long(match: re.Match[str]) -> str:
         word = match.group(0)
         replacement = _ABBREV[word.lower()]

@@ -16,7 +16,9 @@ type AuthValue = {
   /** False when this instance has no AAB_JWT_SECRET configured. */
   authEnabled: boolean;
   login: (credentials: Credentials) => Promise<void>;
-  register: (credentials: Credentials) => Promise<void>;
+  register: (credentials: Credentials & { display_name?: string }) => Promise<void>;
+  /** Update the only profile field; the cached user is refreshed on success. */
+  updateProfile: (payload: { display_name: string | null }) => Promise<void>;
   logout: () => Promise<void>;
   /** Mark the introductory guide seen; the server remembers it per account. */
   completeOnboarding: () => Promise<void>;
@@ -65,11 +67,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setUser(pair.user);
   }, []);
 
-  const register = useCallback(async (credentials: Credentials) => {
+  const register = useCallback(async (credentials: Credentials & { display_name?: string }) => {
     const pair = await api.register(credentials);
     setAccessToken(pair.access_token);
     setSessionPossible(true);
     setUser(pair.user);
+  }, []);
+
+  const updateProfile = useCallback(async (payload: { display_name: string | null }) => {
+    setUser(await api.updateProfile(payload));
   }, []);
 
   const logout = useCallback(async () => {
@@ -94,8 +100,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }), []);
 
   const value = useMemo<AuthValue>(
-    () => ({ user, ready, authEnabled, login, register, logout, completeOnboarding }),
-    [user, ready, authEnabled, login, register, logout, completeOnboarding],
+    () => ({ user, ready, authEnabled, login, register, updateProfile, logout,
+             completeOnboarding }),
+    [user, ready, authEnabled, login, register, updateProfile, logout,
+     completeOnboarding],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

@@ -14,8 +14,8 @@ from fastapi import APIRouter, Depends, Request, Response
 from aab_core import Settings
 from services.api.dependencies import get_caller, get_engine, get_settings, require_user
 from services.api.schemas.auth import (AuthStatus, Credentials, MobileTokenPair,
-                                       PasswordChange, RefreshToken, TokenPair,
-                                       UserOut)
+                                       PasswordChange, ProfileUpdate, RefreshToken,
+                                       RegisterRequest, TokenPair, UserOut)
 from services.api.services import auth as auth_service
 
 router = APIRouter(tags=["auth"])
@@ -49,11 +49,12 @@ def status(request: Request, settings: Settings = Depends(get_settings)) -> dict
 
 
 @router.post("/register", status_code=201, response_model=TokenPair)
-def register(response: Response, credentials: Credentials,
+def register(response: Response, credentials: RegisterRequest,
              settings: Settings = Depends(get_settings),
              engine=Depends(get_engine)) -> dict:
     pair = auth_service.register(settings, engine, email=credentials.email,
-                                 password=credentials.password)
+                                 password=credentials.password,
+                                 display_name=credentials.display_name)
     _set_refresh_cookie(response, settings, pair["refresh_token"])
     return pair
 
@@ -97,11 +98,12 @@ def logout(response: Response, request: Request,
 # shared browser jar.
 
 @router.post("/mobile/register", status_code=201, response_model=MobileTokenPair)
-def mobile_register(credentials: Credentials,
+def mobile_register(credentials: RegisterRequest,
                     settings: Settings = Depends(get_settings),
                     engine=Depends(get_engine)) -> dict:
     return auth_service.register(settings, engine, email=credentials.email,
-                                 password=credentials.password)
+                                 password=credentials.password,
+                                 display_name=credentials.display_name)
 
 
 @router.post("/mobile/login", response_model=MobileTokenPair)
@@ -132,6 +134,14 @@ def mobile_logout(payload: RefreshToken,
 def me(request: Request, caller=Depends(require_user),
        engine=Depends(get_engine)) -> dict:
     return auth_service.me(engine, caller.user_id)
+
+
+@router.patch("/me", response_model=UserOut)
+def update_me(payload: ProfileUpdate, caller=Depends(require_user),
+              engine=Depends(get_engine)) -> dict:
+    """Update the account's own profile (only the display name exists)."""
+    return auth_service.update_profile(engine, caller.user_id,
+                                       display_name=payload.display_name)
 
 
 @router.post("/onboarding/complete", response_model=UserOut)

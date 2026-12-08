@@ -48,6 +48,7 @@ export type AdminCharacter = S["AdminCharacter"];
 export type AdminWork = S["AdminWork"];
 export type AdminWorkPage = S["AdminWorkPage"];
 export type AdminOverview = S["AdminOverview"];
+export type SystemStatus = S["SystemStatus"];
 export type AdminSeries = S["AdminSeries"];
 export type AdminSeriesDetail = S["AdminSeriesDetail"];
 export type AdminSeriesPage = S["AdminSeriesPage"];

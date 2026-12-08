@@ -14,13 +14,15 @@ import tempfile
 import unicodedata
 import zipfile
 import zlib
+from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 from xml.etree import ElementTree as ET
 
-from aab_core import InvalidInput, normalise_text
+from aab_core import InvalidInput, normalise_speech_text, normalise_text
 
 if TYPE_CHECKING:
     from aab_llm.characters import LLMCharacter
@@ -92,6 +94,7 @@ _SCRIPT_DEFAULT = {
     "cyrillic": "ru", "arabic": "ar", "devanagari": "hi", "greek": "el",
     "hebrew": "he", "thai": "th", "hangul": "ko", "kana": "ja", "han": "zh",
 }
+_NON_LATIN_LANGS = frozenset().union(*_SCRIPT_LANGS.values())
 
 
 def detect_segment_language(text: str, fallback: str) -> str:
@@ -100,11 +103,18 @@ def detect_segment_language(text: str, fallback: str) -> str:
     Latin-script languages cannot be told apart without a model, so those keep the
     book language. A segment that is overwhelmingly Cyrillic, Arabic, Devanagari, CJK
     and so on is narrated with a voice bank for that script instead of the wrong one.
+
+    The reverse case matters just as much: an English title page, copyright notice or
+    scanner watermark inside a Devanagari book must not be handed to the Hindi
+    phonemizer. When nearly all letters are Latin, ``en`` is the only safe choice.
     """
     fallback = language_code(fallback) or "en"
     letters = sum(1 for char in text if char.isalpha())
     if letters < 20:
         return fallback
+    latin = sum(1 for char in text if char.isascii() and char.isalpha())
+    if fallback in _NON_LATIN_LANGS and latin / letters >= 0.8:
+        return "en"
     counts = {name: len(pattern.findall(text)) for name, pattern in _SCRIPT_PATTERNS.items()}
     script, count = max(counts.items(), key=lambda item: item[1])
     if count == 0 or count / letters < 0.5:
@@ -128,6 +138,147 @@ def detect_document_language(text: str, fallback: str = "en") -> str:
     French needs a statistical model, not a script check.
     """
     return detect_segment_language(text, fallback)
+
+
+# ---------------------------------------------------------------- OCR boilerplate
+
+# Scanned books carry running heads ("TITLE : 42", "42 : TITLE") and scanner watermarks
+# that the OCR splices into body paragraphs. They are learned from the book itself:
+# OCR turns page digits into danda/bars/letters often enough that the page token must be
+# deliberately loose, but a phrase is only removed once it repeats across the book.
+_OCR_PAGE_TOKEN = r"[0-9\u0966-\u096F\[\]!।|Il]{1,4}"
+_OCR_PHRASE = r"[^\s:;]{1,40}(?:\s+[^\s:;]{1,40}){0,5}"
+_HEADER_PATTERNS = (
+    # (pattern, phrase group, page-token group)
+    (re.compile(rf"^\s*({_OCR_PHRASE})\s*[:;]\s*({_OCR_PAGE_TOKEN})(?=\s|$)", re.I), 1, 2),
+    (re.compile(rf"^\s*({_OCR_PAGE_TOKEN})\s*[:;]\s*({_OCR_PHRASE})(?=\s|$)", re.I), 2, 1),
+    (re.compile(rf"(?:^|\s)({_OCR_PHRASE})\s*[:;]\s*({_OCR_PAGE_TOKEN})\s*$", re.I), 1, 2),
+    (re.compile(rf"(?:^|\s)({_OCR_PAGE_TOKEN})\s*[:;]\s*({_OCR_PHRASE})\s*$", re.I), 2, 1),
+)
+_WATERMARK_HINTS = re.compile(
+    r"(?:digitized|scanned|uploaded)\s+by|cc[- ]?0(?:\.|\b)|"
+    r"(?:library|collection).{0,40}(?:digit|scan)|https?://|www\.", re.I)
+
+
+def _page_like(token: str) -> bool:
+    """A page number, including the OCR confusables seen in scanned books."""
+    return bool(re.search(r"[0-9\u0966-\u096F]", token)) or bool(
+        re.search(r"[\[\]!।|]", token))
+
+
+def _header_fragments(text: str) -> list[str]:
+    out: list[str] = []
+    for pattern, phrase_group, token_group in _HEADER_PATTERNS:
+        match = pattern.search(text)
+        if match and _page_like(match.group(token_group)):
+            out.append(match.group(phrase_group))
+    return out
+
+
+def _watermark_like(text: str, allow_latin: bool) -> bool:
+    letters = [char for char in text if char.isalpha()]
+    if not letters or len(text) > 300:
+        return False
+    if _WATERMARK_HINTS.search(text):
+        return True
+    if not allow_latin:
+        # A repeated English line in an English book is a refrain, not scanner
+        # furniture. Only a book written in another script can safely call a Latin
+        # line a watermark without a hint.
+        return False
+    latin = sum(1 for char in letters if char.isascii())
+    return latin / len(letters) >= 0.6
+
+
+def _phrase_pattern(phrase: str) -> re.Pattern[str]:
+    return re.compile(r"\s+".join(re.escape(part) for part in phrase.split()), re.I)
+
+
+def _learn_watermarks(texts: Sequence[str], min_repeats: int,
+                      allow_latin: bool) -> list[str]:
+    counts = Counter(text for text in texts if text)
+    return sorted((text for text, count in counts.items()
+                   if count >= min_repeats and _watermark_like(text, allow_latin)),
+                  key=len, reverse=True)
+
+
+def _learn_running_heads(texts: Sequence[str], min_repeats: int) -> list[str]:
+    counts: Counter[str] = Counter()
+    for text in texts:
+        for phrase in _header_fragments(text):
+            words = phrase.split()
+            # A header can follow body text on the OCR line; count its suffixes too so
+            # the title itself accumulates evidence rather than the sentence before it.
+            for size in range(1, min(len(words), 6) + 1):
+                candidate = " ".join(words[-size:])
+                if not any(char.isalpha() for char in candidate):
+                    continue
+                if size == 1 and len(candidate) < 4:
+                    continue
+                counts[candidate] += 1
+
+    # Keep only the longest recurring form: "गुनाहों का देवता" wins over "का देवता".
+    ordered = sorted((phrase for phrase, count in counts.items()
+                      if count >= min_repeats),
+                     key=lambda phrase: (-len(phrase.split()), -counts[phrase], phrase))
+    kept: list[str] = []
+    for phrase in ordered:
+        size = len(phrase.split())
+        if any(len(other.split()) > size
+               and phrase == " ".join(other.split()[-size:]) for other in kept):
+            continue
+        kept.append(phrase)
+    return kept
+
+
+def _strip_running_head(text: str, phrase: str) -> str:
+    body = _phrase_pattern(phrase).pattern
+    # A quote or dash often lands in front of the OCR'd title ("'गुनाहों का देवता : 69").
+    lead = r"[\"'“”‘’(\[\-–—]*"
+    forward = re.compile(
+        rf"(?:(?<=\s)|^){lead}(?:{body})\s*[:;]\s*{_OCR_PAGE_TOKEN}(?=\s|$)", re.I)
+    reverse = re.compile(
+        rf"(?:(?<=\s)|^){_OCR_PAGE_TOKEN}\s*[:;]\s*(?:{body})(?=\s|$)", re.I)
+    return reverse.sub(" ", forward.sub(" ", text))
+
+
+def clean_ocr_texts(texts: Sequence[str], *, min_repeats: int = 3) -> list[str]:
+    """Strip learned OCR furniture from every segment of one book.
+
+    Watermarks are repeated whole lines (often Latin inside a Devanagari book), while
+    running heads are a recurring phrase next to a page number. Body sentences that
+    merely mention the title are untouched: a phrase is only removed in header shape.
+    Text with no letters or digits after cleaning becomes ``""`` so the TTS can emit
+    silence instead of reading OCR punctuation.
+    """
+    prepared = [normalise_speech_text(text) for text in texts]
+    letters = [char for text in prepared for char in text if char.isalpha()]
+    non_latin = sum(1 for char in letters if not char.isascii())
+    allow_latin = bool(letters) and non_latin / len(letters) >= 0.5
+    watermarks = _learn_watermarks(prepared, min_repeats, allow_latin)
+    watermark_patterns = [_phrase_pattern(item) for item in watermarks]
+    without_watermarks = [
+        re.sub(r"\s+", " ", _strip_all(text, watermark_patterns)).strip()
+        for text in prepared
+    ]
+    heads = _learn_running_heads(without_watermarks, min_repeats)
+
+    cleaned: list[str] = []
+    for text, base in zip(prepared, without_watermarks):
+        value = base
+        for phrase in heads:
+            value = _strip_running_head(value, phrase)
+        value = re.sub(r"\s+", " ", value).strip()
+        if not any(char.isalnum() for char in value):
+            value = ""
+        cleaned.append(value)
+    return cleaned
+
+
+def _strip_all(text: str, patterns: Sequence[re.Pattern[str]]) -> str:
+    for pattern in patterns:
+        text = pattern.sub(" ", text)
+    return text
 
 
 @dataclass(frozen=True)

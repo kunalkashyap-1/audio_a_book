@@ -5,6 +5,7 @@ import { ArrowLeft, CheckCircle2, Loader2, Sparkles, Trash2 } from "lucide-react
 import { useEffect, useState } from "react";
 import type { UserLLMConfigSet, UserLLMStatus } from "@aab/contracts";
 import { api, messageOf } from "@/lib/api";
+import { useAuth } from "@/lib/auth";
 import { timeUntil } from "@/lib/format";
 
 const KINDS = [
@@ -23,6 +24,7 @@ const EMPTY: UserLLMConfigSet = {
 };
 
 export default function SettingsPage() {
+  const { user, updateProfile } = useAuth();
   const [status, setStatus] = useState<UserLLMStatus | null>(null);
   const [form, setForm] = useState<UserLLMConfigSet>(EMPTY);
   const [error, setError] = useState("");
@@ -30,6 +32,15 @@ export default function SettingsPage() {
   const [busy, setBusy] = useState(false);
   const [probing, setProbing] = useState(false);
   const [editing, setEditing] = useState(false);
+  // Profile: the one user-provided field, kept deliberately small.
+  const [name, setName] = useState("");
+  const [nameError, setNameError] = useState("");
+  const [nameNotice, setNameNotice] = useState("");
+  const [savingName, setSavingName] = useState(false);
+
+  useEffect(() => {
+    setName(user?.display_name ?? "");
+  }, [user?.display_name]);
 
   const load = async () => {
     try {
@@ -123,6 +134,21 @@ export default function SettingsPage() {
   const configured = Boolean(status?.configured);
   const showForm = !configured || editing;
 
+  const saveName = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setNameError("");
+    setNameNotice("");
+    setSavingName(true);
+    try {
+      await updateProfile({ display_name: name.trim() || null });
+      setNameNotice("Saved.");
+    } catch (err) {
+      setNameError(messageOf(err));
+    } finally {
+      setSavingName(false);
+    }
+  };
+
   return (
     <main className="mx-auto w-full max-w-2xl px-4 py-10 sm:px-6">
       <Link
@@ -143,6 +169,28 @@ export default function SettingsPage() {
           Choose which AI prepares chapters, voices and narration for the books you add.
         </p>
       </header>
+
+      <section className="panel mt-6 p-5">
+        <h2 className="text-sm font-bold">Profile</h2>
+        <p className="mt-1 text-xs text-mist-400">
+          The name shown on your account. Nothing else about you is stored.
+        </p>
+        <form className="mt-3 flex flex-wrap gap-2" onSubmit={(event) => void saveName(event)}>
+          <input
+            className="field flex-1"
+            maxLength={120}
+            placeholder="Your name"
+            autoComplete="name"
+            value={name}
+            onChange={(event) => setName(event.target.value)}
+          />
+          <button type="submit" className="btn-ghost" disabled={savingName}>
+            {savingName ? "Saving…" : "Save"}
+          </button>
+        </form>
+        {nameError && <p className="mt-2 text-xs text-rose-400">{nameError}</p>}
+        {nameNotice && <p className="mt-2 text-xs text-mint-400">{nameNotice}</p>}
+      </section>
 
       {!status ? (
         <p className="mt-8 text-sm text-mist-400">Loading your settings…</p>

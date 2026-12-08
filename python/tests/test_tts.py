@@ -519,6 +519,61 @@ def test_render_relabels_legacy_segments_from_the_text(engine, settings,
     assert any(row["status"] == "ready" for row in render_sets)
 
 
+def test_render_cleans_ocr_furniture_and_skips_unreadable_segments(
+        engine, settings, tmp_path) -> None:
+    """A legacy scanned book heals its text, language and stale render keys."""
+    from aab_jobs import drain
+    from aab_tts import speakable
+    from services.worker.worker.main import HANDLERS
+    from test_pipeline import HINDI, render_chapter, seed_book
+
+    watermark = "CC-0. Nanaji Deshmukh Library, BJP, Jammu. Digitized by eGangotri"
+
+    def segment(text: str, language: str = "hi") -> dict:
+        return {"kind": "narration", "text": text, "phon": speakable(text),
+                "language": language, "speaker_kind": "unattributed",
+                "emotion": "neutral", "intensity": 1, "pace": "normal",
+                "style": "plain", "source": "rules", "confidence": 1.0,
+                "gap_after_ms": 80}
+
+    source = tmp_path / "hindi.txt"
+    source.write_text(HINDI)
+    seeded = seed_book(engine, settings, source)
+    drain(engine, settings.worker_id, HANDLERS, settings)
+
+    body = "वह बोला कि यह बात सच है गुनाहों का देवता : ।!"
+    latin = "Thirty-third Edition : 1999 Price : Rs. 100.00"
+    with engine.begin() as conn:
+        chapter = db.list_chapters(conn, seeded["work"]["id"])[0]
+        old_ids = sa.select(db.narration_segments.c.id).where(
+            db.narration_segments.c.chapter_id == chapter["id"])
+        conn.execute(sa.delete(db.performance_directives).where(
+            db.performance_directives.c.segment_id.in_(old_ids)))
+        conn.execute(sa.delete(db.narration_segments).where(
+            db.narration_segments.c.chapter_id == chapter["id"]))
+        db.insert_segments(conn, seeded["revision"]["id"], chapter["id"], [
+            segment(watermark), segment(watermark), segment(watermark),
+            segment("गुनाहों का देवता : 9"),
+            segment("]0 : गुनाहों का देवता"),
+            segment("76 : गुनाहों का देवता"),
+            segment(body), segment(latin), segment("|”"),
+        ])
+
+    render_chapter(engine, settings, chapter)
+    drain(engine, settings.worker_id, HANDLERS, settings)
+
+    with engine.connect() as conn:
+        segments = db.chapter_segments(conn, chapter["id"])
+        render_set = conn.execute(sa.select(db.render_sets)).mappings().one()
+
+    assert [segment["text"] for segment in segments] == [
+        "", "", "", "", "", "", "वह बोला कि यह बात सच है", latin, ""]
+    assert segments[7]["language"] == "en"
+    # Everything was rendered: unreadable rows are silence, not a provider call.
+    assert render_set["status"] == "ready"
+    assert render_set["progress"] == render_set["total"] == len(segments)
+
+
 def test_worker_marks_qc_status(settings, engine) -> None:
     from aab_jobs import drain
     from services.worker.worker.main import HANDLERS
@@ -662,3 +717,85 @@ def test_cloning_off_by_default(settings, engine) -> None:
     assert r.status_code == 202
     drain(engine, settings.worker_id, HANDLERS, settings)
     assert client.get(f"/api/v1/chapters/{chapters[1]['id']}/audio").json()["complete"]
+
+
+def test_release_providers_unloads_cached_tts_models(settings) -> None:
+    """Idle roll-down must free the model and transparently rebuild it on demand."""
+    from services.worker.worker.jobs import common
+
+    common._cache.clear()
+    first = common.get_provider(settings)
+    assert common.providers_loaded() == 1
+    assert common.release_providers() == 1
+    assert common.providers_loaded() == 0
+    # The next TTS job gets a fresh provider instead of a closed one.
+    second = common.get_provider(settings)
+    assert second is not first
+    common.release_providers()
+
+
+def test_idle_roll_down_releases_once_per_idle_period(settings, monkeypatch) -> None:
+    """The 5-minute timer must unload once per idle period, not after every request."""
+    import time
+    from dataclasses import replace
+
+    from services.worker.worker import main as worker_main
+
+    calls: list[int] = []
+    monkeypatch.setattr(worker_main, "release_providers",
+                        lambda: calls.append(1) or 1)
+    monkeypatch.setattr(worker_main, "_tts_released", False)
+    monkeypatch.setattr(worker_main, "_tts_idle_since", time.monotonic() - 1000)
+    tuned = replace(settings, worker_idle_unload_seconds=300)
+
+    assert worker_main._roll_down(tuned, allow_exit=True) is False
+    assert calls == [1]
+    # Still idle, but already released: no repeated unload churn.
+    assert worker_main._roll_down(tuned, allow_exit=True) is False
+    assert calls == [1]
+
+    exiting = replace(settings, worker_idle_exit_seconds=1)
+    assert worker_main._roll_down(exiting, allow_exit=True) is True
+    # Never exits while jobs ran: only an empty queue may trigger the restart.
+    assert worker_main._roll_down(exiting, allow_exit=False) is False
+
+    # Any TTS activity restarts the idle window.
+    worker_main._mark_tts_activity()
+    assert worker_main._roll_down(tuned, allow_exit=True) is False
+
+
+def test_render_prunes_segment_audio_after_master(engine, settings, tmp_path) -> None:
+    """Pruned segments keep the master and manifest; rows and files go together."""
+    import json
+    from dataclasses import replace
+
+    from aab_jobs import drain
+    from services.worker.worker.main import HANDLERS
+    from test_pipeline import HINDI, render_chapter, seed_book
+
+    tuned = replace(settings, prune_segments_after_master=True)
+    source = tmp_path / "hindi.txt"
+    source.write_text(HINDI)
+    seeded = seed_book(engine, tuned, source)
+    drain(engine, tuned.worker_id, HANDLERS, tuned)
+    with engine.connect() as conn:
+        chapter = db.list_chapters(conn, seeded["work"]["id"])[0]
+    render_chapter(engine, tuned, chapter)
+    drain(engine, tuned.worker_id, HANDLERS, tuned)
+
+    with engine.connect() as conn:
+        assert int(conn.execute(
+            sa.select(sa.func.count()).select_from(db.audio_renders)).scalar_one()) == 0
+        assert int(conn.execute(
+            sa.select(sa.func.count()).select_from(db.assets)
+            .where(db.assets.c.kind == "audio_segment")).scalar_one()) == 0
+        render_set = conn.execute(sa.select(db.render_sets)).mappings().one()
+
+    assert render_set["status"] == "ready"
+    manifest = json.loads(
+        (tuned.media_dir / render_set["manifest_path"]).read_text())
+    assert manifest["master_url"]
+    master = tuned.media_dir / manifest["master_url"].removeprefix("/media/")
+    assert master.exists()
+    # Segment WAVs are gone; the chapter master is the listening unit.
+    assert not list((tuned.media_dir / "segments").rglob("*.wav"))

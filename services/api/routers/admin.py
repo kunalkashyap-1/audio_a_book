@@ -33,6 +33,7 @@ from services.api.schemas.admin import (AdminAction, AdminAuditPage, AdminBudget
                                         LLMSharedAccessInfo, LLMSharedAccessSet,
                                         ProviderInfo, SharedModelQuotaInfo,
                                         SharedModelQuotaPage, SharedModelQuotaSet,
+                                        SystemStatus,
                                         WorkUpdate,
                                         TTSConfigPage, TTSProviderCreate, TTSProviderInfo,
                                         TTSProviderUpdate, TTSRouteInfo, TTSRouteSet,
@@ -51,6 +52,15 @@ def overview(
     provider=Depends(get_provider),
 ) -> dict:
     return admin_service.overview(engine, settings, provider)
+
+
+@router.get("/system", response_model=SystemStatus)
+def system_status(
+    engine: Engine = Depends(get_engine),
+    settings=Depends(get_settings),
+) -> dict:
+    """Host resources, storage budget, services and worker/model state."""
+    return admin_service.system_status(engine, settings)
 
 
 # ---------------------------------------------------------------- jobs

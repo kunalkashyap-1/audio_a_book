@@ -11,10 +11,11 @@ import sqlalchemy as sa
 
 import aab_db as db
 import aab_jobs
-from aab_core import AabError, Paused, sha256_hex
+from aab_core import AabError, Paused, ensure_media_bytes, sha256_hex
 from aab_core.minhash import minhash_signature
-from aab_ingest import (COVER_EXT, Chapter, ParsedBook, detect_document_language,
-                        detect_segment_language, language_code, parse)
+from aab_ingest import (COVER_EXT, Chapter, ParsedBook, clean_ocr_texts,
+                        detect_document_language, detect_segment_language,
+                        language_code, parse)
 from aab_llm import registry as llm_registry
 from aab_llm import websearch
 from aab_llm.client import ChatClient
@@ -105,6 +106,7 @@ class _GuardedOcr:
 
 def handle(engine: sa.Engine, job: dict, settings) -> None:
     killswitch.ensure_allowed(engine)
+    ensure_media_bytes(settings)
     revision_id = job["target_id"]
     with engine.connect() as conn:
         revision = db.get_revision(conn, revision_id)
@@ -427,8 +429,10 @@ def _ingest_parsed(engine: sa.Engine, settings, work: dict, revision_id: str,
             killswitch.ensure_allowed(engine)
             _store_chapter(engine, work, revision_id, chapter_row, source_chapter.text,
                            blocks, units, state, provider, settings, clients)
+        cleaned_text = _heal_revision_text(engine, revision_id, work)
         with engine.begin() as conn:
-            db.set_revision_minhash(conn, revision_id, minhash_signature(full_text))
+            db.set_revision_minhash(conn, revision_id,
+                                    minhash_signature(cleaned_text or full_text))
             db.record_duplicate_candidates(conn, revision_id)
             db.set_revision_status(conn, revision_id, "ready")
             db.set_work_status(conn, work["id"], "ready")
@@ -495,11 +499,13 @@ def _ingest_streamed(engine: sa.Engine, job: dict, settings, work: dict,
                      chapter.ordinal + 1, len(titles), chapter.title, len(text.split()))
 
         full_text = "\n\n".join(full_parts)
+        cleaned_text = _heal_revision_text(engine, revision_id, work)
+        final_text = cleaned_text or full_text
         with engine.begin() as conn:
             db.set_revision_status(conn, revision_id, "ready",
-                                   word_count=len(full_text.split()),
-                                   text_sha256=sha256_hex(full_text))
-            db.set_revision_minhash(conn, revision_id, minhash_signature(full_text))
+                                   word_count=len(final_text.split()),
+                                   text_sha256=sha256_hex(final_text))
+            db.set_revision_minhash(conn, revision_id, minhash_signature(final_text))
             db.record_duplicate_candidates(conn, revision_id)
             db.set_work_status(conn, work["id"], "ready")
     except Paused:
@@ -660,3 +666,40 @@ def _segments(units: list[Unit], name_to_id: dict[str, str], max_chars: int,
                 "attribution_source": "none" if unattributed else "heuristic",
             })
     return out
+
+
+def _heal_revision_text(engine: sa.Engine, revision_id: str, work: dict) -> str:
+    """Strip learned OCR furniture and re-detect language after segments are stored.
+
+    Cleaning needs the whole book to separate a running head from a real sentence, so
+    it runs once per revision instead of per chapter. Updated hashes keep the stored
+    segment metadata aligned with the text the TTS will actually read.
+    """
+    with engine.connect() as conn:
+        rows = conn.execute(
+            sa.select(db.narration_segments.c.id, db.narration_segments.c.text,
+                      db.narration_segments.c.language)
+            .select_from(db.narration_segments.join(
+                db.chapters, db.chapters.c.id == db.narration_segments.c.chapter_id))
+            .where(db.narration_segments.c.revision_id == revision_id)
+            .order_by(db.chapters.c.ordinal, db.narration_segments.c.ordinal)
+        ).mappings().all()
+    cleaned = clean_ocr_texts([row["text"] for row in rows])
+    chapter_language = detect_document_language("\n".join(cleaned), work["language"])
+    changes = []
+    for row, text in zip(rows, cleaned):
+        language = detect_segment_language(text, chapter_language)
+        if text == row["text"] and language == row["language"]:
+            continue
+        changes.append((row["id"], text, sha256_hex(text),
+                        sha256_hex(speakable(text)), len(text), language))
+    if changes:
+        with engine.begin() as conn:
+            for segment_id, text, text_hash, phon_hash, char_count, language in changes:
+                conn.execute(sa.update(db.narration_segments)
+                             .where(db.narration_segments.c.id == segment_id)
+                             .values(text=text, text_hash=text_hash,
+                                     phon_hash=phon_hash, char_count=char_count,
+                                     language=language))
+        log.info("text %s: %d segment(s) cleaned/relabelled", revision_id, len(changes))
+    return "\n".join(cleaned)

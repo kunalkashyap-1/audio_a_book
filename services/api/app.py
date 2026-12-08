@@ -6,21 +6,75 @@ reads ambient configuration outside ``Settings.load()``.
 
 from __future__ import annotations
 
+import gc
+import logging
+import os
+import threading
+import time
 from pathlib import Path
 
 from fastapi import FastAPI
 
 import aab_db as db
 from aab_core import Settings
-from aab_providers import build_provider
 from services.api.errors import install_error_handlers
 from services.api.middleware import install_middlewares
 from services.api.routers import (admin, auth, books, catalogue, chapters, events,
                                   jobs, library, me, media, meta, web)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+log = logging.getLogger("aab.api")
 
 API_PREFIXES = ("/api/v1", "/api")   # v1 is canonical; /api stays as a stable alias.
+
+IDLE_REAP_INTERVAL_SECONDS = 15.0
+
+
+def _release_idle_provider(app: FastAPI) -> bool:
+    """Close the TTS engine after an idle period so a 4 GB host gets the memory back.
+
+    Same window as the worker (``AAB_WORKER_IDLE_UNLOAD_SECONDS``, 0 disables it).
+    Measured on a Pi, closing the ONNX sessions does not return their arena to the OS,
+    so the reaper exits the process afterwards: systemd restarts a cold API, and the
+    provider is rebuilt lazily by the next request that needs speech.
+    """
+    provider = getattr(app.state, "provider", None)
+    if provider is None:
+        return False
+    try:
+        provider.close()
+    except Exception:  # pragma: no cover - a broken close must not kill the reaper
+        pass
+    finally:
+        app.state.provider = None
+        app.state.tts_key = None
+    gc.collect()
+    return True
+
+
+def _start_idle_reaper(app: FastAPI) -> None:
+    settings: Settings = app.state.settings
+    if settings.worker_idle_unload_seconds <= 0:
+        return
+
+    def loop() -> None:
+        while True:
+            time.sleep(IDLE_REAP_INTERVAL_SECONDS)
+            idle_for = time.monotonic() - getattr(app.state, "last_activity",
+                                                  time.monotonic())
+            if idle_for < app.state.settings.worker_idle_unload_seconds:
+                continue
+            released = _release_idle_provider(app)
+            if not released:
+                continue
+            log.info("idle %.0fs: released the TTS engine; exiting for a cold restart",
+                     idle_for)
+            # Only a fresh process is guaranteed to give ONNX arena memory back to
+            # the OS. systemd's Restart=always brings the API back cold in ~1 s.
+            os._exit(0)
+
+    app.state.last_activity = time.monotonic()
+    threading.Thread(target=loop, name="api-idle-reaper", daemon=True).start()
 
 
 def create_app(settings: Settings | None = None, *, preflight: bool = False) -> FastAPI:
@@ -32,7 +86,6 @@ def create_app(settings: Settings | None = None, *, preflight: bool = False) -> 
         from aab_ops import run as run_preflight
 
         run_preflight(settings, role="api", engine=engine)
-    provider = build_provider(settings)
 
     app = FastAPI(
         title="Open Audio Book",
@@ -41,8 +94,13 @@ def create_app(settings: Settings | None = None, *, preflight: bool = False) -> 
     )
     app.state.settings = settings
     app.state.engine = engine
-    app.state.provider = provider
+    # The TTS engine is heavy (hundreds of MB) and only needed when a request needs
+    # speech. Build it lazily so a cold restart after the idle reaper stays cheap and
+    # the idle footprint is just the API process.
+    app.state.provider = None
+    app.state.tts_key = None
     app.state.web_index = REPO_ROOT / "apps" / "web" / "index.html"
+    _start_idle_reaper(app)
 
     install_error_handlers(app)
 

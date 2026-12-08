@@ -207,7 +207,9 @@ export async function loginMobile(credentials: Credentials): Promise<MobileToken
   return pair;
 }
 
-export async function registerMobile(credentials: Credentials): Promise<MobileTokenPair> {
+export async function registerMobile(
+  credentials: Credentials & { display_name?: string },
+): Promise<MobileTokenPair> {
   const pair = await request<MobileTokenPair>("/api/v1/auth/mobile/register", {
     method: "POST",
     ...jsonBody(credentials),

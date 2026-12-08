@@ -47,9 +47,10 @@ def cover(url: str, settings: Settings = Depends(get_settings)) -> FileResponse:
              status_code=202)
 def import_public(payload: CatalogueImportRequest,
                   caller: Caller = Depends(require_writer),
-                  engine: Engine = Depends(get_engine)) -> dict:
+                  engine: Engine = Depends(get_engine),
+                  settings: Settings = Depends(get_settings)) -> dict:
     """Import a public-domain edition from an internet catalogue source."""
     return catalogue_service.import_public(
         engine, caller, adapter_id=payload.adapter_id,
         identifier=payload.identifier, title=payload.title,
-        author=payload.author, language=payload.language)
+        author=payload.author, language=payload.language, settings=settings)
