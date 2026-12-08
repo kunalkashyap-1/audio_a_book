@@ -240,7 +240,8 @@ def test_admin_job_missing_is_404(settings) -> None:
 def test_admin_catalogue_lists_connectors(settings) -> None:
     client = make_client(settings)
     body = client.get("/api/v1/admin/catalogue").json()
-    assert {c["adapter_id"] for c in body["connectors"]} == {"gutendex", "standardebooks"}
+    assert {c["adapter_id"] for c in body["connectors"]} == {
+        "gutendex", "standardebooks", "openlibrary", "internetarchive"}
     assert all(c["enabled"] is True for c in body["connectors"])
     assert all(c["health_status"] is None for c in body["connectors"])
 

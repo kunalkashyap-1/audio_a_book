@@ -27,7 +27,7 @@ def _upload(settings, engine, **overrides):
 
 
 def test_rights_basis_is_validated(settings, engine) -> None:
-    with pytest.raises(InvalidInput, match="rights_basis"):
+    with pytest.raises(InvalidInput, match="share this book"):
         _upload(settings, engine, rights_basis="made_up_basis")
 
 
@@ -41,7 +41,7 @@ def test_bcp47_language_is_normalised_to_the_voice_bank_base(settings, engine) -
     assert books_service.normalize_language("zh_Hans") == "zh"
     assert books_service.normalize_language("EN") == "en"
     assert books_service.normalize_language(None) == "en"
-    with pytest.raises(InvalidInput, match="BCP-47"):
+    with pytest.raises(InvalidInput, match="language such as"):
         books_service.normalize_language("english")
     result = _upload(settings, engine, language="pt-BR")
     with engine.connect() as conn:

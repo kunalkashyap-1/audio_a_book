@@ -30,7 +30,10 @@ from services.api.schemas.admin import (AdminAction, AdminAuditPage, AdminBudget
                                         LLMConfigPage, LLMModelsPage, LLMProbeResult,
                                         LLMProviderCreate, LLMProviderInfo,
                                         LLMProviderUpdate, LLMRouteInfo, LLMRouteSet,
-                                        ProviderInfo, WorkUpdate,
+                                        LLMSharedAccessInfo, LLMSharedAccessSet,
+                                        ProviderInfo, SharedModelQuotaInfo,
+                                        SharedModelQuotaPage, SharedModelQuotaSet,
+                                        WorkUpdate,
                                         TTSConfigPage, TTSProviderCreate, TTSProviderInfo,
                                         TTSProviderUpdate, TTSRouteInfo, TTSRouteSet,
                                         VoiceRecastPayload, VoiceRecastResult)
@@ -459,3 +462,34 @@ def probe_llm_route(task: str,
                     engine: Engine = Depends(get_engine),
                     settings=Depends(get_settings)) -> dict:
     return admin_service.probe_llm_route(engine, settings, task)
+
+
+@router.put("/llm/shared-access", response_model=LLMSharedAccessInfo)
+def set_llm_shared_access(payload: LLMSharedAccessSet,
+                          caller: Caller = Depends(require_admin),
+                          engine: Engine = Depends(get_engine),
+                          settings=Depends(get_settings)) -> dict:
+    return admin_service.set_llm_shared_access(
+        engine, caller, settings, enabled=payload.enabled, reason=payload.reason)
+
+
+@router.get("/quota", response_model=SharedModelQuotaPage)
+def shared_model_quota(engine: Engine = Depends(get_engine)) -> dict:
+    return admin_service.shared_model_quota(engine)
+
+
+@router.put("/quota", response_model=SharedModelQuotaInfo)
+def set_shared_model_quota(payload: SharedModelQuotaSet,
+                          caller: Caller = Depends(require_admin),
+                          engine: Engine = Depends(get_engine)) -> dict:
+    return admin_service.set_shared_model_quota(
+        engine, caller, books_per_week=payload.books_per_week,
+        chapters_per_day=payload.chapters_per_day, reason=payload.reason)
+
+
+@router.post("/llm/users/{user_id}/probe", response_model=LLMProbeResult)
+def probe_user_llm_config(user_id: str,
+                          caller: Caller = Depends(require_admin),
+                          engine: Engine = Depends(get_engine),
+                          settings=Depends(get_settings)) -> dict:
+    return admin_service.probe_user_llm_config(engine, caller, settings, user_id)

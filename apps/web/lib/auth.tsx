@@ -7,7 +7,7 @@
  */
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import type { Credentials, UserOut } from "@aab/contracts";
-import { ApiError, api, onAuthExpired, refreshOnce, setAccessToken } from "./api";
+import { ApiError, api, onAuthExpired, refreshOnce, setAccessToken, setSessionPossible } from "./api";
 
 type AuthValue = {
   user: UserOut | null;
@@ -18,6 +18,8 @@ type AuthValue = {
   login: (credentials: Credentials) => Promise<void>;
   register: (credentials: Credentials) => Promise<void>;
   logout: () => Promise<void>;
+  /** Mark the introductory guide seen; the server remembers it per account. */
+  completeOnboarding: () => Promise<void>;
 };
 
 const AuthContext = createContext<AuthValue | null>(null);
@@ -31,6 +33,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     let cancelled = false;
     void (async () => {
       try {
+        // One cheap 200 tells us whether a refresh is even worth attempting: the
+        // refresh cookie is HttpOnly, so an anonymous visit must not guess.
+        const status = await api.authStatus();
+        if (cancelled) return;
+        setAuthEnabled(status.accounts_enabled);
+        if (!status.accounts_enabled || !status.signed_in) return;
+        setSessionPossible(true);
         const pair = await refreshOnce();
         if (cancelled) return;
         setAccessToken(pair.access_token);
@@ -52,12 +61,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const login = useCallback(async (credentials: Credentials) => {
     const pair = await api.login(credentials);
     setAccessToken(pair.access_token);
+    setSessionPossible(true);
     setUser(pair.user);
   }, []);
 
   const register = useCallback(async (credentials: Credentials) => {
     const pair = await api.register(credentials);
     setAccessToken(pair.access_token);
+    setSessionPossible(true);
     setUser(pair.user);
   }, []);
 
@@ -66,8 +77,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       await api.logout();
     } finally {
       setAccessToken(null);
+      setSessionPossible(false);
       setUser(null);
     }
+  }, []);
+
+  const completeOnboarding = useCallback(async () => {
+    const updated = await api.completeOnboarding();
+    setUser(updated);
   }, []);
 
   // A token that expires (and cannot be refreshed) signs the user out.
@@ -77,8 +94,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }), []);
 
   const value = useMemo<AuthValue>(
-    () => ({ user, ready, authEnabled, login, register, logout }),
-    [user, ready, authEnabled, login, register, logout],
+    () => ({ user, ready, authEnabled, login, register, logout, completeOnboarding }),
+    [user, ready, authEnabled, login, register, logout, completeOnboarding],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

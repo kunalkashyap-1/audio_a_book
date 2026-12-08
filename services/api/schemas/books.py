@@ -20,6 +20,8 @@ class BookSummary(BaseModel):
     series_title: str | None = None
     series_position: int | None = None
     created_at: datetime
+    # True when this work is the caller's own upload or import.
+    mine: bool = False
 
 
 class BookPage(BaseModel):
@@ -66,6 +68,8 @@ class ChapterState(BaseModel):
     narration_confidence: float | None = None
     narration_override_character_id: str | None = None
     narration_override_character: str | None = None
+    # "user" when this account's own choice wins, "global" for the operator default.
+    narration_override_source: str | None = None
 
 
 class CastMember(BaseModel):
@@ -87,12 +91,29 @@ class BookDetail(BaseModel):
     # True when any voice came from the deterministic fallback rather than a verified
     # LLM decision. The web UI uses this to tell the operator to re-upload.
     needs_attention: bool = False
+    # The speech engine the cast was voiced for vs the one active now. A mismatch means
+    # the audio must be prepared again with the current engine.
+    voice_model_family: str | None = None
+    active_model_family: str | None = None
+    engine_mismatch: bool = False
+    # True when the caller owns this work; the per-account narration picker needs it.
+    owned_by_me: bool = False
 
 
 class UploadResult(BaseModel):
     book_id: str
     revision_id: str
     job_id: str
+
+
+class BookMetadataPreview(BaseModel):
+    """What the upload form shows before the user confirms an upload."""
+
+    title: str | None = None
+    author: str | None = None
+    description: str | None = None
+    language: str | None = None
+    cover_data_url: str | None = None
 
 
 class UploadPresign(BaseModel):

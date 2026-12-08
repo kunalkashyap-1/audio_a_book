@@ -30,6 +30,8 @@ const nextConfig: NextConfig = {
       "default-src 'self'",
       scriptSrc,
       "style-src 'self' 'unsafe-inline'",
+      // Catalogue covers are proxied and cached by the API, so no third-party host
+      // is ever contacted by the browser.
       "img-src 'self' data:",
       "media-src 'self' blob:",
       "font-src 'self'",

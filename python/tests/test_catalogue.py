@@ -43,7 +43,7 @@ def _gutendex_payload() -> dict:
 
 def test_gutendex_search_mapping(monkeypatch) -> None:
     monkeypatch.setattr(aab_catalogue.gutendex, "fetch_json",
-                        lambda url: _gutendex_payload())
+                        lambda url, timeout=20.0: _gutendex_payload())
     results = ADAPTERS["gutendex"].search("tale")
     assert results == [SearchResult(source="gutendex", identifier="123", title="A Tale",
                                     author="A. Author", language="en",
@@ -134,6 +134,22 @@ def test_record_duplicate_candidates(engine, settings, sample_path) -> None:
 
 # ---------------------------------------------------------------- worker handler
 
+def test_catalogue_card_language_beats_a_wrong_edition_default() -> None:
+    from services.worker.worker.jobs import catalogue as catalogue_job
+
+    record = EditionRecord(
+        identifier="scanned", title="Srimad Bhagavat", author=None,
+        # Scanned archive.org items often omit a language; the adapter's fallback "en"
+        # must not overwrite the Hindi card the user actually clicked.
+        language="en", rights_basis="public_domain_us",
+        source_url="https://archive.org/download/scanned/book_djvu.txt",
+    )
+    title, author, language = catalogue_job._metadata(record, {"language": "hi"})
+    assert (title, author, language) == ("Srimad Bhagavat", None, "hi")
+    # Without a card language the edition metadata is the fallback.
+    assert catalogue_job._metadata(record, {})[2] == "en"
+
+
 def test_catalogue_import_worker_handler(engine, settings, monkeypatch,
                                           sample_path) -> None:
     from services.worker.worker.jobs import catalogue as catalogue_job
@@ -183,8 +199,12 @@ def test_catalogue_import_worker_handler(engine, settings, monkeypatch,
 def test_catalogue_search_endpoint_shape(settings, monkeypatch) -> None:
     from fastapi.testclient import TestClient
     from services.api.app import create_app
-    monkeypatch.setattr(aab_catalogue.gutendex, "fetch_json", lambda url: {"results": []})
+    monkeypatch.setattr(aab_catalogue.gutendex, "fetch_json", lambda url, timeout=20.0: {"results": []})
     monkeypatch.setattr(aab_catalogue.stddev, "fetch_xml", lambda url: "<feed/>")
+    monkeypatch.setattr(aab_catalogue.openlibrary, "fetch_json",
+                        lambda url, timeout=20.0: {"docs": []})
+    monkeypatch.setattr(aab_catalogue.internetarchive, "fetch_json",
+                        lambda url, timeout=20.0: {"response": {"docs": []}})
     client = TestClient(create_app(settings))
     r = client.get("/api/v1/catalogue/search", params={"q": "nobody"})
     assert r.status_code == 200

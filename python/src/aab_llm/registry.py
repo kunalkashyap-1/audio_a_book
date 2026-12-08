@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import logging
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 
 import sqlalchemy as sa
@@ -29,6 +31,20 @@ log = logging.getLogger("aab.llm.registry")
 # Availability probes are cheap but not free; a job resolves each task at most once.
 _PROBE_TTL = 30.0
 _PROBE_CACHE: dict[tuple[str, str], tuple[float, bool, str]] = {}
+
+# The worker sets this once per job. It keeps per-user routing out of every function
+# signature while still making the resolution explicit at the job boundary.
+_REQUEST_USER: ContextVar[str | None] = ContextVar("aab_llm_request_user", default=None)
+_UNSET = object()
+
+
+@contextmanager
+def request_user(user_id: str | None):
+    token = _REQUEST_USER.set(user_id)
+    try:
+        yield
+    finally:
+        _REQUEST_USER.reset(token)
 
 
 @dataclass
@@ -127,8 +143,44 @@ def build_provider(row: dict, settings: Settings, model: str) -> LLMProvider | N
     return None
 
 
-def load(engine: sa.Engine, settings: Settings, guard=None) -> LLMConfig:
-    """Read the route table, seeding the built-in local provider on first use."""
+def _user_provider(conn, user_id: str) -> tuple[dict | None, str]:
+    """The caller's private provider row plus its configuration stamp.
+
+    The private row is intentionally flattened into the same shape as an admin provider
+    so ``LLMConfig.chain`` and every client builder work unchanged.
+    """
+    row = db.get_user_llm_config(conn, user_id)
+    if not row or not row.get("enabled"):
+        return None, ""
+    provider = {
+        "id": f"user:{user_id}",
+        "name": f"private:{user_id}",
+        "kind": row["kind"],
+        "base_url": row["base_url"],
+        "default_model": row["model"],
+        "api_key_enc": row.get("api_key_enc"),
+        "capabilities": row.get("capabilities") or {},
+        "timeout_s": row.get("timeout_s") or 90,
+        "max_tokens": row.get("max_tokens") or 1200,
+        "context_window": row.get("context_window"),
+        "enabled": bool(row.get("enabled", True)),
+        "updated_at": row.get("updated_at"),
+    }
+    return provider, str(row.get("updated_at") or "")
+
+
+def load(engine: sa.Engine, settings: Settings, guard=None,
+         user_id: str | None = _UNSET) -> LLMConfig:
+    """Read the route table and merge in a caller's private provider, if any.
+
+    Resolution rules:
+    - a user's own provider serves every task for that user's jobs;
+    - otherwise the shared admin configuration is used while sharing is enabled;
+    - admins and operator jobs always use the shared configuration;
+    - sharing disabled with no private provider leaves the user with no LLM route.
+    """
+    if user_id is _UNSET:
+        user_id = _REQUEST_USER.get()
     with engine.connect() as conn:
         exists = db.llm_providers_exist(conn)
     if not exists:
@@ -142,6 +194,34 @@ def load(engine: sa.Engine, settings: Settings, guard=None) -> LLMConfig:
         providers = {row["id"]: row for row in db.list_llm_providers(conn)}
         routes = db.list_llm_routes(conn)
         stamp = db.llm_config_stamp(conn)
+        shared = db.llm_shared_access(conn)
+        private = None
+        private_stamp = ""
+        is_admin = False
+        if user_id:
+            try:
+                user = db.get_user(conn, user_id)
+                is_admin = user.get("role") == "admin"
+            except Exception:
+                user = None
+            if user and not is_admin:
+                private, private_stamp = _user_provider(conn, user_id)
+    if private is not None:
+        providers[private["id"]] = private
+        now = private.get("updated_at") or ""
+        routes = {
+            task: {
+                "task": task, "provider_id": private["id"], "model": None,
+                "fallback_provider_id": None, "updated_at": now,
+            }
+            for task in db.LLM_TASKS
+        }
+        stamp = f"{stamp}|private:{user_id}:{private_stamp}"
+    elif user_id and not is_admin and not shared:
+        # The administrator has opted out of shared access and this account has not
+        # supplied a provider. No task may fall back to the admin's route.
+        routes = {}
+        stamp = f"{stamp}|shared:off:{user_id}"
     return LLMConfig(settings=settings, providers=providers, routes=routes, stamp=stamp,
                      guard=guard)
 

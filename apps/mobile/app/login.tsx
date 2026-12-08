@@ -44,7 +44,7 @@ export default function LoginScreen() {
       else router.replace("/");
     } catch (err) {
       if (err instanceof ApiError && err.code === "auth_disabled") {
-        setError("Accounts are disabled on this server.");
+        setError("Accounts are disabled for this library.");
       } else {
         setError(messageOf(err));
       }
@@ -75,13 +75,13 @@ export default function LoginScreen() {
           <Text style={styles.subtitle}>
             {mode === "login"
               ? "Sign in to sync your shelf, bookmarks and listening place."
-              : "The first account on a server becomes its administrator."}
+              : "Create an account to keep your shelf, bookmarks and listening place together."}
           </Text>
 
           {!authEnabled ? (
             <View style={styles.notice}>
               <Text style={styles.noticeText}>
-                This server has accounts disabled. You can keep listening as a guest.
+                This library has accounts turned off. You can keep listening as a guest.
               </Text>
             </View>
           ) : null}

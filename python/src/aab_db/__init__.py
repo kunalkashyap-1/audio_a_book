@@ -9,6 +9,7 @@ import json
 import logging
 import re
 from collections.abc import Mapping
+from datetime import timedelta
 from typing import Any, Sequence
 
 import sqlalchemy as sa
@@ -27,7 +28,7 @@ from .models import (
     performance_directives,
     playback_progress, render_claims, render_sets, revisions, scenes, series,
     series_characters, sessions, spend_records, tts_providers, tts_routes, uploads,
-    users, voice_profiles, works,
+    user_llm_config, user_narration_overrides, users, voice_profiles, works,
 )
 
 __all__ = ["make_engine", "init_db", "metadata"]
@@ -900,6 +901,67 @@ def clear_narration_override(conn, work_id: str, chapter_ordinal: int) -> None:
         narration_overrides.c.chapter_ordinal == chapter_ordinal))
 
 
+def get_user_narration_override(conn, user_id: str, work_id: str,
+                                chapter_ordinal: int) -> dict | None:
+    row = conn.execute(select(user_narration_overrides).where(
+        user_narration_overrides.c.user_id == user_id,
+        user_narration_overrides.c.work_id == work_id,
+        user_narration_overrides.c.chapter_ordinal == chapter_ordinal,
+    )).mappings().first()
+    return dict(row) if row else None
+
+
+def list_user_narration_overrides(conn, user_id: str, work_id: str) -> dict[int, dict]:
+    rows = conn.execute(select(user_narration_overrides).where(
+        user_narration_overrides.c.user_id == user_id,
+        user_narration_overrides.c.work_id == work_id,
+    )).mappings().all()
+    return {int(row["chapter_ordinal"]): dict(row) for row in rows}
+
+
+def set_user_narration_override(conn, user_id: str, work_id: str,
+                                chapter_ordinal: int, character_id: str) -> None:
+    conn.execute(delete(user_narration_overrides).where(
+        user_narration_overrides.c.user_id == user_id,
+        user_narration_overrides.c.work_id == work_id,
+        user_narration_overrides.c.chapter_ordinal == chapter_ordinal))
+    conn.execute(insert(user_narration_overrides).values(
+        user_id=user_id, work_id=work_id, chapter_ordinal=chapter_ordinal,
+        character_id=character_id, updated_at=utcnow()))
+
+
+def clear_user_narration_override(conn, user_id: str, work_id: str,
+                                  chapter_ordinal: int) -> None:
+    conn.execute(delete(user_narration_overrides).where(
+        user_narration_overrides.c.user_id == user_id,
+        user_narration_overrides.c.work_id == work_id,
+        user_narration_overrides.c.chapter_ordinal == chapter_ordinal))
+
+
+def get_chapter_by_ordinal(conn, revision_id: str, ordinal: int) -> dict | None:
+    row = conn.execute(select(chapters).where(
+        chapters.c.revision_id == revision_id,
+        chapters.c.ordinal == ordinal,
+    )).mappings().first()
+    return dict(row) if row else None
+
+
+def list_chapter_narration_voices(conn, revision_id: str) -> list[dict]:
+    """Narration decision for every chapter of a revision, with the resolved name."""
+    query = (
+        select(chapters.c.id, chapters.c.ordinal, chapters.c.title,
+               chapter_narration_voices, characters.c.canonical_name)
+        .select_from(chapters
+                     .outerjoin(chapter_narration_voices,
+                                chapter_narration_voices.c.chapter_id == chapters.c.id)
+                     .outerjoin(characters,
+                                characters.c.id == chapter_narration_voices.c.character_id))
+        .where(chapters.c.revision_id == revision_id)
+        .order_by(chapters.c.ordinal)
+    )
+    return [dict(row) for row in conn.execute(query).mappings().all()]
+
+
 def list_chapter_summaries(conn, *, revision_id: str | None = None,
                            chapter_id: str | None = None) -> list[dict]:
     query = select(chapter_summaries)
@@ -1654,21 +1716,37 @@ def chapter_progress(conn, chapter_id: str, render_set_id: str) -> tuple[int, in
 # ---------------------------------------------------------------- jobs
 
 def enqueue(conn, *, kind: str, target_type: str, target_id: str,
-            priority: int = 100, idempotency_key: str, total: int = 0) -> tuple[str, bool]:
+            priority: int = 100, idempotency_key: str, total: int = 0,
+            requested_by: str | None = None,
+            payload: dict | None = None) -> tuple[str, bool]:
     """Returns (job_id, created). A duplicate enqueue is a no-op unless the previous
-    attempt failed, in which case the existing job is requeued rather than duplicated."""
+    attempt failed, in which case the existing job is requeued rather than duplicated.
+
+    ``requested_by`` records whose private LLM configuration (if any) the worker should
+    use. It is filled in on a re-request so an old queued/failed job does not keep a
+    stale or missing attribution. ``payload`` is opaque handler input (JSON).
+    """
     existing = conn.execute(
-        select(jobs.c.id, jobs.c.state).where(jobs.c.idempotency_key == idempotency_key)
+        select(jobs.c.id, jobs.c.state, jobs.c.requested_by)
+        .where(jobs.c.idempotency_key == idempotency_key)
     ).mappings().first()
     if existing:
         if existing["state"] in {"failed", "cancelled", "dead"}:
-            conn.execute(update(jobs).where(jobs.c.id == existing["id"]).values(
-                state="queued", attempts=0, error=None, lease_owner=None,
-                lease_expires_at=None, updated_at=utcnow()))
+            values: dict[str, Any] = {
+                "state": "queued", "attempts": 0, "error": None,
+                "lease_owner": None, "lease_expires_at": None,
+                "requested_by": requested_by, "updated_at": utcnow(),
+            }
+            if payload is not None:
+                values["payload"] = payload
+            conn.execute(update(jobs).where(jobs.c.id == existing["id"]).values(**values))
             conn.execute(insert(job_events).values(
                 job_id=existing["id"], event="requeued",
                 detail={"reason": "duplicate request after failure"}, created_at=utcnow()))
             return existing["id"], True
+        if requested_by and not existing["requested_by"]:
+            conn.execute(update(jobs).where(jobs.c.id == existing["id"]).values(
+                requested_by=requested_by, updated_at=utcnow()))
         return existing["id"], False
     jid = new_id("job")
     try:
@@ -1677,7 +1755,7 @@ def enqueue(conn, *, kind: str, target_type: str, target_id: str,
                 id=jid, kind=kind, target_type=target_type, target_id=target_id,
                 priority=priority, state="queued", idempotency_key=idempotency_key,
                 attempts=0, max_attempts=3, total=total, created_at=utcnow(),
-                updated_at=utcnow()))
+                updated_at=utcnow(), requested_by=requested_by, payload=payload))
     except sa.exc.IntegrityError:
         jid = conn.execute(select(jobs.c.id).where(
             jobs.c.idempotency_key == idempotency_key)).scalar_one()
@@ -1736,6 +1814,20 @@ def get_job(conn, job_id: str) -> dict:
     if not row:
         raise NotFound("job not found")
     return dict(row)
+
+
+def changed_jobs(conn, *, since, user_id: str | None = None,
+                 limit: int = 200) -> list[dict]:
+    """Jobs touched after ``since``, oldest first. ``user_id`` scopes to one account.
+
+    This is the live-update feed: one row per job state/progress change is enough for
+    a client to refresh its books, chapters and admin views.
+    """
+    query = (select(jobs).where(jobs.c.updated_at > since)
+             .order_by(jobs.c.updated_at, jobs.c.id).limit(limit))
+    if user_id:
+        query = query.where(jobs.c.requested_by == user_id)
+    return [dict(row) for row in conn.execute(query).mappings().all()]
 
 
 # ---------------------------------------------------------------- duplicate candidates
@@ -2023,6 +2115,15 @@ def revoke_session(conn, session_id: str) -> None:
 def update_user_password(conn, user_id: str, *, password_hash: str) -> None:
     conn.execute(update(users).where(users.c.id == user_id)
                  .values(password_hash=password_hash))
+
+
+def mark_user_onboarded(conn, user_id: str) -> dict:
+    """Idempotently record that this account has seen the introductory guide."""
+    get_user(conn, user_id)
+    conn.execute(update(users).where(
+        users.c.id == user_id, users.c.onboarded_at.is_(None)
+    ).values(onboarded_at=utcnow()))
+    return get_user(conn, user_id)
 
 
 def revoke_user_sessions(conn, user_id: str) -> int:
@@ -2351,15 +2452,43 @@ def list_all_works(conn) -> list[dict]:
     )
     query = (
         select(works,
+               users.c.email.label("owner_email"),
                series.c.title.label("series_title"),
                func.coalesce(func.max(chapter_count.c.n), 0).label("chapters"),
                func.coalesce(func.max(voice_count.c.voice_count), 0).label("voice_count"),
                func.max(voice_count.c.voice_model_family).label("voice_model_family"))
+        .join(users, users.c.id == works.c.owner_id, isouter=True)
         .join(series, series.c.id == works.c.series_id, isouter=True)
         .join(revisions, revisions.c.work_id == works.c.id, isouter=True)
         .join(chapter_count, chapter_count.c.revision_id == revisions.c.id, isouter=True)
         .join(voice_count, voice_count.c.work_id == works.c.id, isouter=True)
-        .group_by(works.c.id, series.c.title)
+        .group_by(works.c.id, users.c.email, series.c.title)
+        .order_by(works.c.created_at.desc())
+    )
+    return [dict(r) for r in conn.execute(query).mappings().all()]
+
+
+def list_owned_works(conn, user_id: str) -> list[dict]:
+    """A signed-in user's own books, including ones they removed from their view."""
+    chapter_count = (
+        select(chapters.c.revision_id, func.count().label("n"))
+        .group_by(chapters.c.revision_id).subquery()
+    )
+    deleted = (
+        select(hidden_works.c.work_id, hidden_works.c.created_at.label("deleted_at"))
+        .where(hidden_works.c.user_id == user_id).subquery()
+    )
+    query = (
+        select(works,
+               series.c.title.label("series_title"),
+               func.coalesce(func.max(chapter_count.c.n), 0).label("chapters"),
+               deleted.c.deleted_at)
+        .join(series, series.c.id == works.c.series_id, isouter=True)
+        .join(revisions, revisions.c.work_id == works.c.id, isouter=True)
+        .join(chapter_count, chapter_count.c.revision_id == revisions.c.id, isouter=True)
+        .join(deleted, deleted.c.work_id == works.c.id, isouter=True)
+        .where(works.c.owner_id == user_id)
+        .group_by(works.c.id, series.c.title, deleted.c.deleted_at)
         .order_by(works.c.created_at.desc())
     )
     return [dict(r) for r in conn.execute(query).mappings().all()]
@@ -2760,3 +2889,191 @@ def llm_config_stamp(conn) -> str:
     a = conn.execute(select(func.max(llm_providers.c.updated_at))).scalar()
     b = conn.execute(select(func.max(llm_routes.c.updated_at))).scalar()
     return f"{a or ''}|{b or ''}"
+
+
+# ---------------------------------------------------------------- per-user LLM config
+
+LLM_SHARED_ACCESS_KEY = "llm.shared_access"
+
+_USER_LLM_COLUMNS = {c.name for c in user_llm_config.columns}
+
+
+def llm_shared_access(conn) -> bool:
+    """Whether users without a private provider may use the admin-managed setup.
+
+    Defaults to True so an upgraded deployment behaves exactly as before until an
+    administrator explicitly opts out.
+    """
+    value = get_flag_value(conn, LLM_SHARED_ACCESS_KEY)
+    if value is None:
+        return True
+    if isinstance(value, Mapping):
+        return bool(value.get("enabled", True))
+    if isinstance(value, str):
+        return value.strip().lower() not in {"0", "false", "off", "no"}
+    return bool(value)
+
+
+def get_user_llm_config(conn, user_id: str) -> dict | None:
+    row = conn.execute(select(user_llm_config).where(
+        user_llm_config.c.user_id == user_id)).mappings().first()
+    return dict(row) if row else None
+
+
+def upsert_user_llm_config(conn, user_id: str, **fields) -> dict:
+    get_user(conn, user_id)  # 404 before any write
+    payload = {key: value for key, value in fields.items()
+               if key in _USER_LLM_COLUMNS and key != "user_id"}
+    now = utcnow()
+    existing = get_user_llm_config(conn, user_id)
+    if existing:
+        payload["updated_at"] = now
+        conn.execute(update(user_llm_config).where(
+            user_llm_config.c.user_id == user_id).values(**payload))
+    else:
+        payload.update(user_id=user_id, created_at=now, updated_at=now)
+        conn.execute(insert(user_llm_config).values(**payload))
+    return get_user_llm_config(conn, user_id) or {}
+
+
+def delete_user_llm_config(conn, user_id: str) -> bool:
+    result = conn.execute(delete(user_llm_config).where(
+        user_llm_config.c.user_id == user_id))
+    return bool(result.rowcount)
+
+
+def user_llm_config_stamp(conn, user_id: str | None) -> str:
+    if not user_id:
+        return ""
+    row = conn.execute(select(user_llm_config.c.updated_at).where(
+        user_llm_config.c.user_id == user_id)).scalar_one_or_none()
+    return str(row or "")
+
+
+def list_user_llm_configs(conn) -> list[dict]:
+    """Admin oversight: account identity plus provider metadata, never key material."""
+    query = (select(users.c.id, users.c.email, users.c.role, user_llm_config)
+             .join(user_llm_config, user_llm_config.c.user_id == users.c.id))
+    return [dict(row) for row in conn.execute(query).mappings().all()]
+
+
+# ---------------------------------------------------------------- shared-model quotas
+#
+# Accounts without a provider of their own may use the administrator's shared model.
+# Their usage is derived from the jobs they requested, so a terminal failure gives the
+# slot back automatically and nothing has to be kept in sync.
+
+QUOTA_BOOKS_KEY = "quota.shared_books_per_week"
+QUOTA_CHAPTERS_KEY = "quota.shared_chapters_per_day"
+DEFAULT_BOOKS_PER_WEEK = 1
+DEFAULT_CHAPTERS_PER_DAY = 2
+BOOK_QUOTA_WINDOW = timedelta(days=7)
+CHAPTER_QUOTA_WINDOW = timedelta(hours=24)
+_FAILED_JOB_STATES = ("failed", "cancelled", "dead")
+
+
+def _quota_limit(value, default: int) -> int:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return default
+    return number if number > 0 else default
+
+
+def shared_model_limits(conn) -> dict:
+    """Global shared-model allowance. Absent or invalid flags fall back to 1/2."""
+    return {
+        "books_per_week": _quota_limit(
+            get_flag_value(conn, QUOTA_BOOKS_KEY), DEFAULT_BOOKS_PER_WEEK),
+        "chapters_per_day": _quota_limit(
+            get_flag_value(conn, QUOTA_CHAPTERS_KEY), DEFAULT_CHAPTERS_PER_DAY),
+    }
+
+
+def set_shared_model_limits(conn, *, books_per_week: int,
+                            chapters_per_day: int) -> dict:
+    set_flag(conn, key=QUOTA_BOOKS_KEY, value=int(books_per_week))
+    set_flag(conn, key=QUOTA_CHAPTERS_KEY, value=int(chapters_per_day))
+    return shared_model_limits(conn)
+
+
+def list_users(conn) -> list[dict]:
+    return [dict(row) for row in conn.execute(
+        select(users).order_by(users.c.email)).mappings().all()]
+
+
+def user_role(conn, user_id: str) -> str | None:
+    return conn.execute(
+        select(users.c.role).where(users.c.id == user_id)).scalar_one_or_none()
+
+
+def lock_user(conn, user_id: str) -> None:
+    """Serialise one account's quota check + enqueue.
+
+    PostgreSQL takes a row lock; SQLite serialises writers anyway and ignores the
+    clause, which is why tests can run on it unchanged.
+    """
+    conn.execute(select(users.c.id).where(users.c.id == user_id).with_for_update())
+
+
+def pending_catalogue_imports(conn, user_id: str) -> int:
+    """Imports still in flight; each reserves one book slot until its ingest job exists."""
+    return int(conn.execute(
+        select(func.count()).select_from(jobs).where(
+            jobs.c.requested_by == user_id,
+            jobs.c.kind == "catalogue.import",
+            jobs.c.state.in_(("queued", "running")),
+        )).scalar_one())
+
+
+def _usage_summary(entities: dict, window: timedelta) -> dict:
+    return {
+        "used": len(entities),
+        "entities": entities,
+        "resets_at": min(entities.values()) + window if entities else None,
+    }
+
+
+def chapter_quota_usage(conn, user_id: str, *, now=None) -> dict:
+    """Distinct chapters rendered by this account inside the rolling 24-hour window."""
+    now = now or utcnow()
+    rows = conn.execute(
+        select(render_sets.c.chapter_id, func.max(jobs.c.created_at))
+        .select_from(jobs.join(render_sets, jobs.c.target_id == render_sets.c.id))
+        .where(jobs.c.requested_by == user_id,
+               jobs.c.kind == "tts.chapter",
+               jobs.c.created_at > now - CHAPTER_QUOTA_WINDOW,
+               jobs.c.state.notin_(_FAILED_JOB_STATES))
+        .group_by(render_sets.c.chapter_id)
+    ).all()
+    return _usage_summary({row[0]: row[1] for row in rows}, CHAPTER_QUOTA_WINDOW)
+
+
+def book_quota_usage(conn, user_id: str, *, now=None) -> dict:
+    """Distinct works this account prepared (ingested or rendered) in the rolling week."""
+    now = now or utcnow()
+    cutoff = now - BOOK_QUOTA_WINDOW
+    entities: dict[str, Any] = {}
+    ingest = conn.execute(
+        select(revisions.c.work_id, func.max(jobs.c.created_at))
+        .select_from(jobs.join(revisions, jobs.c.target_id == revisions.c.id))
+        .where(jobs.c.requested_by == user_id,
+               jobs.c.kind == "ingest.revision",
+               jobs.c.created_at > cutoff,
+               jobs.c.state.notin_(_FAILED_JOB_STATES))
+        .group_by(revisions.c.work_id)
+    ).all()
+    renders = conn.execute(
+        select(revisions.c.work_id, func.max(jobs.c.created_at))
+        .select_from(jobs.join(render_sets, jobs.c.target_id == render_sets.c.id)
+                     .join(chapters, render_sets.c.chapter_id == chapters.c.id)
+                     .join(revisions, chapters.c.revision_id == revisions.c.id))
+        .where(jobs.c.requested_by == user_id,
+               jobs.c.kind == "tts.chapter",
+               jobs.c.created_at > cutoff,
+               jobs.c.state.notin_(_FAILED_JOB_STATES))
+        .group_by(revisions.c.work_id)
+    ).all()
+    for work_id, last_at in (*ingest, *renders):
+        entities[work_id] = max(entities.get(work_id, last_at), last_at)
+    return _usage_summary(entities, BOOK_QUOTA_WINDOW)

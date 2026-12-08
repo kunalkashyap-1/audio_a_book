@@ -10,6 +10,7 @@ import io
 import re
 import shutil
 import subprocess
+import tempfile
 import unicodedata
 import zipfile
 import zlib
@@ -79,7 +80,7 @@ _SCRIPT_PATTERNS: dict[str, re.Pattern[str]] = {
 _SCRIPT_LANGS = {
     "cyrillic": {"ru", "uk", "bg", "sr", "mk"},
     "arabic": {"ar", "fa", "ur"},
-    "devanagari": {"hi", "mr", "ne"},
+    "devanagari": {"hi", "mr", "ne", "sa"},
     "greek": {"el"},
     "hebrew": {"he"},
     "thai": {"th"},
@@ -100,6 +101,7 @@ def detect_segment_language(text: str, fallback: str) -> str:
     book language. A segment that is overwhelmingly Cyrillic, Arabic, Devanagari, CJK
     and so on is narrated with a voice bank for that script instead of the wrong one.
     """
+    fallback = language_code(fallback) or "en"
     letters = sum(1 for char in text if char.isalpha())
     if letters < 20:
         return fallback
@@ -116,6 +118,16 @@ def detect_segment_language(text: str, fallback: str) -> str:
     return _SCRIPT_DEFAULT[script]
 
 
+def detect_document_language(text: str, fallback: str = "en") -> str:
+    """Detect a whole document's language from the script it is written in.
+
+    The upload form and catalogue metadata are often wrong (scanned Hindi/Sanskrit text
+    is routinely labelled ``en``). A document dominated by a non-Latin script is strong
+    evidence, so it overrides the declared language instead of narrating Devanagari with
+    an English voice. Latin-script documents keep ``fallback``: telling English from
+    French needs a statistical model, not a script check.
+    """
+    return detect_segment_language(text, fallback)
 
 
 @dataclass(frozen=True)
@@ -186,6 +198,211 @@ def parse(filename: str, content: bytes, language: str = "en") -> ParsedBook:
                       chapters=split_chapters(normalise_text(text)))
 
 
+# ---------------------------------------------------------------- metadata preview
+
+@dataclass(frozen=True)
+class BookMetadata:
+    """Best-effort metadata read before an upload is stored.
+
+    The upload form shows these values for confirmation; the client sends back whatever
+    the user accepts, so ingest never has to overwrite a confirmed field.
+    """
+
+    title: str | None = None
+    author: str | None = None
+    description: str | None = None
+    language: str | None = None
+    cover: tuple[bytes, str] | None = None
+
+
+def extract_metadata(filename: str, content: bytes,
+                     language: str = "en") -> BookMetadata:
+    """Document metadata without splitting chapters (cheap enough for a preview)."""
+    fmt = detect_format(filename, content)
+    if fmt == "epub":
+        return _epub_metadata(content, language)
+    if fmt == "docx":
+        return _docx_metadata(content, language)
+    if fmt == "pdf":
+        return _pdf_metadata(content, language)
+    text = content.decode("utf-8", errors="replace")
+    if fmt == "html":
+        return _html_metadata(text, language)
+    return _text_metadata(filename, text, language)
+
+
+def _epub_metadata(content: bytes, language: str) -> BookMetadata:
+    try:
+        archive = zipfile.ZipFile(io.BytesIO(content))
+    except zipfile.BadZipFile as exc:
+        raise InvalidInput("not a valid EPUB archive") from exc
+    infos = archive.infolist()
+    if len(infos) > MAX_EPUB_ENTRIES:
+        raise InvalidInput("EPUB archive has too many entries")
+    if sum(info.file_size for info in infos) > MAX_EPUB_UNCOMPRESSED:
+        raise InvalidInput("EPUB archive expands beyond the size cap")
+    names = set(archive.namelist())
+    if "META-INF/container.xml" not in names:
+        raise InvalidInput("EPUB is missing META-INF/container.xml")
+    container = ET.fromstring(archive.read("META-INF/container.xml"))
+    rootfile = _first_attr(container, "rootfile", "full-path")
+    if not rootfile or rootfile not in names:
+        raise InvalidInput("EPUB package document not found")
+    opf = ET.fromstring(archive.read(rootfile))
+    ns = {"opf": "http://www.idpf.org/2007/opf"}
+    base = PurePosixPath(rootfile).parent
+    manifest: dict[str, str] = {}
+    media_type: dict[str, str] = {}
+    for item in opf.findall(".//opf:manifest/opf:item", ns):
+        iid, href = item.get("id"), item.get("href")
+        if iid and href:
+            manifest[iid] = str(base / href) if base.name else href
+            media_type[iid] = item.get("media-type", "")
+    return BookMetadata(
+        title=_metadata_value(opf, "title") or None,
+        author=_metadata_value(opf, "creator") or None,
+        description=_metadata_value(opf, "description") or None,
+        language=language_code(_metadata_value(opf, "language")) or language,
+        cover=_epub_cover(archive, opf, ns, manifest, media_type, names),
+    )
+
+
+_DOCX_MIME = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+              ".gif": "image/gif", ".webp": "image/webp"}
+
+
+def _docx_cover(archive: zipfile.ZipFile) -> tuple[bytes, str] | None:
+    """First embedded image in a DOCX, capped; most covers live in word/media."""
+    for info in archive.infolist():
+        if not info.filename.startswith("word/media/"):
+            continue
+        mime = _DOCX_MIME.get(PurePosixPath(info.filename).suffix.lower())
+        if not mime or info.file_size > COVER_MAX_BYTES:
+            continue
+        try:
+            data = archive.read(info.filename)
+        except (KeyError, zipfile.BadZipFile):
+            continue
+        if data:
+            return data, mime
+    return None
+
+
+def _docx_metadata(content: bytes, language: str) -> BookMetadata:
+    try:
+        archive = zipfile.ZipFile(io.BytesIO(content))
+    except zipfile.BadZipFile as exc:
+        raise InvalidInput("not a valid DOCX archive") from exc
+    if "word/document.xml" not in archive.namelist():
+        raise InvalidInput("DOCX is missing word/document.xml")
+    title = author = description = None
+    if "docProps/core.xml" in archive.namelist():
+        try:
+            root = ET.fromstring(archive.read("docProps/core.xml"))
+        except ET.ParseError:
+            root = None
+        if root is not None:
+            dc = "{http://purl.org/dc/elements/1.1/}"
+            title = (root.findtext(f"{dc}title") or "").strip() or None
+            author = (root.findtext(f"{dc}creator") or "").strip() or None
+            description = (root.findtext(f"{dc}description") or "").strip() or None
+            language = (root.findtext(f"{dc}language") or "").strip() or language
+    return BookMetadata(title=title, author=author, description=description,
+                        language=language, cover=_docx_cover(archive))
+
+
+def _html_metadata(text: str, language: str) -> BookMetadata:
+    title_match = re.search(r"<title[^>]*>(.*?)</title>", text, re.IGNORECASE | re.DOTALL)
+    title = html.unescape(title_match.group(1)).strip() if title_match else None
+    language = detect_document_language(html_to_text(text), language)
+
+    def meta(name: str) -> str | None:
+        for pattern in (
+            rf'<meta[^>]+name=["\']{name}["\'][^>]*content=["\']([^"\']*)["\']',
+            rf'<meta[^>]+content=["\']([^"\']*)["\'][^>]*name=["\']{name}["\']',
+        ):
+            match = re.search(pattern, text, re.IGNORECASE)
+            if match:
+                return html.unescape(match.group(1)).strip() or None
+        return None
+
+    return BookMetadata(title=title or None, author=meta("author"),
+                        description=meta("description"), language=language)
+
+
+def _text_metadata(filename: str, text: str, language: str) -> BookMetadata:
+    title = None
+    if PurePosixPath(filename.lower()).suffix in {".md", ".markdown"}:
+        match = re.search(r"^\s*#\s+(.+)$", text, re.MULTILINE)
+        title = match.group(1).strip() if match else None
+        text = markdown_to_text(text)
+    return BookMetadata(title=title,
+                        language=detect_document_language(text, language))
+
+
+_PDF_STRING = rb"(\((?:\\.|[^\\()])*\)|<[0-9A-Fa-f\s]+>)"
+_PDF_INFO = {
+    field: re.compile(rb"/" + field + rb"\s*" + _PDF_STRING)
+    for field in (b"Title", b"Author", b"Subject")
+}
+
+
+def _pdf_string(raw: bytes) -> str:
+    raw = raw.strip()
+    if raw.startswith(b"<"):
+        digits = re.sub(rb"\s+", b"", raw[1:-1])
+        if len(digits) % 2:
+            digits += b"0"
+        try:
+            data = bytes.fromhex(digits.decode("ascii"))
+        except (ValueError, UnicodeDecodeError):
+            return ""
+    else:
+        data = raw[1:-1]
+        data = re.sub(rb"\\([nrtbf()\\])", lambda m: {
+            b"n": b"\n", b"r": b"\r", b"t": b"\t", b"b": b"\b", b"f": b"\f",
+        }.get(m.group(1), m.group(1)), data)
+    if data.startswith(b"\xfe\xff"):
+        return data[2:].decode("utf-16-be", "replace").strip()
+    return data.decode("utf-8", "replace").strip()
+
+
+def _pdf_metadata(content: bytes, language: str) -> BookMetadata:
+    def field(name: bytes) -> str | None:
+        match = _PDF_INFO[name].search(content)
+        return (_pdf_string(match.group(1)) or None) if match else None
+
+    return BookMetadata(title=field(b"Title"), author=field(b"Author"),
+                        description=field(b"Subject"), language=language,
+                        cover=_pdf_cover(content))
+
+
+def _pdf_cover(content: bytes) -> tuple[bytes, str] | None:
+    """Render page 1 with poppler when available; a missing cover is never fatal."""
+    exe = shutil.which("pdftoppm")
+    if not exe:
+        return None
+    with tempfile.TemporaryDirectory() as tmp:
+        prefix = f"{tmp}/cover"
+        try:
+            proc = subprocess.run(
+                [exe, "-f", "1", "-l", "1", "-png", "-r", "80", "-singlefile", "-", prefix],
+                input=content, capture_output=True, timeout=PDFTOTEXT_TIMEOUT_S)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        target = f"{prefix}.png"
+        if proc.returncode != 0:
+            return None
+        try:
+            with open(target, "rb") as handle:
+                data = handle.read(COVER_MAX_BYTES + 1)
+        except OSError:
+            return None
+    if not data or len(data) > COVER_MAX_BYTES:
+        return None
+    return data, "image/png"
+
+
 # ---------------------------------------------------------------- text
 
 def strip_gutenberg(text: str) -> str:
@@ -207,6 +424,11 @@ def normalise(text: str) -> str:
     return text.strip()
 
 
+_NUMERAL = re.compile(r"^[IVXLCDM0-9]{1,7}$", re.I)
+_HEADING_NUMERAL = re.compile(
+    rf"^(?:{_HEADING_WORDS})\.?\s+[IVXLCDM0-9ivxlcdm]{{1,7}}$", re.I)
+
+
 def is_heading(line: str) -> bool:
     stripped = line.strip()
     if _CJK_HEADING.match(stripped):
@@ -214,10 +436,20 @@ def is_heading(line: str) -> bool:
     if _HEADING.match(stripped):
         # "Part of me gets the feeling she made me wait on purpose, like a" is prose,
         # not a heading: heading labels are short and do not end like a sentence.
-        if (len(stripped) <= 70 and len(stripped.split()) <= 10
-                and not stripped.endswith((".", ",", ";", ":", "!", "?"))):
+        words = stripped.split()
+        if len(stripped) > 70 or len(words) > 10:
+            return False
+        first = words[0].strip(".,;:")
+        # "letter had she entertained a hope" starts with a heading word but is a
+        # wrapped prose line: a label is capitalised or carries a numeral next.
+        if not first[:1].isupper() and not (
+                len(words) > 1 and _NUMERAL.match(words[1].strip(".,;:"))):
+            return False
+        if not stripped.endswith((".", ",", ";", ":", "!", "?")):
             return True
-        return False
+        # OCR keeps sentence punctuation on real labels ("CHAPTER IX,"): accept only
+        # the keyword + numeral shape, never a sentence.
+        return bool(_HEADING_NUMERAL.match(stripped.rstrip(".,;:")))
     m = _ALL_CAPS.match(stripped)
     if m and len(stripped) <= 59 and not stripped.endswith("."):
         # Reject all-caps sentences: headings rarely contain more than six words.
@@ -281,6 +513,15 @@ def split_chapters(text: str) -> list[Chapter]:
             if len(body.split()) >= 12:
                 chapters.append(Chapter(title=display_title(title), text=body,
                                         confidence=0.8))
+        # Scans often turn the title page and colophon into "chapters". Once there
+        # are real ones, drop fragments that are tiny next to the median and carry
+        # no heading keyword (a short PROLOGUE or "Chapter I" is kept).
+        if len(chapters) >= 3:
+            sizes = sorted(len(chapter.text.split()) for chapter in chapters)
+            floor = max(12, int(sizes[len(sizes) // 2] * 0.05))
+            chapters = [chapter for chapter in chapters
+                        if len(chapter.text.split()) >= floor
+                        or _HEADING_LEAD.match(chapter.title)]
         # Reject the split if it lost most of the book: a stray heading in the front
         # matter must not silently discard the body text.
         covered = sum(len(c.text.split()) for c in chapters)
@@ -682,7 +923,8 @@ def parse_docx(content: bytes, language: str = "en") -> ParsedBook:
         else:
             lines.append(text)
     return ParsedBook(title=None, language=language,
-                      chapters=split_chapters("\n\n".join(lines)))
+                      chapters=split_chapters("\n\n".join(lines)),
+                      cover=_docx_cover(archive))
 
 
 # ---------------------------------------------------------------- pdf
@@ -729,13 +971,15 @@ def parse_pdf(content: bytes, language: str = "en") -> ParsedBook:
         if text_pages < max(1, int(0.3 * len(pages))):
             raise InvalidInput(_NO_PDF_TEXT)
         return ParsedBook(title=None, language=language,
-                          chapters=split_chapters("\n\n".join(pages)))
+                          chapters=split_chapters("\n\n".join(pages)),
+                          cover=_pdf_cover(content))
 
     pages = _pdf_page_texts(content)
     if not pages:
         raise InvalidInput(_NO_PDF_TEXT)
     return ParsedBook(title=None, language=language,
-                      chapters=split_chapters("\n\n".join(pages)))
+                      chapters=split_chapters("\n\n".join(pages)),
+                      cover=_pdf_cover(content))
 
 
 _NO_PDF_TEXT = ("no readable text found in PDF; install poppler and tesseract for "

@@ -3,7 +3,7 @@
 import { Check, Loader2, Pause, Play, Trash2, X } from "lucide-react";
 import type { BookSummary } from "@aab/contracts";
 import { mediaUrl } from "@/lib/api";
-import { estimateMinutes, formatLongDuration } from "@/lib/format";
+import { bookStatusLabel, estimateMinutes, formatLongDuration } from "@/lib/format";
 import { CoverTile } from "./CoverTile";
 
 type Props = {
@@ -21,12 +21,12 @@ type Props = {
 };
 
 function statusLabel(status: string): { text: string; className: string } | null {
-  if (status === "ready") return null;
-  if (status === "processing" || status === "rendering" || status === "parsing") {
-    return { text: status, className: "badge badge-gold" };
+  const label = bookStatusLabel(status);
+  if (!label) return null;
+  if (label === "Couldn’t prepare") {
+    return { text: label, className: "badge !bg-rose-400/15 !text-rose-400" };
   }
-  if (status === "failed") return { text: "failed", className: "badge !bg-rose-400/15 !text-rose-400" };
-  return { text: status, className: "badge badge-grey" };
+  return { text: label, className: "badge badge-gold" };
 }
 
 /** Spotify-style catalogue card: cover, title, author, length and a hover play button. */
@@ -97,8 +97,8 @@ export function BookCard({
               <button
                 type="button"
                 onClick={onHide}
-                aria-label={`Remove ${book.title} from your home`}
-                title="Remove from your home"
+                aria-label={`Delete ${book.title}`}
+                title="Delete book"
                 className="grid h-7 w-7 place-items-center rounded-full bg-ink-950/75 text-mist-300 shadow backdrop-blur hover:text-rose-400"
               >
                 <Trash2 className="h-4 w-4" aria-hidden />
@@ -133,7 +133,7 @@ export function BookCard({
           {book.chapters} {book.chapters === 1 ? "chapter" : "chapters"}
         </span>
         <span aria-hidden>·</span>
-        <span>{minutes ? formatLongDuration(minutes) : "analysing…"}</span>
+        <span>{minutes ? formatLongDuration(minutes) : "estimating…"}</span>
         {status && <span className={status.className}>{status.text}</span>}
       </div>
     </article>

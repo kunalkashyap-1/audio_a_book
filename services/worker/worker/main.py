@@ -11,6 +11,7 @@ import aab_metrics
 from aab_core import Settings
 from aab_db import init_db, make_engine, requeue_stale
 from aab_jobs import drain, request_stop, run_once
+from aab_llm import registry as llm_registry
 
 from . import killswitch
 from .jobs import catalogue, export, ingest, tts
@@ -18,11 +19,20 @@ from .metrics_server import start_metrics_server
 
 log = logging.getLogger("aab.worker")
 
+
+def _with_request_user(handler):
+    """Bind the job's requester for per-user LLM routing, then clear it."""
+    def wrapped(engine, job, settings):
+        with llm_registry.request_user(job.get("requested_by")):
+            handler(engine, job, settings)
+    return wrapped
+
+
 HANDLERS = {
-    "ingest.revision": ingest.handle,
-    "tts.chapter": tts.handle,
-    "catalogue.import": catalogue.handle,
-    "export.m4b": export.handle,
+    "ingest.revision": _with_request_user(ingest.handle),
+    "tts.chapter": _with_request_user(tts.handle),
+    "catalogue.import": _with_request_user(catalogue.handle),
+    "export.m4b": _with_request_user(export.handle),
 }
 
 

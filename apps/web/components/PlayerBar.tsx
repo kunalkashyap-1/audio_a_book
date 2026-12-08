@@ -14,7 +14,7 @@ import { Bookmark, Pause, Play, SkipBack, SkipForward, Volume1, Volume2, VolumeX
 import type { ChapterState } from "@aab/contracts";
 import { CoverTile } from "./CoverTile";
 
-const RATES = [1, 1.25, 1.5, 1.75, 2] as const;
+const RATES = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2] as const;
 const SLEEP_PRESETS_MIN = [30, 45, 60, 90, 120];
 
 type Props = {
@@ -190,7 +190,9 @@ export function PlayerBar({
 
         {/* right: extras — sits beside now-playing on mobile, far right on desktop */}
         <div className="order-2 ml-auto flex items-center gap-1 text-xs text-mist-400 sm:order-none sm:flex-1 sm:justify-end sm:gap-3">
-          <label className="hidden items-center gap-1 md:flex" title="Playback speed">
+          {/* A <select> wrapped in a <label> focuses but does not open its popup
+              on a mouse click in some browsers; keep the text in a plain span. */}
+          <span className="hidden items-center gap-1 md:flex" title="Playback speed">
             <span className="hidden lg:inline">Speed</span>
             <select
               className="rounded-md border border-ink-700 bg-ink-800 px-2 py-1 text-xs text-mist-200"
@@ -200,8 +202,8 @@ export function PlayerBar({
             >
               {RATES.map((r) => <option key={r} value={r}>{r}×</option>)}
             </select>
-          </label>
-          <label className="hidden items-center gap-1 md:flex" title="Sleep timer">
+          </span>
+          <span className="hidden items-center gap-1 md:flex" title="Sleep timer">
             <span className="hidden lg:inline">Sleep</span>
             <select
               className="rounded-md border border-ink-700 bg-ink-800 px-2 py-1 text-xs text-mist-200"
@@ -215,7 +217,7 @@ export function PlayerBar({
               )}
               {SLEEP_PRESETS_MIN.map((m) => <option key={m} value={m}>{m}m</option>)}
             </select>
-          </label>
+          </span>
           <button
             type="button"
             aria-label={volume === 0 ? "Unmute" : "Mute"}

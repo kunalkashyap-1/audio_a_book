@@ -21,19 +21,21 @@ import type {
   KillSwitch,
   LLMConfigPage,
   LLMProbeResult,
+  SharedModelQuotaPage,
   TTSConfigPage,
   ProviderInfo,
 } from "@aab/contracts";
 import { Header } from "@/components/Header";
 import { api, getAdminToken, messageOf, setAdminToken } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
-import { shortDate } from "@/lib/format";
+import { shortDate, timeUntil } from "@/lib/format";
 import { useHealth } from "@/lib/useHealth";
 
-type Tab = "overview" | "jobs" | "books" | "spend" | "flags" | "providers" | "models" | "speech";
+type Tab = "overview" | "users" | "jobs" | "books" | "spend" | "flags" | "providers" | "models" | "speech";
 
 const TABS: Array<{ id: Tab; label: string }> = [
   { id: "overview", label: "Overview" },
+  { id: "users", label: "Users" },
   { id: "jobs", label: "Jobs" },
   { id: "books", label: "Books" },
   { id: "spend", label: "Spend" },
@@ -888,7 +890,8 @@ function BooksTab() {
                   <span className="ml-auto font-mono text-xs text-mist-400">{work.id}</span>
                 </div>
                 <p className="mt-1 text-xs text-mist-400">
-                  {work.chapters} chapter(s) · owner: {work.owner_id || "none"} · created{" "}
+                  {work.chapters} chapter(s) · owner {work.owner_email || "unknown"} · id{" "}
+                  <span className="font-mono">{work.owner_id || "none"}</span> · added{" "}
                   {shortDate(work.created_at)}
                   {work.voice_count > 0 && <> · {work.voice_count} voice profile(s)</>}
                   {work.voice_model_family && <> · cast for <span className="font-mono">{work.voice_model_family}</span></>}
@@ -1373,6 +1376,161 @@ const EMPTY_PROVIDER: ProviderDraft = {
   api_key: "", timeout_s: "90", max_tokens: "1200", context_window: "",
 };
 
+function UsersTab() {
+  const [page, setPage] = useState<SharedModelQuotaPage | null>(null);
+  const [books, setBooks] = useState("1");
+  const [chapters, setChapters] = useState("2");
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const refresh = useCallback(async () => {
+    const next = await api.adminSharedModelQuota();
+    setPage(next);
+    setBooks(String(next.limits.books_per_week));
+    setChapters(String(next.limits.chapters_per_day));
+    return next;
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    void refresh().catch((err) => {
+      if (!cancelled) setError(messageOf(err));
+    });
+    return () => { cancelled = true; };
+  }, [refresh]);
+
+  const save = async (event: React.FormEvent) => {
+    event.preventDefault();
+    const nextBooks = Number(books);
+    const nextChapters = Number(chapters);
+    if (!Number.isInteger(nextBooks) || nextBooks < 1 ||
+        !Number.isInteger(nextChapters) || nextChapters < 1) {
+      setError("Choose whole numbers of at least 1.");
+      return;
+    }
+    if (!window.confirm(
+      `Use ${nextBooks} book(s) per week and ${nextChapters} chapter(s) per day for the shared model?`,
+    )) return;
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      await api.adminSetSharedModelQuota({
+        books_per_week: nextBooks,
+        chapters_per_day: nextChapters,
+        reason: "changed from admin console",
+      });
+      setNotice("Shared-model limits saved.");
+      await refresh();
+    } catch (err) {
+      setError(messageOf(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="mt-6 space-y-6">
+      <Notice error={error} />
+      {notice && (
+        <p className="rounded-lg border border-mist-400/30 bg-mist-400/5 px-4 py-3 text-sm text-mist-300">
+          {notice}
+        </p>
+      )}
+
+      <section className="panel p-5" aria-label="Shared model limits">
+        <h2 className="text-lg font-semibold">Shared model limits</h2>
+        <p className="mt-1 text-sm text-mist-400">
+          Rolling allowances for accounts without a provider of their own. Both apply at
+          once; uploads, preparation and chapter audio count. Administrators, the operator
+          token and accounts with their own provider are exempt, and a failed job returns
+          its slot.
+        </p>
+        <form className="mt-4 flex flex-wrap items-end gap-3" onSubmit={(event) => void save(event)}>
+          <label className="text-sm">Books per week
+            <input
+              className="input mt-1 block w-28"
+              type="number"
+              min={1}
+              max={100}
+              value={books}
+              onChange={(event) => setBooks(event.target.value)}
+            />
+          </label>
+          <label className="text-sm">Chapters per day
+            <input
+              className="input mt-1 block w-28"
+              type="number"
+              min={1}
+              max={1000}
+              value={chapters}
+              onChange={(event) => setChapters(event.target.value)}
+            />
+          </label>
+          <button className="btn" type="submit" disabled={busy}>
+            {busy ? "Saving…" : "Save limits"}
+          </button>
+        </form>
+      </section>
+
+      <section className="panel p-5" aria-label="Account usage">
+        <h2 className="text-lg font-semibold">Account usage</h2>
+        <p className="mt-1 text-sm text-mist-400">
+          Current rolling-window usage for every account. Reset times are when the oldest
+          counted item leaves the window.
+        </p>
+        {(page?.items ?? []).length === 0 ? (
+          <p className="mt-3 text-sm text-mist-400">No accounts yet.</p>
+        ) : (
+          <div className="mt-4 overflow-x-auto">
+            <table className="w-full text-left text-sm">
+              <thead className="text-xs uppercase tracking-wide text-mist-500">
+                <tr>
+                  <th className="py-2 pr-4 font-semibold">Account</th>
+                  <th className="py-2 pr-4 font-semibold">Provider</th>
+                  <th className="py-2 pr-4 font-semibold">Books this week</th>
+                  <th className="py-2 font-semibold">Chapters today</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(page?.items ?? []).map((item) => (
+                  <tr key={item.user_id} className="border-t border-ink-800">
+                    <td className="py-2 pr-4">
+                      <span className="font-medium">{item.email}</span>
+                      <span className="badge ml-2">{item.role}</span>
+                    </td>
+                    <td className="py-2 pr-4 text-mist-400">
+                      {item.own_provider ? "Own provider" : "Shared model"}
+                    </td>
+                    <td className="py-2 pr-4">
+                      {item.books_used} of {page?.limits.books_per_week}
+                      {item.book_resets_at ? (
+                        <span className="ml-1 text-xs text-mist-500">
+                          · resets in {timeUntil(item.book_resets_at)}
+                        </span>
+                      ) : null}
+                    </td>
+                    <td className="py-2">
+                      {item.chapters_used} of {page?.limits.chapters_per_day}
+                      {item.chapter_resets_at ? (
+                        <span className="ml-1 text-xs text-mist-500">
+                          · resets in {timeUntil(item.chapter_resets_at)}
+                        </span>
+                      ) : null}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}
+
+
 function LanguageModelsTab() {
   const [config, setConfig] = useState<LLMConfigPage | null>(null);
   const [error, setError] = useState("");
@@ -1383,6 +1541,7 @@ function LanguageModelsTab() {
   const [routes, setRoutes] = useState<Record<string, RouteDraft>>({});
   const [probes, setProbes] = useState<Record<string, LLMProbeResult>>({});
   const [models, setModels] = useState<Record<string, string[]>>({});
+  const [userProbes, setUserProbes] = useState<Record<string, LLMProbeResult>>({});
 
   const refresh = useCallback(async () => {
     const next = await api.adminLlmConfig();
@@ -1474,6 +1633,27 @@ function LanguageModelsTab() {
     const result = await api.adminProbeLlmRoute(task);
     setProbes((current) => ({ ...current, [`route:${task}`]: result }));
   });
+
+  const testUserConfig = (userId: string) => run(`user-probe:${userId}`, async () => {
+    const result = await api.adminProbeUserLlmConfig(userId);
+    setUserProbes((current) => ({ ...current, [userId]: result }));
+  });
+
+  const toggleSharedAccess = () => {
+    const next = !config?.shared_access;
+    if (!window.confirm(
+      next
+        ? "Let accounts without their own provider use these routes?"
+        : "Stop sharing these routes with accounts? Accounts without their own provider will not be able to prepare books.",
+    )) return;
+    void run("shared-access", async () => {
+      await api.adminSetLlmSharedAccess(next, "changed from admin console");
+      setNotice(next
+        ? "Shared access is on."
+        : "Shared access is off. Only accounts with their own provider can prepare books.");
+      await refresh();
+    });
+  };
 
   const providers = config?.providers ?? [];
   const remote = providers.some((provider) => !isLocalEndpoint(provider.base_url));
@@ -1635,6 +1815,85 @@ function LanguageModelsTab() {
         </ul>
       </section>
 
+      <section className="panel p-5" aria-label="Shared model access">
+        <div className="flex flex-wrap items-baseline gap-3">
+          <h2 className="text-lg font-semibold">Shared model access</h2>
+          <span className={`badge ${config?.shared_access ? "badge-gold" : ""}`}>
+            {config?.shared_access ? "on" : "off"}
+          </span>
+          <button
+            className="btn ml-auto"
+            type="button"
+            disabled={busy === "shared-access" || !config}
+            onClick={toggleSharedAccess}
+          >
+            {busy === "shared-access"
+              ? "Saving…"
+              : config?.shared_access
+                ? "Turn off"
+                : "Turn on"}
+          </button>
+        </div>
+        <p className="mt-1 text-sm text-mist-400">
+          When on, accounts without their own provider use the routes above. Administrators
+          and server jobs always use those routes. Turning this off requires every other
+          account to connect its own provider before it can prepare books.
+        </p>
+      </section>
+
+      <section className="panel p-5" aria-label="Account providers">
+        <h2 className="text-lg font-semibold">Account providers</h2>
+        <p className="mt-1 text-sm text-mist-400">
+          Providers connected by accounts, shown for oversight. Keys are never displayed,
+          and these routes are only used for that account's own jobs.
+        </p>
+        {(config?.user_configs ?? []).length === 0 ? (
+          <p className="mt-3 text-sm text-mist-400">No account has its own provider yet.</p>
+        ) : (
+          <ul className="mt-4 space-y-3">
+            {(config?.user_configs ?? []).map((entry) => {
+              const probe = userProbes[entry.user_id];
+              return (
+                <li key={entry.user_id} className="rounded-lg border border-ink-800 p-4">
+                  <div className="flex flex-wrap items-baseline gap-3">
+                    <span className="font-semibold">{entry.email}</span>
+                    <span className="badge">{entry.role}</span>
+                    <span className="text-xs text-mist-400">
+                      {entry.kind} · {entry.model} · {entry.timeout_s}s
+                    </span>
+                    {!entry.enabled && <span className="badge">disabled</span>}
+                    <span className="ml-auto text-xs text-mist-400">
+                      {entry.has_key ? `key ${entry.key_hint ?? "set"}` : "no key"}
+                    </span>
+                  </div>
+                  <p className="mt-1 break-all text-xs text-mist-400">{entry.base_url}</p>
+                  <p className="mt-1 font-mono text-[11px] text-mist-500">
+                    {entry.user_id} · updated {shortDate(entry.updated_at)}
+                  </p>
+                  <div className="mt-3 flex flex-wrap items-center gap-2">
+                    <button
+                      className="btn"
+                      type="button"
+                      disabled={busy === `user-probe:${entry.user_id}`}
+                      onClick={() => void testUserConfig(entry.user_id)}
+                    >
+                      {busy === `user-probe:${entry.user_id}` ? "Testing…" : "Test"}
+                    </button>
+                    {probe && (
+                      <span className={`text-xs ${probe.ok ? "text-emerald-300" : "text-rose-300"}`}>
+                        {probe.ok
+                          ? `OK${probe.latency_ms != null ? ` · ${probe.latency_ms} ms` : ""}`
+                          : `Failed: ${probe.error ?? "unknown"}`}
+                      </span>
+                    )}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </section>
+
       <section className="panel p-5" aria-label="Task routing">
         <h2 className="text-lg font-semibold">Task routing</h2>
         <p className="mt-1 text-sm text-mist-400">
@@ -1783,6 +2042,7 @@ export default function AdminPage() {
             </nav>
 
             {tab === "overview" && <OverviewTab />}
+            {tab === "users" && <UsersTab />}
             {tab === "jobs" && <JobsTab />}
             {tab === "books" && <BooksTab />}
             {tab === "spend" && <SpendTab />}

@@ -5,6 +5,7 @@ import { ArrowLeft, FileText, Upload } from "lucide-react-native";
 import { useState } from "react";
 import {
   ActivityIndicator,
+  Image,
   KeyboardAvoidingView,
   Platform,
   Pressable,
@@ -14,6 +15,7 @@ import {
   TextInput,
   View,
 } from "react-native";
+import type { BookMetadataPreview } from "@aab/contracts";
 
 import { api, messageOf } from "@/api/client";
 import { useAuth } from "@/auth/AuthProvider";
@@ -35,6 +37,7 @@ const LANGUAGES = [
   { value: "tr", label: "Turkish" },
   { value: "ar", label: "Arabic" },
   { value: "hi", label: "Hindi" },
+  { value: "sa", label: "Sanskrit" },
   { value: "ja", label: "Japanese" },
   { value: "zh", label: "Chinese" },
   { value: "ko", label: "Korean" },
@@ -69,6 +72,12 @@ const ACCEPTED = [
 
 type Picked = { uri: string; name: string; mimeType: string; size?: number };
 
+/** `my_great_book.pdf` → "My Great Book", matching the server's filename fallback. */
+function titleFromFilename(name: string): string {
+  const stem = name.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ").trim();
+  return stem.replace(/\b\w/g, (letter) => letter.toUpperCase()) || "Untitled";
+}
+
 export default function UploadScreen() {
   const router = useRouter();
   const queryClient = useQueryClient();
@@ -83,7 +92,32 @@ export default function UploadScreen() {
   const [language, setLanguage] = useState("en");
   const [rights, setRights] = useState(RIGHTS[0]?.value ?? "public_domain_us");
   const [busy, setBusy] = useState(false);
+  const [inspecting, setInspecting] = useState(false);
+  const [preview, setPreview] = useState<BookMetadataPreview | null>(null);
   const [error, setError] = useState("");
+
+  const inspect = async (picked: Picked) => {
+    setInspecting(true);
+    try {
+      const form = new FormData();
+      form.append("file", {
+        uri: picked.uri,
+        name: picked.name,
+        type: picked.mimeType,
+      } as unknown as Blob);
+      form.append("language", language);
+      const meta = await api.inspectBook(form);
+      setPreview(meta);
+      if (meta.title) setTitle(meta.title);
+      if (meta.author) setAuthor(meta.author);
+      if (meta.description) setDescription(meta.description);
+      if (meta.language) setLanguage(meta.language);
+    } catch (err) {
+      setError(messageOf(err));
+    } finally {
+      setInspecting(false);
+    }
+  };
 
   const pick = async () => {
     const result = await DocumentPicker.getDocumentAsync({
@@ -94,13 +128,19 @@ export default function UploadScreen() {
     if (result.canceled) return;
     const asset = result.assets[0];
     if (!asset) return;
-    setFile({
+    const picked = {
       uri: asset.uri,
       name: asset.name,
       mimeType: asset.mimeType || "application/octet-stream",
       size: asset.size,
-    });
+    };
+    setFile(picked);
+    setPreview(null);
+    setTitle(titleFromFilename(picked.name));
+    setAuthor("");
+    setDescription("");
     setError("");
+    void inspect(picked);
   };
 
   const submit = async () => {
@@ -161,7 +201,7 @@ export default function UploadScreen() {
         <EmptyState
           icon={Upload}
           title="Sign in to upload"
-          body="Uploads are private to your account. The first account on a server becomes its administrator."
+          body="Your shelf and listening place stay with your account."
           action="Sign in"
           onAction={() => router.push("/login")}
         />
@@ -192,8 +232,9 @@ export default function UploadScreen() {
           <Text style={styles.eyebrow}>Add to the catalogue</Text>
           <Text style={styles.hero}>New book</Text>
           <Text style={styles.subtitle}>
-            TXT, Markdown, HTML, EPUB, DOCX or text-based PDF. Max 30 MB. Language drives
-            the narrator voice bank, so pick the language the book is written in.
+            TXT, Markdown, HTML, EPUB, DOCX or text-based PDF. Max 30 MB. The language is
+            detected from the text when possible; pick it for Latin-script books so the
+            right voices are chosen.
           </Text>
 
           <Pressable
@@ -215,13 +256,33 @@ export default function UploadScreen() {
             </View>
           </Pressable>
 
+          {file ? (
+            <View style={styles.previewRow}>
+              {preview?.cover_data_url ? (
+                <Image
+                  source={{ uri: preview.cover_data_url }}
+                  style={styles.coverPreview}
+                  accessibilityLabel="Cover found in the file"
+                />
+              ) : null}
+              <Text style={styles.pickerMeta}>
+                {inspecting
+                  ? "Reading metadata…"
+                  : preview?.title || preview?.author || preview?.description
+                    ? "Metadata found in the file. Edit anything before uploading."
+                    : "No embedded metadata; the title comes from the file name."}
+              </Text>
+            </View>
+          ) : null}
+
           <View style={styles.fieldGroup}>
             <TextInput
               value={title}
               onChangeText={setTitle}
-              placeholder="Title (optional)"
+              editable={Boolean(file)}
+              placeholder={file ? "Title" : "Choose a file to name the book"}
               placeholderTextColor={colors.mist500}
-              style={styles.input}
+              style={[styles.input, !file && styles.inputDisabled]}
               accessibilityLabel="Book title"
             />
             <TextInput
@@ -307,19 +368,19 @@ export default function UploadScreen() {
 
           <Pressable
             onPress={() => void submit()}
-            disabled={busy}
-            style={[styles.submit, busy && styles.submitBusy]}
+            disabled={busy || !file}
+            style={[styles.submit, (busy || !file) && styles.submitBusy]}
             accessibilityRole="button"
           >
             {busy ? (
               <>
                 <ActivityIndicator color={colors.ink950} />
-                <Text style={styles.submitText}>Uploading and analysing…</Text>
+                <Text style={styles.submitText}>Uploading and preparing…</Text>
               </>
             ) : (
               <>
                 <Upload color={colors.ink950} size={18} />
-                <Text style={styles.submitText}>Upload & analyse</Text>
+                <Text style={styles.submitText}>Upload & prepare</Text>
               </>
             )}
           </Pressable>
@@ -429,6 +490,21 @@ const styles = StyleSheet.create({
     paddingVertical: 12,
     color: colors.mist100,
     fontSize: type.body,
+  },
+  inputDisabled: {
+    opacity: 0.5,
+  },
+  previewRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.md,
+    marginTop: spacing.md,
+  },
+  coverPreview: {
+    width: 48,
+    height: 68,
+    borderRadius: radius.sm,
+    backgroundColor: colors.ink850,
   },
   positionInput: {
     width: 88,

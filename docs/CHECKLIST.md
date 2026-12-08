@@ -260,6 +260,14 @@ Gate:
       includes ES/FR/HI/IT/JA/PT/ZH voices; Supertonic 3 tags all ten voices for its 31
       languages. Untagged providers are unchanged (`test_language_bank_filters_voice_candidates`,
       `test_ensure_voices_uses_the_book_language_bank`, `test_multilingual_flag_renders`).
+- [x] Content-based language detection: ingest overrides a wrong declared language when
+      the text is dominated by another script (`test_ingest_detects_devanagari_and_uses_hindi_segments`);
+      catalogue imports prefer the clicked card's language, then detect again from the
+      downloaded text (`test_catalogue_card_language_beats_a_wrong_edition_default`).
+- [x] Unsupported-language preflight: ingest and render fail with `unsupported_language`
+      before cast/segment/synthesis work when no real engine speaks the detected language;
+      the fake fallback never counts as support (`test_ingest_stops_before_segments_when_the_engine_cannot_speak_the_text`,
+      `test_tts_preflight_stops_before_synthesis`, `test_fake_fallback_never_claims_language_support`).
 - [x] Series voice continuity: series registry, name/alias matching, first-book voice
       binding, identity merge, admin linking (`python/tests/test_series.py`).
 - [x] Android (Phase 8) — Expo SDK 58 / React Native client in `apps/mobile`:

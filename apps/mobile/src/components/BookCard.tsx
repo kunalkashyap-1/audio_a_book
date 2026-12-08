@@ -2,7 +2,12 @@ import { Pause, Play, Trash2 } from "lucide-react-native";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 
 import { mediaUrl } from "@/api/client";
-import { estimateMinutes, formatLongDuration, languageLabel } from "@/lib/format";
+import {
+  bookStatusLabel,
+  estimateMinutes,
+  formatLongDuration,
+  languageLabel,
+} from "@/lib/format";
 import { colors, radius, spacing, type } from "@/theme/tokens";
 import { Badge } from "./Badge";
 import { CoverTile } from "./CoverTile";
@@ -32,12 +37,12 @@ type Props = {
 };
 
 function statusBadge(book: BookCardBook) {
-  if (book.status === "ready") return null;
-  if (["processing", "rendering", "parsing"].includes(book.status)) {
-    return <Badge label={book.status} tone="gold" />;
+  const label = bookStatusLabel(book.status);
+  if (!label) return null;
+  if (book.status === "failed" || book.status === "dead" || book.status === "cancelled") {
+    return <Badge label={label} tone="rose" />;
   }
-  if (book.status === "failed") return <Badge label="failed" tone="rose" />;
-  return <Badge label={book.status} />;
+  return <Badge label={label} tone="gold" />;
 }
 
 export function BookCard({ book, inLibrary, playing, onOpen, onPlay, onDelete }: Props) {
@@ -84,7 +89,7 @@ export function BookCard({ book, inLibrary, playing, onOpen, onPlay, onDelete }:
             }}
             style={styles.delete}
             accessibilityRole="button"
-            accessibilityLabel={`Remove ${book.title} from your home`}
+            accessibilityLabel={`Delete ${book.title}`}
             hitSlop={8}
           >
             <Trash2 color={colors.mist300} size={14} />
@@ -103,7 +108,7 @@ export function BookCard({ book, inLibrary, playing, onOpen, onPlay, onDelete }:
           {book.chapters} {book.chapters === 1 ? "chapter" : "chapters"}
         </Text>
         <Text style={styles.meta}>·</Text>
-        <Text style={styles.meta}>{minutes ? formatLongDuration(minutes) : "analysing…"}</Text>
+        <Text style={styles.meta}>{minutes ? formatLongDuration(minutes) : "Preparing…"}</Text>
       </View>
       <View style={styles.badges}>
         <Badge label={languageLabel(book.language)} />

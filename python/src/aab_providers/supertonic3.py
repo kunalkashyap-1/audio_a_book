@@ -50,7 +50,7 @@ SUPPORTED_LANGS = {
     "id", "it", "ko", "lt", "lv", "nl", "pl", "pt", "ro", "ru", "sk", "sl", "sv", "tr",
     "uk", "vi", "ja", "na",
 }
-_LANG_ALIASES = {"en-us": "en", "en-gb": "en", "pt-br": "pt", "zh": "na", "cmn": "na",
+_LANG_ALIASES = {"en-us": "en", "en-gb": "en", "pt-br": "pt",
                  "fr-fr": "fr", "es-es": "es"}
 
 
@@ -155,9 +155,14 @@ def _add_to_sys_path(directory: str) -> None:
         sys.path.insert(0, directory)
 
 
+def _language(code: str) -> str:
+    """Base language requested by a line; unsupported codes are not rewritten."""
+    key = (code or "").strip().lower().replace("_", "-")
+    return _LANG_ALIASES.get(key, key.split("-")[0] if key else "")
+
+
 def _lang(code: str) -> str:
-    key = (code or "").strip().lower()
-    key = _LANG_ALIASES.get(key, key.split("-")[0] if key else "")
+    key = _language(code)
     return key if key in SUPPORTED_LANGS else "na"
 
 
@@ -259,6 +264,16 @@ class Supertonic3Provider(TTSProvider):
 
     def synthesize(self, lines: list[TTSLine], voice: Voice) -> list[AudioPart]:
         import numpy as np
+
+        unsupported = sorted({_language(line.lang) for line in lines}
+                             - (SUPPORTED_LANGS - {"na"}))
+        if unsupported:
+            # ``_lang`` would map these to the SDK's ``na`` fallback, which reads the
+            # text with the wrong phonemizer. Fail so the chain/preflight can stop
+            # instead of publishing audio in the wrong language.
+            raise ProviderUnavailable(
+                "supertonic3 cannot narrate " + ", ".join(unsupported)
+                + "; no phonemizer is available for that language")
 
         speed = max(0.7, min(2.0, voice.speed * self.speed))
         parts: list[AudioPart] = []

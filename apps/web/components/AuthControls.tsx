@@ -3,18 +3,23 @@
 import Link from "next/link";
 import { useAuth } from "@/lib/auth";
 
-/**
- * Header auth affordance. The actual sign-in form is the dedicated /login screen;
- * this keeps the header to a single link so it never opens a second, divergent form.
- */
+/** Header auth affordance: account, personal settings and the admin entrance. */
 export function AuthControls() {
   const { user, authEnabled, logout } = useAuth();
+  const admin = !authEnabled || user?.role === "admin";
 
-  if (!authEnabled) {
+  if (!authEnabled && !user) {
     return (
-      <span className="chip" title="Set AAB_JWT_SECRET to enable accounts">
-        single-operator
-      </span>
+      <div className="flex items-center gap-1.5">
+        <span className="chip" title="This library runs without accounts">
+          Single-user
+        </span>
+        {admin && (
+          <Link href="/admin" className="btn-ghost !px-3 !py-1.5">
+            Admin
+          </Link>
+        )}
+      </div>
     );
   }
 
@@ -27,12 +32,31 @@ export function AuthControls() {
   }
 
   return (
-    <div className="flex items-center gap-2">
+    <div className="flex items-center gap-1.5">
+      {admin && (
+        <Link href="/admin" className="btn-ghost !px-2.5 !py-1.5 !text-xs">
+          Admin
+        </Link>
+      )}
+      <Link
+        href="/my-books"
+        className="hidden rounded-full px-2.5 py-1.5 text-xs font-semibold text-mist-300 transition-colors hover:bg-ink-900 hover:text-mist-100 sm:inline"
+      >
+        My books
+      </Link>
+      <Link
+        href="/settings"
+        className="hidden rounded-full px-2.5 py-1.5 text-xs font-semibold text-mist-300 transition-colors hover:bg-ink-900 hover:text-mist-100 sm:inline"
+      >
+        Settings
+      </Link>
       <span className="chip" title={user.email}>
         <Link href="/account" className="hover:text-mist-100">
           {user.email}
         </Link>
-        <span className="font-semibold text-mint-400">{user.role}</span>
+        {user.role === "admin" && (
+          <span className="font-semibold text-mint-400">Admin</span>
+        )}
       </span>
       <button
         type="button"

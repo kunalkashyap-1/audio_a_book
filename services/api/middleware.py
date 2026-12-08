@@ -183,7 +183,7 @@ async def rate_limit(request: Request, call_next: Callable) -> Response:
         return await call_next(request)
     body = {
         "code": "too_many_requests",
-        "message": f"rate limit exceeded for {rule_name}; retry later",
+        "message": "Too many requests. Wait a moment and try again.",
         "retry_after": round(retry_after, 2),
     }
     return JSONResponse(status_code=429, content=body,

@@ -6,8 +6,8 @@ import zipfile
 import pytest
 
 from aab_core import InvalidInput
-from aab_ingest import (detect_format, detect_segment_language, display_title,
-                        html_to_text, markdown_to_text, parse, parse_docx,
+from aab_ingest import (detect_document_language, detect_format, detect_segment_language,
+                        display_title, html_to_text, markdown_to_text, parse, parse_docx,
                         parse_pdf, split_chapters, strip_gutenberg)
 
 SAMPLE = """CHAPTER I
@@ -299,6 +299,11 @@ def test_heading_rejects_prose_and_accepts_labels() -> None:
     assert not is_heading("Chapter IV had been removed by the censor, which annoyed everyone.")
     assert is_heading("Part I")
     assert is_heading("Chapter 12")
+    # OCR keeps sentence punctuation on real labels and hard-wraps prose that starts
+    # with a heading word; both must be told apart.
+    assert is_heading("CHAPTER I.")
+    assert is_heading("CHAPTER IX,")
+    assert not is_heading("letter had she entertained a hope of Wickham’s meaning")
     assert is_heading("EPILOGUE")
 
 
@@ -325,6 +330,24 @@ def test_mixed_script_segments_pick_a_voice_bank() -> None:
     # Latin-script languages keep the book language; short quotes are ignored.
     assert detect_segment_language("Bonjour tout le monde, ceci reste anglais.", "en") == "en"
     assert detect_segment_language("Привет", "en") == "en"
+
+
+def test_document_language_overrides_a_wrong_declared_language() -> None:
+    """Scanned Hindi/Sanskrit imports are routinely declared ``en``; the script wins."""
+    hindi = (
+        "श्रीमद्भागवतमहापुराण में भगवान श्रीकृष्ण ने अर्जुन को कर्म का महत्व बताया। "
+        "यह ग्रंथ संस्कृत और हिन्दी व्याख्या सहित प्रकाशित हुआ है। "
+    ) * 4
+    assert detect_document_language(hindi, "en") == "hi"
+    assert detect_document_language(hindi, "hi") == "hi"
+    # A declared language that uses the same script is preserved, so a genuine Sanskrit
+    # edition surfaces as ``sa`` and can be rejected by the engine preflight instead of
+    # silently being narrated as Hindi.
+    assert detect_document_language(hindi, "sa") == "sa"
+    # Latin-script documents keep the declared language; script cannot tell them apart.
+    assert detect_document_language("A long English sentence about a quiet morning.", "en") == "en"
+    assert detect_document_language("Un long texte français qui reste en français.", "fr") == "fr"
+    assert detect_document_language("Short", "en") == "en"
 
 
 

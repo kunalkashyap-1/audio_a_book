@@ -64,7 +64,7 @@ export async function loadManifest(
 
   const pending = first.data as RenderPending;
   await api.render(chapterId);
-  onStage?.(pending.status || "queued", pending.total ? 0 : undefined);
+  onStage?.("Preparing…", pending.total ? 0 : undefined);
 
   let lastProgress = -1;
   let lastStatus = "";
@@ -80,12 +80,11 @@ export async function loadManifest(
     }
     if (response.status === 200) return response.data as ChapterManifest;
     const info = response.data as RenderPending;
-    // A terminal failure will never produce a manifest; surface the worker's message.
+    // A terminal failure will never produce a manifest.
     if (info.status === "failed" || info.status === "dead"
         || info.status === "cancelled") {
       throw new Error(info.job_error
-        ? `Rendering failed: ${info.job_error}`
-        : "Rendering failed. Try again from the book page.");
+        || "We couldn’t prepare this chapter. Try again from the book page.");
     }
     if (info.progress !== lastProgress || info.status !== lastStatus) {
       lastProgress = info.progress;
@@ -94,9 +93,9 @@ export async function loadManifest(
     }
     const idleMin = Math.floor((Date.now() - lastChangeAt) / 60_000);
     const stage = (info.total
-      ? `rendering ${info.progress}/${info.total}`
-      : info.status || "queued")
-      + (idleMin >= 10 ? ` · no change for ${idleMin} min` : "");
+      ? `Preparing ${info.progress}/${info.total}`
+      : "Preparing audio…")
+      + (idleMin >= 10 ? ` · still working (${idleMin} min)` : "");
     const pct = info.total ? info.progress / info.total : undefined;
     onStage?.(stage, pct);
   }
@@ -146,7 +145,7 @@ export async function startChapter(
     const cached = await cachedManifest(chapterId);
     if (!cached) throw error;
     manifest = cached;
-    options.onStage?.("offline");
+    options.onStage?.("Playing from your downloaded copy.");
   }
   if (!manifest.master_url) throw new Error("This chapter has no audio file yet.");
 

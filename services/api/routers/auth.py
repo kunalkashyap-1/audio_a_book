@@ -13,8 +13,9 @@ from fastapi import APIRouter, Depends, Request, Response
 
 from aab_core import Settings
 from services.api.dependencies import get_caller, get_engine, get_settings, require_user
-from services.api.schemas.auth import (Credentials, MobileTokenPair, PasswordChange,
-                                       RefreshToken, TokenPair, UserOut)
+from services.api.schemas.auth import (AuthStatus, Credentials, MobileTokenPair,
+                                       PasswordChange, RefreshToken, TokenPair,
+                                       UserOut)
 from services.api.services import auth as auth_service
 
 router = APIRouter(tags=["auth"])
@@ -38,6 +39,13 @@ def _clear_refresh_cookie(response: Response) -> None:
 def _client_ip(request: Request) -> str | None:
     client = request.client
     return client.host if client else None
+
+
+@router.get("/status", response_model=AuthStatus)
+def status(request: Request, settings: Settings = Depends(get_settings)) -> dict:
+    """Cheap 200 for clients deciding whether to attempt a session restore."""
+    return {"accounts_enabled": bool(settings.jwt_secret),
+            "signed_in": bool(request.cookies.get("aab_refresh"))}
 
 
 @router.post("/register", status_code=201, response_model=TokenPair)
@@ -124,6 +132,13 @@ def mobile_logout(payload: RefreshToken,
 def me(request: Request, caller=Depends(require_user),
        engine=Depends(get_engine)) -> dict:
     return auth_service.me(engine, caller.user_id)
+
+
+@router.post("/onboarding/complete", response_model=UserOut)
+def complete_onboarding(caller=Depends(require_user),
+                        engine=Depends(get_engine)) -> dict:
+    """The account has seen the introductory guide. Idempotent."""
+    return auth_service.complete_onboarding(engine, caller.user_id)
 
 
 @router.get("/export")

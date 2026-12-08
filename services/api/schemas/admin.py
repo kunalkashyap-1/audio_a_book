@@ -57,6 +57,7 @@ class AdminWork(BaseModel):
     rights_basis: str
     shareable: bool
     owner_id: str | None
+    owner_email: str | None = None
     status: str
     chapters: int
     created_at: datetime
@@ -399,6 +400,37 @@ class LLMConfigPage(BaseModel):
     providers: list[LLMProviderInfo]
     routes: list[LLMRouteInfo]
     tasks: list[str]
+    # Whether accounts without a private provider may use the admin-managed routes.
+    shared_access: bool = True
+    # Account-owned providers, for operator oversight. Keys are never included.
+    user_configs: list["AdminUserLLMConfig"] = Field(default_factory=list)
+
+
+class AdminUserLLMConfig(BaseModel):
+    user_id: str
+    email: str
+    role: str
+    kind: str
+    base_url: str
+    model: str
+    has_key: bool
+    key_hint: str | None = None
+    timeout_s: float
+    max_tokens: int
+    context_window: int | None = None
+    enabled: bool = True
+    updated_at: datetime
+
+
+class LLMSharedAccessSet(BaseModel):
+    enabled: bool
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class LLMSharedAccessInfo(BaseModel):
+    key: str
+    enabled: bool
+    updated_at: datetime
 
 
 class LLMProbeResult(BaseModel):
@@ -409,6 +441,35 @@ class LLMProbeResult(BaseModel):
     routed_via: str | None = None
     # Redacted reasoning-off discovery report: knob names and token counts only.
     reasoning: dict | None = None
+
+
+# ---------------------------------------------------------------- shared-model quotas
+
+class SharedModelQuotaInfo(BaseModel):
+    books_per_week: int
+    chapters_per_day: int
+
+
+class AdminUserQuota(BaseModel):
+    user_id: str
+    email: str
+    role: str
+    own_provider: bool
+    books_used: int
+    book_resets_at: datetime | None = None
+    chapters_used: int
+    chapter_resets_at: datetime | None = None
+
+
+class SharedModelQuotaPage(BaseModel):
+    limits: SharedModelQuotaInfo
+    items: list[AdminUserQuota]
+
+
+class SharedModelQuotaSet(BaseModel):
+    books_per_week: int = Field(ge=1, le=100)
+    chapters_per_day: int = Field(ge=1, le=1000)
+    reason: str | None = Field(default=None, max_length=500)
 
 
 # ---------------------------------------------------------------- TTS providers

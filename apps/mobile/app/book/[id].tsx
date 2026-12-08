@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   BookOpen,
   Check,
+  ChevronDown,
   Download,
   Headphones,
   ListMusic,
@@ -34,7 +35,7 @@ import {
   downloadedChapterIds,
   removeAllDownloads,
 } from "@/lib/downloads";
-import { chapterLabel, formatWords, languageLabel } from "@/lib/format";
+import { chapterLabel, bookStatusLabel, formatWords, languageLabel, timeUntil } from "@/lib/format";
 import { loadManifest } from "@/playback/player";
 import { colors, radius, spacing, type } from "@/theme/tokens";
 
@@ -75,7 +76,7 @@ export default function BookDetailScreen() {
 
   const toggleLibrary = useMutation({
     mutationFn: async () => {
-      if (!user) throw new Error("sign in first");
+      if (!user) throw new Error("Sign in to keep a book on your shelf.");
       if (inLibrary) await api.libraryRemove(id as string);
       else await api.libraryAdd(id as string);
     },
@@ -86,7 +87,18 @@ export default function BookDetailScreen() {
 
   const generate = useMutation({
     mutationFn: () => api.generate(id as string),
-    onSuccess: () => {
+    onSuccess: (result) => {
+      if (result.deferred > 0) {
+        Alert.alert(
+          "Chapter limit reached",
+          `${result.jobs_created} chapter${result.jobs_created === 1 ? "" : "s"} queued. ` +
+            `${result.deferred} more can be prepared after your shared-model limit resets` +
+            (result.chapter_resets_at
+              ? ` in ${timeUntil(result.chapter_resets_at)}`
+              : "") +
+            ". Add your own provider in Settings → Narration AI to remove the limit.",
+        );
+      }
       void queryClient.invalidateQueries({ queryKey: ["book", id] });
     },
   });
@@ -99,7 +111,7 @@ export default function BookDetailScreen() {
       void queryClient.invalidateQueries({ queryKey: ["hidden"] });
       router.replace("/");
     },
-    onError: (err) => Alert.alert("Could not remove book", messageOf(err)),
+    onError: (err) => Alert.alert("Couldn’t delete book", messageOf(err)),
   });
 
   const confirmHide = () => {
@@ -109,14 +121,27 @@ export default function BookDetailScreen() {
     }
     const title = detail.data?.work.title ?? "this book";
     Alert.alert(
-      "Remove from your home?",
-      `“${title}” disappears from Browse and your shelf. It stays available to other listeners, and you can restore it from your Library. Its audio is kept.`,
+      "Delete this book?",
+      `“${title}” will be deleted from your library and Browse. You can restore it later from your Library.`,
       [
         { text: "Cancel", style: "cancel" },
-        { text: "Remove", style: "destructive", onPress: () => hide.mutate() },
+        { text: "Delete", style: "destructive", onPress: () => hide.mutate() },
       ],
     );
   };
+
+  const [voiceChapter, setVoiceChapter] = useState<number | null>(null);
+  const setNarration = useMutation({
+    mutationFn: ({ ordinal, characterId }: { ordinal: number; characterId: string | null }) =>
+      characterId
+        ? api.setMyNarration(id as string, ordinal, characterId)
+        : api.clearMyNarration(id as string, ordinal),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["book", id] });
+      void queryClient.invalidateQueries({ queryKey: ["myBooks"] });
+    },
+    onError: (err) => Alert.alert("Couldn’t change the narration voice", messageOf(err)),
+  });
 
   const [downloadStage, setDownloadStage] = useState("");
   const downloads = useQuery({
@@ -129,7 +154,7 @@ export default function BookDetailScreen() {
   const downloadBook = useMutation({
     mutationFn: async () => {
       const chapters = (detail.data?.chapters ?? []).filter(isPlayable);
-      if (!chapters.length) throw new Error("No rendered chapters to download yet.");
+      if (!chapters.length) throw new Error("There aren’t any prepared chapters to download yet.");
       let done = 0;
       for (const chapter of chapters) {
         setDownloadStage(`Downloading ${done + 1}/${chapters.length}…`);
@@ -207,6 +232,9 @@ export default function BookDetailScreen() {
   }
 
   const { work, chapters, cast, needs_attention: needsAttention } = detail.data;
+  const engineMismatch = detail.data.engine_mismatch;
+  const voiceModel = detail.data.voice_model_family;
+  const activeModel = detail.data.active_model_family;
   const cover = work.cover_url ? mediaUrl(work.cover_url) : null;
   const totalChapters = chapters.length;
   const ready = chapters.filter(isPlayable).length;
@@ -237,7 +265,12 @@ export default function BookDetailScreen() {
               {work.series_title ? (
                 <Badge label={`${work.series_title} · ${work.series_position ?? "?"}`} />
               ) : null}
-              <Badge label={work.status} tone={work.status === "ready" ? "accent" : "gold"} />
+              {bookStatusLabel(work.status) ? (
+                <Badge
+                  label={bookStatusLabel(work.status) ?? ""}
+                  tone={work.status === "ready" ? "accent" : "gold"}
+                />
+              ) : null}
             </View>
             <Text style={styles.meta}>
               {totalChapters} {totalChapters === 1 ? "chapter" : "chapters"} ·{" "}
@@ -264,7 +297,7 @@ export default function BookDetailScreen() {
               <Headphones color={colors.ink950} size={18} />
             )}
             <Text style={styles.playText}>
-              {ready > 0 ? "Play" : "Generate audiobook"}
+              {ready > 0 ? "Play" : "Prepare audiobook"}
             </Text>
           </Pressable>
           <Pressable
@@ -290,7 +323,7 @@ export default function BookDetailScreen() {
             onPress={() => generate.mutate()}
             style={styles.iconButton}
             accessibilityRole="button"
-            accessibilityLabel="Generate all chapters"
+            accessibilityLabel="Prepare all chapters"
             disabled={generate.isPending}
           >
             <RefreshCw color={colors.mist300} size={17} />
@@ -299,7 +332,7 @@ export default function BookDetailScreen() {
             onPress={confirmHide}
             style={styles.iconButton}
             accessibilityRole="button"
-            accessibilityLabel="Remove this book from your home"
+            accessibilityLabel="Delete this book"
             disabled={hide.isPending}
           >
             <Trash2 color={colors.mist300} size={17} />
@@ -312,7 +345,7 @@ export default function BookDetailScreen() {
             disabled={downloadBook.isPending || !ready}
             style={[styles.downloadButton, (!ready || downloadBook.isPending) && styles.downloadDisabled]}
             accessibilityRole="button"
-            accessibilityLabel="Download rendered chapters for offline listening"
+            accessibilityLabel="Download prepared chapters for offline listening"
           >
             {downloadBook.isPending ? (
               <ActivityIndicator color={colors.mint300} size="small" />
@@ -342,8 +375,14 @@ export default function BookDetailScreen() {
         ) : null}
         {needsAttention ? (
           <Text style={styles.warning}>
-            Some voices came from the deterministic fallback. Check the cast in the web app
-            before sharing this book.
+            Some voices need a review. You can listen now, or prepare the audio again later.
+          </Text>
+        ) : null}
+        {engineMismatch ? (
+          <Text style={styles.warning}>
+            The speech engine changed. These voices were cast for {voiceModel ?? "another engine"}
+            , but the engine now is {activeModel ?? "different"}. Prepare the chapters again to
+            refresh the audio.
           </Text>
         ) : null}
 
@@ -401,6 +440,94 @@ export default function BookDetailScreen() {
             </View>
           </>
         ) : null}
+
+        {detail.data.owned_by_me ? (
+          <>
+            <View style={styles.sectionHeader}>
+              <Text style={styles.sectionTitle}>Narration voices</Text>
+            </View>
+            <Text style={styles.narrationHint}>
+              Who reads the prose of each chapter. Your choice applies only to your
+              account; clearing it uses the library default.
+            </Text>
+          </>
+        ) : null}
+        {detail.data.owned_by_me ? chapters.map((chapter) => {
+          const expanded = voiceChapter === chapter.ordinal;
+          return (
+            <View key={`voice-${chapter.id}`} style={styles.voiceBlock}>
+              <Pressable
+                onPress={() => setVoiceChapter(expanded ? null : chapter.ordinal)}
+                style={styles.voiceRow}
+                accessibilityRole="button"
+                accessibilityLabel={`Narration voice for chapter ${chapter.ordinal + 1}`}
+              >
+                <View style={styles.chapterBody}>
+                  <Text style={styles.chapterTitle} numberOfLines={1}>
+                    {chapter.ordinal + 1}. {chapter.title || `Chapter ${chapter.ordinal + 1}`}
+                  </Text>
+                  <Text style={styles.chapterMeta} numberOfLines={1}>
+                    {chapter.narration_override_character ??
+                      chapter.narration_character ??
+                      "automatic"}
+                    {chapter.narration_override_source === "user"
+                      ? " · your choice"
+                      : chapter.narration_override_source === "global"
+                        ? " · library default"
+                        : chapter.narration_mode
+                          ? ` · ${chapter.narration_mode}`
+                          : ""}
+                  </Text>
+                </View>
+                <ChevronDown
+                  color={colors.mist400}
+                  size={16}
+                  style={expanded ? styles.chevronOpen : undefined}
+                />
+              </Pressable>
+              {expanded ? (
+                <View style={styles.voiceChips}>
+                  <Pressable
+                    onPress={() =>
+                      setNarration.mutate({ ordinal: chapter.ordinal, characterId: null })
+                    }
+                    disabled={setNarration.isPending}
+                    style={[
+                      styles.voiceChip,
+                      !chapter.narration_override_character_id && styles.voiceChipActive,
+                    ]}
+                    accessibilityRole="button"
+                  >
+                    <Text style={styles.chapterMeta}>Automatic</Text>
+                  </Pressable>
+                  {cast
+                    .filter((member) => member.character_id)
+                    .map((member) => {
+                      const active =
+                        chapter.narration_override_character_id === member.character_id;
+                      return (
+                        <Pressable
+                          key={member.profile_id}
+                          onPress={() =>
+                            setNarration.mutate({
+                              ordinal: chapter.ordinal,
+                              characterId: member.character_id,
+                            })
+                          }
+                          disabled={setNarration.isPending}
+                          style={[styles.voiceChip, active && styles.voiceChipActive]}
+                          accessibilityRole="button"
+                          accessibilityState={{ selected: active }}
+                        >
+                          <Text style={styles.chapterMeta}>{member.name}</Text>
+                        </Pressable>
+                      );
+                    })}
+                </View>
+              ) : null}
+            </View>
+          );
+        }) : null}
       </ScrollView>
     </Screen>
   );
@@ -629,6 +756,46 @@ const styles = StyleSheet.create({
     backgroundColor: colors.ink900,
     borderRadius: radius.lg,
     paddingHorizontal: spacing.md,
+  },
+  narrationHint: {
+    color: colors.mist500,
+    fontSize: type.caption,
+    lineHeight: 18,
+    marginBottom: spacing.sm,
+  },
+  voiceBlock: {
+    backgroundColor: colors.ink900,
+    borderRadius: radius.md,
+    marginBottom: spacing.xs,
+    overflow: "hidden",
+  },
+  voiceRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.sm,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
+  },
+  chevronOpen: {
+    transform: [{ rotate: "180deg" }],
+  },
+  voiceChips: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: spacing.xs,
+    paddingHorizontal: spacing.md,
+    paddingBottom: spacing.md,
+  },
+  voiceChip: {
+    borderWidth: 1,
+    borderColor: colors.ink700,
+    borderRadius: radius.pill,
+    paddingHorizontal: spacing.md,
+    paddingVertical: 5,
+  },
+  voiceChipActive: {
+    borderColor: colors.mint400,
+    backgroundColor: "rgba(30, 215, 96, 0.12)",
   },
   castRow: {
     flexDirection: "row",

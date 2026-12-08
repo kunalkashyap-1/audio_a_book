@@ -114,6 +114,16 @@ voices for every line. Kokoro ships English, Spanish, French, Hindi, Italian, Ja
 Portuguese and Mandarin presets; Supertonic 3's ten voices cover its 31 supported
 languages. An untagged bank (including the deterministic fake) behaves exactly as before.
 
+The language itself is detected from the document text, not only from the upload form or
+catalogue metadata: a strongly non-Latin script (Devanagari, Cyrillic, Arabic, CJK, …)
+overrides a wrong declared language, so a scanned Hindi/Sanskrit import tagged `en` is
+stored and narrated as `hi`. Detection always runs at ingest; the flag only governs
+voice-bank switching for mixed-language books. Before any TTS compute starts, the worker
+checks every segment language against the active engine chain and fails the job with
+`unsupported_language` (in Admin → Jobs/API errors) when no real engine has a phonemizer
+for it. The deterministic fake never counts as language support, so an unsupported book
+cannot silently "succeed" with beeps.
+
 ### Choosing the TTS engine and device (Admin → Speech synthesis)
 
 Speech synthesis is a **dynamic registry mirroring the LLM one**: providers and the
@@ -189,6 +199,40 @@ EPUB covers are cached next to the work at `var/media/books/<work>/cover.<ext>`;
 imports cache the Gutenberg cover too. Books without cover art get a deterministic gradient
 tile derived from the title, so the grid never shows an empty hole.
 
+Before an upload is stored, `POST /api/v1/books/inspect` reads the document's own metadata
+and the upload form shows it for confirmation: title, author, description, language and a
+cover. EPUB uses its OPF metadata and cover image; DOCX uses `docProps/core.xml` and its
+first embedded image; PDF uses its Info dictionary and renders page 1 as the cover when
+poppler is installed; HTML uses `<title>` and the author/description meta tags; Markdown
+uses its first heading. TXT has none, so the form prefills the title from the file name.
+The title field stays disabled until a file is chosen, and whatever the user confirms is
+what gets stored.
+
+The home page keeps **All books** as the single catalogue grid and adds discovery
+rails above it: **Latest additions** (newest local works), **Hot right now**
+(most-downloaded Project Gutenberg), **Trending now** (Open Library's daily trending) and
+**Latest public releases** (newest publicly readable Open Library scans), plus a source
+search across Project Gutenberg / Gutendex, Standard Ebooks, Open Library and the Internet
+Archive. Only publicly readable, importable items are listed: Open Library requires a
+public scan, the Internet Archive an OCR text file outside its lending collections, and
+Gutenberg a plain-text edition. The **Add a book** panel sits directly under the search box,
+with no upload form at the bottom of the page. Remote rails come from
+`GET /api/v1/catalogue/highlights` and are fetched
+concurrently with short timeouts: an unreachable source yields an empty rail instead of a
+broken home page. Result cards carry the provider name, cover image and a short teaser when
+the source provides them. Covers are fetched and cached by the API at
+`GET /api/v1/catalogue/cover?url=` (allowlisted provider hosts only, every redirect hop
+validated), so browsers never contact third parties and cannot be blocked by their
+network or CSP. Signed-in users can import a result with
+`POST /api/v1/catalogue/import`; the worker downloads the edition, and the work belongs to
+the importing account, so it lands in their catalogue and library (with its preparation
+status on the card) and counts toward their shared-model allowance. The card's title and
+author travel with the job, so a sparsely labelled scan still imports under the name the
+user clicked. `GET /api/v1/catalogue/search?q=` returns `source_name` alongside each result so
+the UI can label where a book comes from. Internet Archive imports only accept items with a
+publicly downloadable text file: lending-library items (the ones that answer HTTP 401) are
+skipped rather than failing as a job.
+
 To exercise every format by hand:
 
 ```bash
@@ -251,16 +295,56 @@ access token as `Authorization: Bearer <token>`. Uploads made by a signed-in use
 `owner_id`, so private works are visible to that owner, to admins and to the operator
 token, and to nobody else.
 
-**Nothing is usable while signed out.** The Spotify-style web app gates every route behind
-login; the only public route is `/login`. `AAB_JWT_SECRET` (>= 32 bytes) is required for
-accounts; with no key the instance reports `403 auth_disabled`, offers no way to sign in,
-and renders nothing. The **public catalog** lists shareable public-domain works for any
-signed-in user (plus that user's own uploads); nothing is shown without a login.
+**Nothing is usable while signed out.** When accounts are enabled, the Spotify-style web app
+gates every route behind login; the only public route is `/login`. With `AAB_JWT_SECRET`
+unset the instance runs in single-operator mode: no sign-in screen is offered and the
+catalogue, uploads and playback remain available without an account. The **public catalog**
+lists shareable public-domain works to anyone (and a signed-in user also sees their own
+uploads).
 
 Signed-in users also get `/api/v1/library/` (their shelf) and `/api/v1/library/progress/…`
-(listening position per chapter), both scoped to the authenticated user. When
-`AAB_JWT_SECRET` is unset, these account routes return `403 auth_disabled` and nothing is
-usable without signing in (the web app renders nothing until login).
+(listening position per chapter), both scoped to the authenticated user. `GET
+/api/v1/me/books` is their **My books** view: every work the account owns, including ones it
+deleted, with `deleted_at` so the client can offer a restore. Each entry also summarises the
+cast voices, the engine they were voiced for, whether that still matches the active speech
+engine (`engine_mismatch`), and the chapter narration mode. `PUT`/`DELETE
+/api/v1/me/books/{book}/chapters/{ordinal}/narration` set or clear **this account's**
+narration voice for a chapter: the account's choice wins, and clearing it falls back to the
+operator's global override or the automatic decision. The one-time introductory guide
+is remembered per account through `POST /api/v1/auth/onboarding/complete` (idempotent;
+`onboarding_complete` appears on every user object).
+
+Live activity keeps the interface current without reloads: `GET /api/v1/events` streams
+Server-Sent Events for every job change belonging to the caller (all jobs for an admin) and
+`GET /api/v1/events/poll?since=` returns the same events with a cursor for clients without
+EventSource (React Native). The web app refreshes the catalogue and the open book from the
+stream; the Android app polls it while in the foreground. Both feed off the `jobs` table, so
+no extra broker is needed and a reconnect never misses a terminal state.
+
+Account-scoped narration settings live under `/api/v1/me/llm`:
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /llm/config` | Whether the account has its own provider, the shared model it would inherit, and whether it can prepare books |
+| `PUT /llm/config` | Save one provider + model for this account (the API key is write-only) |
+| `DELETE /llm/config` | Remove the account's provider and fall back to the shared model when available |
+| `POST /llm/probe` | Test the account's saved provider without revealing its key |
+
+An account's provider serves every AI task for that account's books and never affects anyone
+else's. With no provider of its own, an account uses the admin-managed routes while the
+administrator leaves sharing on; see [Admin-managed LLM providers](#admin-managed-llm-providers).
+When `AAB_JWT_SECRET` is unset, account routes return `403 auth_disabled`; they are simply
+inactive in single-operator mode.
+
+Shared-model use is rationed per account with two rolling windows that apply together:
+**one book per week** and **two chapters per day** by default. Uploading (ingest) or
+preparing a work counts as its book; rendering a chapter's audio counts as a chapter, and a
+chapter that already counts can be re-rendered for free. A job that ends failed, cancelled
+or dead returns its slot. Accounts with their own provider, administrators and the operator
+token are exempt. `GET /api/v1/me/llm/config` returns the allowance and the next reset under
+`quota`, and Settings → Narration AI shows the countdown; a request over the limit answers
+`429` with `kind` and `resets_at` in the error body. The administrator edits the global
+numbers in **Admin → Users**, where each account's current usage is also listed.
 
 ### Next.js web app (optional build)
 
@@ -323,18 +407,20 @@ routes are open):
 |---|---|
 | Overview | `GET /overview` — queue/job/work counts, active provider, recent actions |
 | Jobs | `GET /jobs` (state/kind filters + paging), `GET /jobs/{id}` (event timeline), `POST /jobs/{id}/retry`, `POST /jobs/{id}/cancel` |
-| Books | `GET /works` (includes private works), `PATCH /works/{id}` — `shareable` and `status` only |
+| Books | `GET /works` (every work with owner id/email and processing detail), `PATCH /works/{id}` — `shareable` and `status` only |
 | Flags | `GET /flags`, `PUT /flags/{key}`, `DELETE /flags/{key}` |
 | Spend | `GET/PUT/DELETE /budgets` — per-book and global caps with used-generation totals |
 | Kill switch | `GET/PUT /kill-switch` — `normal`, `cache_only`, `hard_stop` |
 | Series | `GET /series`, `PUT /works/{id}/series`, `POST /series/{id}/characters/{source}/merge` |
+| Language models | `GET /llm/config` (providers, routes, shared access, account providers), provider create/update/delete/probe/models, `PUT /llm/routes/{task}`, `POST /llm/routes/{task}/probe`, `PUT /llm/shared-access`, `POST /llm/users/{id}/probe` |
+| Quotas | `GET /quota` (global shared-model limits + per-account rolling usage), `PUT /quota` |
 | Providers | `GET /providers` — read-only local registry |
 
 Retries apply to `failed`/`cancelled`/`dead` jobs and reset attempts; cancellation applies to
 `queued`/`failed`/`dead` jobs (running jobs cannot be interrupted — no cooperative worker
 cancellation in this version). Every mutation appends an `admin_audit` row with actor, before,
 after and reason in the same transaction. The web UI requires a typed reason for every
-mutation. Full audit browsing, provider routing and cast approval remain future work.
+mutation. Full audit browsing and cast approval remain future work.
 
 ## Production
 
@@ -556,6 +642,29 @@ Four tasks are routed independently:
 | `cast` | Final cast verification and persona hints | a capable route |
 | `attribution` | Lazy per-chapter speaker attribution (dialogue + narration) | the `cast` route unless changed |
 
+Accounts can connect **one provider of their own** in **Settings → Narration AI** (web) or
+**Settings → Narration AI** (Android). It serves every task for that account's books, and the
+worker resolves it from the job's requester, so two people can prepare books at the same time
+with different models. Admin accounts and operator-run jobs always use the shared routes.
+`llm.shared_access` (default on, toggled in **Admin → Language models → Shared model
+access**) lets accounts without their own provider inherit those routes. Turning it off
+leaves such accounts unable to prepare books until they connect their own provider. The admin
+console lists connected account providers with their address, model and key hint for
+oversight, never the key itself, and can test one without exposing it.
+
+Normal accounts may point at a LAN or hosted endpoint. To protect the server's private
+network, their addresses are checked against loopback, private, link-local and reserved
+ranges; a self-hoster whose model lives on the LAN can opt out with
+`AAB_LLM_ALLOW_PRIVATE_URLS=1`. The administrator's own provider URLs are trusted as before.
+
+Shared-model use is capped per account (see [Accounts](#accounts-still-0)): one book per
+rolling week and two chapters per rolling day by default, both active at once. Uploads and
+ingest count toward the book limit, chapter audio counts toward the chapter limit, and a
+terminal job failure returns the slot. The numbers are global, edited in **Admin → Users**,
+and stored as the `quota.shared_books_per_week` and `quota.shared_chapters_per_day` feature
+flags. A generation request queues as many chapters as the allowance permits and reports the
+rest as `deferred` with the next reset time.
+
 A route has an optional, explicit fallback. `cast` **never** silently falls back to a different
 provider: a wrong voice is worse than the neutral base voice, so a failed call goes to the
 deterministic conservative path and the book is flagged for attention. Auth failures never
@@ -603,6 +712,7 @@ Validated against the real book: OCR of pages 1–5 returns the full chapter lis
 | `AAB_OLLAMA_BASE_URL` / `AAB_LLM_MODEL` | `http://127.0.0.1:11434` / `lfm3-omni:2b` | Bootstrap local provider and model (admin-managed routes take over at runtime) |
 | `AAB_OLLAMA_TIMEOUT` | `600` | Per-call timeout (vision OCR is slow) |
 | `AAB_LLM_BASE_URL` / `AAB_LLM_MODEL` / `AAB_LLM_API_KEY` | — | Legacy bootstrap for `llama_server`; prefer **Admin → Language models** (keys are encrypted at rest) |
+| `AAB_LLM_ALLOW_PRIVATE_URLS` | off | Let normal accounts point their own provider at loopback/private/LAN addresses; leave off unless the model server is on your network |
 | `AAB_OCR_PROVIDER` | `auto` | `auto`, `ollama` (vision) or `tesseract` |
 | `AAB_SEARCH_URL` / `AAB_SEARCH_LIMIT` | — / `5` | SearxNG endpoint for the character base set (else DuckDuckGo HTML) |
 | `AAB_LLM_SCAN_WINDOW` / `AAB_LLM_SCAN_FULL` | `5` / `0` | Pages per LLM call; `1` scans to the end of the book |

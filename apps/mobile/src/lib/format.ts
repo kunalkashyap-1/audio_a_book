@@ -7,6 +7,20 @@ export function formatMs(ms: number): string {
 
 export const WORDS_PER_MINUTE = 155;
 
+/** "5 minutes" / "3 hours" / "2 days" until an ISO instant, for quota resets. */
+export function timeUntil(value: string | null | undefined): string {
+  if (!value) return "";
+  const ms = new Date(value).getTime() - Date.now();
+  if (Number.isNaN(ms)) return "";
+  if (ms <= 0) return "now";
+  const minutes = Math.ceil(ms / 60_000);
+  if (minutes < 60) return `${minutes} minute${minutes === 1 ? "" : "s"}`;
+  const hours = Math.ceil(minutes / 60);
+  if (hours < 24) return `${hours} hour${hours === 1 ? "" : "s"}`;
+  const days = Math.ceil(hours / 24);
+  return `${days} day${days === 1 ? "" : "s"}`;
+}
+
 export function estimateMinutes(words: number): number {
   return Math.max(1, Math.round(words / WORDS_PER_MINUTE));
 }
@@ -29,19 +43,37 @@ export function formatWords(words: number): string {
 export function chapterLabel(chapter: ChapterState): string {
   switch (chapter.status) {
     case "ready":
-      return "ready";
+      return "Ready";
     case "rendering":
-      return chapter.total ? `${chapter.progress}/${chapter.total}` : "rendering";
+      return chapter.total ? `Preparing ${chapter.progress}/${chapter.total}` : "Preparing audio…";
     case "ready_with_gaps":
-      return "ready (gaps)";
+      return "Ready · some parts missing";
     case "processing":
-      return "processing…";
+      return "Reading…";
     case "empty":
-      return "empty";
+      return "No text found";
     case "not_started":
-      return "not started";
+      return "Not started";
+    case "failed":
+    case "dead":
+    case "cancelled":
+      return "Couldn’t prepare";
     default:
-      return chapter.status;
+      return "Preparing…";
+  }
+}
+
+/** Friendly badge for a whole book, or null when it is ready and needs no badge. */
+export function bookStatusLabel(status: string): string | null {
+  switch (status) {
+    case "ready":
+      return null;
+    case "failed":
+    case "dead":
+    case "cancelled":
+      return "Couldn’t prepare";
+    default:
+      return "Preparing…";
   }
 }
 

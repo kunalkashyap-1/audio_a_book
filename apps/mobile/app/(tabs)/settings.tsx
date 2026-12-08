@@ -1,9 +1,15 @@
 import { useRouter } from "expo-router";
 import Constants from "expo-constants";
-import { ChevronRight, LogIn, LogOut, Server, Upload, User } from "lucide-react-native";
+import {
+  ChevronRight,
+  LogIn,
+  LogOut,
+  Sparkles,
+  Upload,
+  User,
+} from "lucide-react-native";
 import { Alert, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 
-import { API_BASE, API_CONFIG_ERROR } from "@/api/client";
 import { useAuth } from "@/auth/AuthProvider";
 import { Header } from "@/components/Header";
 import { Screen } from "@/components/Screen";
@@ -62,7 +68,7 @@ export default function SettingsScreen() {
               <Text style={styles.secondary}>
                 {authEnabled
                   ? "Sign in to sync your shelf, bookmarks and place across devices."
-                  : "This server has accounts disabled, so it is running in single-operator mode."}
+                  : "Accounts are turned off for this library. Your listening stays on this device."}
               </Text>
               {authEnabled ? (
                 <Pressable
@@ -93,25 +99,26 @@ export default function SettingsScreen() {
             <ChevronRight color={colors.mist500} size={17} style={styles.chevron} />
           </Pressable>
           <Text style={styles.secondary}>
-            TXT, Markdown, HTML, EPUB, DOCX and text-based PDF. Uploads are private to your
-            account.
+            TXT, Markdown, HTML, EPUB, DOCX and text-based PDF. Pick the rights that apply
+            to each book you upload.
           </Text>
         </View>
 
         <View style={styles.card}>
           <View style={styles.cardTitle}>
-            <Server color={colors.mint400} size={18} />
-            <Text style={styles.cardHeading}>Server</Text>
+            <Sparkles color={colors.mint400} size={18} />
+            <Text style={styles.cardHeading}>Narration AI</Text>
           </View>
-          <Text style={styles.primary} selectable>
-            {API_BASE}
-          </Text>
-          {API_CONFIG_ERROR ? (
-            <Text style={styles.error}>{API_CONFIG_ERROR}</Text>
-          ) : null}
+          <Pressable
+            onPress={() => (user ? router.push("/narration") : router.push("/login"))}
+            style={styles.rowButton}
+            accessibilityRole="button"
+          >
+            <Text style={styles.rowLabel}>Choose your narration AI</Text>
+            <ChevronRight color={colors.mist500} size={17} style={styles.chevron} />
+          </Pressable>
           <Text style={styles.secondary}>
-            Set EXPO_PUBLIC_API_URL when building for a physical device. Android emulators
-            reach the host through 10.0.2.2. Release builds require an HTTPS URL.
+            Use the shared model or connect your own provider for the books you add.
           </Text>
         </View>
 

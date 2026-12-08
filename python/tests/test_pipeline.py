@@ -9,6 +9,7 @@ import sqlalchemy as sa
 import aab_db as db
 from aab_jobs import drain
 from aab_llm.client import ChatClient
+from aab_providers.fake import FakeProvider
 from aab_tts import POLICY_VERSION, render_key, speakable
 from services.worker.worker.jobs.common import get_provider
 from services.worker.worker.main import HANDLERS
@@ -48,6 +49,77 @@ def count_renders(engine) -> int:
     with engine.connect() as conn:
         return int(conn.execute(
             sa.select(sa.func.count()).select_from(db.audio_renders)).scalar_one())
+
+
+HINDI = (
+    "अध्याय एक\n\n"
+    "यह एक लंबा हिन्दी गद्य है जिसमें भगवान श्रीकृष्ण के उपदेशों का वर्णन किया गया है। "
+    "मनुष्य को अपने कर्तव्य का पालन करते हुए कर्म में स्थिर रहना चाहिए। "
+    "जो व्यक्ति फल की चिंता छोड़कर कर्म करता है, वही सच्चा योगी कहलाता है।\n\n"
+    "दूसरा अनुच्छेद भी हिन्दी में लिखा गया है और इसमें पर्याप्त अक्षर हैं। "
+    "यह पाठ संस्कृत श्लोकों और हिन्दी व्याख्या का मिश्रण है। "
+    "श्रीमद्भागवतमहापुराण में भक्ति और ज्ञान का विस्तार से वर्णन मिलता है।\n"
+)
+
+
+class _EnglishOnlyProvider(FakeProvider):
+    """A real engine that reports support for English only."""
+
+    is_fake = False
+
+    def capabilities(self) -> dict:
+        caps = super().capabilities()
+        caps["languages"] = ["en"]
+        return caps
+
+
+def test_ingest_detects_devanagari_and_uses_hindi_segments(engine, settings,
+                                                            tmp_path) -> None:
+    source = tmp_path / "hindi.txt"
+    source.write_text(HINDI)
+    seeded = seed_book(engine, settings, source)  # upload form declared English
+    drain(engine, settings.worker_id, HANDLERS, settings)
+
+    with engine.connect() as conn:
+        work = db.get_work(conn, seeded["work"]["id"])
+        revision = db.get_revision(conn, seeded["revision"]["id"])
+        chapters = db.list_chapters(conn, work["id"])
+        segments = db.chapter_segments(conn, chapters[0]["id"])
+
+    assert work["language"] == "hi"
+    assert revision["language"] == "hi"
+    assert work["status"] == "ready"
+    assert segments
+    assert {segment["language"] for segment in segments} == {"hi"}
+
+
+def test_ingest_stops_before_segments_when_the_engine_cannot_speak_the_text(
+    engine, settings, tmp_path, monkeypatch
+) -> None:
+    from services.worker.worker.jobs import ingest as ingest_job
+
+    source = tmp_path / "hindi.txt"
+    source.write_text(HINDI)
+    seeded = seed_book(engine, settings, source)
+    monkeypatch.setattr(ingest_job, "get_provider",
+                        lambda *args, **kwargs: _EnglishOnlyProvider())
+
+    drain(engine, settings.worker_id, HANDLERS, settings)
+
+    with engine.connect() as conn:
+        work = db.get_work(conn, seeded["work"]["id"])
+        revision = db.get_revision(conn, seeded["revision"]["id"])
+        job = conn.execute(
+            sa.select(db.jobs).where(db.jobs.c.kind == "ingest.revision")
+        ).mappings().one()
+        chapters = db.list_chapters(conn, work["id"])
+    assert work["language"] == "hi"
+    assert work["status"] == "failed"
+    assert revision["status"] == "failed"
+    assert chapters == []  # no cast/segment work or compute started
+    assert job["state"] == "failed"
+    assert job["error"]["code"] == "unsupported_language"
+    assert "'hi'" in job["error"]["message"]
 
 
 def test_ingest_produces_chapters_cast_and_segments(engine, settings, sample_path) -> None:

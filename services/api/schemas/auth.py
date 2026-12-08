@@ -15,6 +15,7 @@ class UserOut(BaseModel):
     email: str
     role: str
     created_at: datetime
+    onboarding_complete: bool = False
 
 
 class TokenPair(BaseModel):
@@ -31,6 +32,18 @@ class MobileTokenPair(TokenPair):
     rotating refresh token in the body and keep it in secure device storage."""
 
     refresh_token: str
+
+
+class AuthStatus(BaseModel):
+    """What a client may safely assume before trying to restore a session.
+
+    ``signed_in`` reflects the presence of the HttpOnly refresh cookie, which the
+    browser itself cannot read. It lets the web client skip a doomed refresh call
+    (and its 401 in the console) on an anonymous visit.
+    """
+
+    accounts_enabled: bool
+    signed_in: bool
 
 
 class RefreshToken(BaseModel):

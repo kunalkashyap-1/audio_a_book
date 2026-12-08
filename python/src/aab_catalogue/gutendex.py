@@ -17,24 +17,55 @@ def _languages(book: dict) -> list[str]:
     return [code for code in book.get("languages", []) if code]
 
 
+def _cover(book: dict) -> str | None:
+    formats = book.get("formats") or {}
+    return formats.get("image/jpeg") or next(
+        (url for key, url in formats.items() if key.startswith("image/") and url), None)
+
+
+def _teaser(book: dict) -> str | None:
+    summaries = book.get("summaries") or []
+    if summaries:
+        return summaries[0]
+    return book.get("summary")
+
+
+def _result(book: dict) -> SearchResult:
+    authors = _authors(book)
+    languages = _languages(book)
+    return SearchResult(
+        source="gutendex", identifier=str(book.get("id", "")),
+        title=book.get("title") or "Untitled",
+        author=authors[0] if authors else None,
+        language=languages[0] if languages else "en",
+        rights_basis="public_domain_us", territories=("US",),
+        cover_url=_cover(book), description=_teaser(book),
+    )
+
+
+def _has_text(book: dict) -> bool:
+    """Only editions with a text file can become audiobooks."""
+    return any(key.startswith("text/plain") or key.endswith(".txt")
+               for key in (book.get("formats") or {}))
+
+
 class Gutendex(CatalogueAdapter):
     id = "gutendex"
     name = "Project Gutenberg (Gutendex)"
 
-    def search(self, query: str) -> list[SearchResult]:
-        data = fetch_json(f"{BASE_URL}/books?search={quote(query)}&per_page=50")
-        results = []
-        for book in data.get("results", []):
-            authors = _authors(book)
-            languages = _languages(book)
-            results.append(SearchResult(
-                source="gutendex", identifier=str(book.get("id", "")),
-                title=book.get("title") or "Untitled",
-                author=authors[0] if authors else None,
-                language=languages[0] if languages else "en",
-                rights_basis="public_domain_us", territories=("US",),
-            ))
-        return results
+    def search(self, query: str, timeout: float = 20.0) -> list[SearchResult]:
+        data = fetch_json(f"{BASE_URL}/books?search={quote(query)}&per_page=50",
+                          timeout=timeout)
+        return [_result(book) for book in data.get("results", []) if _has_text(book)]
+
+    def _browse(self, sort: str, limit: int, timeout: float) -> list[SearchResult]:
+        data = fetch_json(f"{BASE_URL}/books?sort={quote(sort)}", timeout=timeout)
+        return [_result(book) for book in data.get("results", [])
+                if _has_text(book)][:limit]
+
+    def discover_hot(self, limit: int = 12, timeout: float = 8.0) -> list[SearchResult]:
+        """Most downloaded Gutenberg titles."""
+        return self._browse("popular", limit, timeout)
 
     def fetch_item(self, identifier: str) -> EditionRecord | None:
         data = fetch_json(f"{BASE_URL}/books?id={quote(identifier)}")

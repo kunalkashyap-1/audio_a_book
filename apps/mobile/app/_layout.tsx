@@ -9,8 +9,16 @@ import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 
 import { AuthProvider } from "@/auth/AuthProvider";
+import { Onboarding } from "@/components/Onboarding";
+import { useLiveEvents } from "@/lib/live";
 import { PlaybackProvider } from "@/playback/PlaybackProvider";
 import { colors } from "@/theme/tokens";
+
+/** Keeps every screen fresh while the app is open (see `useLiveEvents`). */
+function LiveUpdates() {
+  useLiveEvents();
+  return null;
+}
 
 export default function RootLayout() {
   const [queryClient] = useState(
@@ -44,7 +52,10 @@ export default function RootLayout() {
                 <Stack.Screen name="book/[id]" />
                 <Stack.Screen name="upload" options={{ presentation: "modal" }} />
                 <Stack.Screen name="player" options={{ presentation: "modal" }} />
+                <Stack.Screen name="narration" options={{ presentation: "modal" }} />
               </Stack>
+              <Onboarding />
+              <LiveUpdates />
             </PlaybackProvider>
           </AuthProvider>
         </QueryClientProvider>

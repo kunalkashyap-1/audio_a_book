@@ -77,12 +77,11 @@ export default function LoginPage() {
           </div>
 
           {!ready ? (
-            <p className="text-sm text-mist-400">Checking session…</p>
+            <p className="text-sm text-mist-400">Opening your account…</p>
           ) : !authEnabled ? (
             <div className="space-y-3 text-sm text-mist-300">
               <p>
-                Accounts are disabled on this instance. It runs in single-operator mode, so
-                there is nothing to sign in to.
+                Accounts are turned off for this library, so there is nothing to sign in to.
               </p>
               <Link href="/" className="link inline-flex items-center gap-1">
                 Back to the catalogue
@@ -146,8 +145,7 @@ export default function LoginPage() {
         </div>
 
         <p className="mt-4 text-center text-xs text-mist-500">
-          Sign-in is required. A session lasts 24 hours; a 15-minute access token is
-          renewed silently, and expiry signs you out.
+          Your library, bookmarks and listening position follow you across devices.
         </p>
       </div>
     </main>

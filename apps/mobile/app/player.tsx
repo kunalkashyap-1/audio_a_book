@@ -24,7 +24,8 @@ import {
   Text,
   View,
 } from "react-native";
-import { audioPlayer } from "@/playback/player";import type { ChapterState } from "@aab/contracts";
+import { audioPlayer } from "@/playback/player";
+import type { ChapterState } from "@aab/contracts";
 
 import { api, mediaUrl, messageOf } from "@/api/client";
 import { useAuth } from "@/auth/AuthProvider";
@@ -451,7 +452,7 @@ export default function PlayerScreen() {
                   </Text>
                   {active ? (
                     <Text style={styles.chapterStatus}>
-                      {loading ? message || "preparing…" : chapterLabel(item)}
+                      {loading ? message || "Preparing audio…" : chapterLabel(item)}
                     </Text>
                   ) : null}
                 </View>

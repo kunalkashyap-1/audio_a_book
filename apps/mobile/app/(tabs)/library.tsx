@@ -50,7 +50,7 @@ export default function LibraryScreen() {
       void queryClient.invalidateQueries({ queryKey: ["books"] });
       void queryClient.invalidateQueries({ queryKey: ["hidden"] });
     },
-    onError: (err) => Alert.alert("Could not remove book", messageOf(err)),
+    onError: (err) => Alert.alert("Couldn’t delete book", messageOf(err)),
   });
 
   const restore = useMutation({
@@ -59,16 +59,16 @@ export default function LibraryScreen() {
       void queryClient.invalidateQueries({ queryKey: ["hidden"] });
       void queryClient.invalidateQueries({ queryKey: ["books"] });
     },
-    onError: (err) => Alert.alert("Could not restore book", messageOf(err)),
+    onError: (err) => Alert.alert("Couldn’t restore book", messageOf(err)),
   });
 
   const confirmHide = (workId: string, title: string) => {
     Alert.alert(
-      "Remove from your home?",
-      `“${title}” disappears from Browse and your shelf. It stays available to other listeners, and you can restore it here later. Its audio is kept.`,
+      "Delete this book?",
+      `“${title}” will be deleted from your library and Browse. You can restore it later from your Library.`,
       [
         { text: "Cancel", style: "cancel" },
-        { text: "Remove", style: "destructive", onPress: () => hide.mutate(workId) },
+        { text: "Delete", style: "destructive", onPress: () => hide.mutate(workId) },
       ],
     );
   };
@@ -106,8 +106,8 @@ export default function LibraryScreen() {
             <Text style={styles.eyebrow}>Collection</Text>
             <Text style={styles.hero}>Your Library</Text>
             <Text style={styles.subtitle}>
-              Pick up where you left off. Removing a book keeps its progress on the server;
-              deleting it from your home also keeps it for other listeners.
+              Pick up where you left off. Deleting a book also removes it from Browse; you can
+              restore it from your Library later.
             </Text>
           </View>
         }
@@ -126,7 +126,7 @@ export default function LibraryScreen() {
                 onPress={() => confirmHide(item.id, item.title)}
                 style={styles.actionButton}
                 accessibilityRole="button"
-                accessibilityLabel={`Remove ${item.title} from your home`}
+                accessibilityLabel={`Delete ${item.title}`}
                 hitSlop={8}
               >
                 <Trash2 color={colors.mist400} size={15} />
@@ -149,7 +149,7 @@ export default function LibraryScreen() {
           ) : library.isError ? (
             <EmptyState
               icon={BookOpen}
-              title="Could not load your shelf"
+              title="Couldn’t load your shelf"
               body={messageOf(library.error)}
               action="Retry"
               onAction={() => void library.refetch()}
@@ -180,12 +180,11 @@ export default function LibraryScreen() {
               <View style={styles.hiddenHeader}>
                 <EyeOff color={colors.mist400} size={16} />
                 <Text style={styles.hiddenTitle}>
-                  Hidden from your home · {hiddenItems.length}
+                  Deleted books · {hiddenItems.length}
                 </Text>
               </View>
               <Text style={styles.hiddenNote}>
-                Hidden books stay available to other listeners. Restoring one puts it back in
-                Browse; add it to your shelf again whenever you like.
+                Books you deleted from your library and Browse. Restore one to bring it back.
               </Text>
               {hiddenItems.map((book) => (
                 <View key={book.id} style={styles.hiddenRow}>

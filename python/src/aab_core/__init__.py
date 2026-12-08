@@ -227,6 +227,10 @@ class Settings:
     # registry has no hint. Kept conservative so an unknown local model is not overfilled.
     attribution_context_tokens: int = 4096    # AAB_ATTRIBUTION_CONTEXT_TOKENS
     attribution_max_windows: int = 40         # AAB_ATTRIBUTION_MAX_WINDOWS
+    # Normal users may point narration at their own provider. URLs are checked against
+    # private-network ranges by default; a self-hoster whose models live on the LAN can
+    # opt out explicitly.
+    llm_allow_private_urls: bool = False      # AAB_LLM_ALLOW_PRIVATE_URLS
 
     @classmethod
     def load(cls) -> "Settings":
@@ -299,6 +303,8 @@ class Settings:
                                             ("auto", "shadow", "required", "off")),
             attribution_context_tokens=_int_env("AAB_ATTRIBUTION_CONTEXT_TOKENS", 4096),
             attribution_max_windows=_int_env("AAB_ATTRIBUTION_MAX_WINDOWS", 40),
+            llm_allow_private_urls=os.environ.get(
+                "AAB_LLM_ALLOW_PRIVATE_URLS", "").lower() in {"1", "true", "yes", "on"},
         )
 
     @property

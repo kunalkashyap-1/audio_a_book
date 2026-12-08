@@ -833,6 +833,154 @@
         "title": "AdminSeriesWork",
         "type": "object"
       },
+      "AdminUserLLMConfig": {
+        "properties": {
+          "base_url": {
+            "title": "Base Url",
+            "type": "string"
+          },
+          "context_window": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Context Window"
+          },
+          "email": {
+            "title": "Email",
+            "type": "string"
+          },
+          "enabled": {
+            "default": true,
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "has_key": {
+            "title": "Has Key",
+            "type": "boolean"
+          },
+          "key_hint": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Key Hint"
+          },
+          "kind": {
+            "title": "Kind",
+            "type": "string"
+          },
+          "max_tokens": {
+            "title": "Max Tokens",
+            "type": "integer"
+          },
+          "model": {
+            "title": "Model",
+            "type": "string"
+          },
+          "role": {
+            "title": "Role",
+            "type": "string"
+          },
+          "timeout_s": {
+            "title": "Timeout S",
+            "type": "number"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "title": "Updated At",
+            "type": "string"
+          },
+          "user_id": {
+            "title": "User Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "user_id",
+          "email",
+          "role",
+          "kind",
+          "base_url",
+          "model",
+          "has_key",
+          "timeout_s",
+          "max_tokens",
+          "updated_at"
+        ],
+        "title": "AdminUserLLMConfig",
+        "type": "object"
+      },
+      "AdminUserQuota": {
+        "properties": {
+          "book_resets_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Book Resets At"
+          },
+          "books_used": {
+            "title": "Books Used",
+            "type": "integer"
+          },
+          "chapter_resets_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Chapter Resets At"
+          },
+          "chapters_used": {
+            "title": "Chapters Used",
+            "type": "integer"
+          },
+          "email": {
+            "title": "Email",
+            "type": "string"
+          },
+          "own_provider": {
+            "title": "Own Provider",
+            "type": "boolean"
+          },
+          "role": {
+            "title": "Role",
+            "type": "string"
+          },
+          "user_id": {
+            "title": "User Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "user_id",
+          "email",
+          "role",
+          "own_provider",
+          "books_used",
+          "chapters_used"
+        ],
+        "title": "AdminUserQuota",
+        "type": "object"
+      },
       "AdminWork": {
         "properties": {
           "author": {
@@ -862,6 +1010,17 @@
           "language": {
             "title": "Language",
             "type": "string"
+          },
+          "owner_email": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Owner Email"
           },
           "owner_id": {
             "anyOf": [
@@ -1032,6 +1191,25 @@
         "title": "AdminWorkSeriesSet",
         "type": "object"
       },
+      "AuthStatus": {
+        "description": "What a client may safely assume before trying to restore a session.\n\n``signed_in`` reflects the presence of the HttpOnly refresh cookie, which the\nbrowser itself cannot read. It lets the web client skip a doomed refresh call\n(and its 401 in the console) on an anonymous visit.",
+        "properties": {
+          "accounts_enabled": {
+            "title": "Accounts Enabled",
+            "type": "boolean"
+          },
+          "signed_in": {
+            "title": "Signed In",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "accounts_enabled",
+          "signed_in"
+        ],
+        "title": "AuthStatus",
+        "type": "object"
+      },
       "Body_create_book_api_books_post": {
         "properties": {
           "author": {
@@ -1140,6 +1318,44 @@
           "file"
         ],
         "title": "Body_create_book_api_v1_books_post",
+        "type": "object"
+      },
+      "Body_inspect_book_api_books_inspect_post": {
+        "properties": {
+          "file": {
+            "contentMediaType": "application/octet-stream",
+            "title": "File",
+            "type": "string"
+          },
+          "language": {
+            "default": "en",
+            "title": "Language",
+            "type": "string"
+          }
+        },
+        "required": [
+          "file"
+        ],
+        "title": "Body_inspect_book_api_books_inspect_post",
+        "type": "object"
+      },
+      "Body_inspect_book_api_v1_books_inspect_post": {
+        "properties": {
+          "file": {
+            "contentMediaType": "application/octet-stream",
+            "title": "File",
+            "type": "string"
+          },
+          "language": {
+            "default": "en",
+            "title": "Language",
+            "type": "string"
+          }
+        },
+        "required": [
+          "file"
+        ],
+        "title": "Body_inspect_book_api_v1_books_inspect_post",
         "type": "object"
       },
       "Body_presign_book_api_books_presign_post": {
@@ -1252,6 +1468,17 @@
       },
       "BookDetail": {
         "properties": {
+          "active_model_family": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Active Model Family"
+          },
           "cast": {
             "items": {
               "$ref": "#/components/schemas/CastMember"
@@ -1265,6 +1492,11 @@
             },
             "title": "Chapters",
             "type": "array"
+          },
+          "engine_mismatch": {
+            "default": false,
+            "title": "Engine Mismatch",
+            "type": "boolean"
           },
           "error": {
             "anyOf": [
@@ -1282,6 +1514,11 @@
             "title": "Needs Attention",
             "type": "boolean"
           },
+          "owned_by_me": {
+            "default": false,
+            "title": "Owned By Me",
+            "type": "boolean"
+          },
           "revision_status": {
             "anyOf": [
               {
@@ -1293,6 +1530,17 @@
             ],
             "title": "Revision Status"
           },
+          "voice_model_family": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Voice Model Family"
+          },
           "work": {
             "$ref": "#/components/schemas/WorkInfo"
           }
@@ -1303,6 +1551,68 @@
           "cast"
         ],
         "title": "BookDetail",
+        "type": "object"
+      },
+      "BookMetadataPreview": {
+        "description": "What the upload form shows before the user confirms an upload.",
+        "properties": {
+          "author": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Author"
+          },
+          "cover_data_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cover Data Url"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "language": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Language"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          }
+        },
+        "title": "BookMetadataPreview",
         "type": "object"
       },
       "BookPage": {
@@ -1420,6 +1730,11 @@
           "language": {
             "title": "Language",
             "type": "string"
+          },
+          "mine": {
+            "default": false,
+            "title": "Mine",
+            "type": "boolean"
           },
           "rights_basis": {
             "title": "Rights Basis",
@@ -1663,6 +1978,39 @@
         "title": "CastMember",
         "type": "object"
       },
+      "CatalogueHighlights": {
+        "description": "Discovery rails for the home page; a rail is empty when its source is unreachable.",
+        "properties": {
+          "hot": {
+            "items": {
+              "$ref": "#/components/schemas/CatalogueResult"
+            },
+            "title": "Hot",
+            "type": "array"
+          },
+          "latest": {
+            "items": {
+              "$ref": "#/components/schemas/CatalogueResult"
+            },
+            "title": "Latest",
+            "type": "array"
+          },
+          "trending": {
+            "items": {
+              "$ref": "#/components/schemas/CatalogueResult"
+            },
+            "title": "Trending",
+            "type": "array"
+          }
+        },
+        "required": [
+          "hot",
+          "trending",
+          "latest"
+        ],
+        "title": "CatalogueHighlights",
+        "type": "object"
+      },
       "CatalogueImportPayload": {
         "properties": {
           "adapter_id": {
@@ -1685,6 +2033,82 @@
         "title": "CatalogueImportPayload",
         "type": "object"
       },
+      "CatalogueImportRequest": {
+        "properties": {
+          "adapter_id": {
+            "maxLength": 80,
+            "minLength": 1,
+            "title": "Adapter Id",
+            "type": "string"
+          },
+          "author": {
+            "anyOf": [
+              {
+                "maxLength": 300,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Author"
+          },
+          "identifier": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Identifier",
+            "type": "string"
+          },
+          "language": {
+            "anyOf": [
+              {
+                "maxLength": 35,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Language"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "maxLength": 500,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          }
+        },
+        "required": [
+          "adapter_id",
+          "identifier"
+        ],
+        "title": "CatalogueImportRequest",
+        "type": "object"
+      },
+      "CatalogueImportResult": {
+        "properties": {
+          "created": {
+            "title": "Created",
+            "type": "boolean"
+          },
+          "job_id": {
+            "title": "Job Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "job_id",
+          "created"
+        ],
+        "title": "CatalogueImportResult",
+        "type": "object"
+      },
       "CatalogueResult": {
         "properties": {
           "author": {
@@ -1697,6 +2121,28 @@
               }
             ],
             "title": "Author"
+          },
+          "cover_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cover Url"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
           },
           "identifier": {
             "title": "Identifier",
@@ -1714,6 +2160,10 @@
             "title": "Source",
             "type": "string"
           },
+          "source_name": {
+            "title": "Source Name",
+            "type": "string"
+          },
           "title": {
             "title": "Title",
             "type": "string"
@@ -1721,6 +2171,7 @@
         },
         "required": [
           "source",
+          "source_name",
           "identifier",
           "title",
           "author",
@@ -2067,6 +2518,17 @@
             ],
             "title": "Narration Override Character Id"
           },
+          "narration_override_source": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Narration Override Source"
+          },
           "narration_state": {
             "anyOf": [
               {
@@ -2344,8 +2806,25 @@
       "GenerateResult": {
         "description": "Response to ``POST /books/{id}/generate``: how many chapters were targeted.",
         "properties": {
+          "chapter_resets_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Chapter Resets At"
+          },
           "chapters": {
             "title": "Chapters",
+            "type": "integer"
+          },
+          "deferred": {
+            "default": 0,
+            "title": "Deferred",
             "type": "integer"
           },
           "jobs_created": {
@@ -2612,11 +3091,23 @@
             "title": "Routes",
             "type": "array"
           },
+          "shared_access": {
+            "default": true,
+            "title": "Shared Access",
+            "type": "boolean"
+          },
           "tasks": {
             "items": {
               "type": "string"
             },
             "title": "Tasks",
+            "type": "array"
+          },
+          "user_configs": {
+            "items": {
+              "$ref": "#/components/schemas/AdminUserLLMConfig"
+            },
+            "title": "User Configs",
             "type": "array"
           }
         },
@@ -3127,6 +3618,55 @@
         "title": "LLMRouteSet",
         "type": "object"
       },
+      "LLMSharedAccessInfo": {
+        "properties": {
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "key": {
+            "title": "Key",
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "title": "Updated At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "enabled",
+          "updated_at"
+        ],
+        "title": "LLMSharedAccessInfo",
+        "type": "object"
+      },
+      "LLMSharedAccessSet": {
+        "properties": {
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "maxLength": 500,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          }
+        },
+        "required": [
+          "enabled"
+        ],
+        "title": "LLMSharedAccessSet",
+        "type": "object"
+      },
       "LibraryEntry": {
         "properties": {
           "added_at": {
@@ -3284,6 +3824,89 @@
         "title": "LibraryPage",
         "type": "object"
       },
+      "LiveEvent": {
+        "description": "One job change: enough for a client to refresh the affected views.",
+        "properties": {
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "title": "Kind",
+            "type": "string"
+          },
+          "progress": {
+            "default": 0,
+            "title": "Progress",
+            "type": "integer"
+          },
+          "state": {
+            "title": "State",
+            "type": "string"
+          },
+          "target_id": {
+            "title": "Target Id",
+            "type": "string"
+          },
+          "target_type": {
+            "title": "Target Type",
+            "type": "string"
+          },
+          "total": {
+            "default": 0,
+            "title": "Total",
+            "type": "integer"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "title": "Updated At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "state",
+          "target_type",
+          "target_id",
+          "updated_at"
+        ],
+        "title": "LiveEvent",
+        "type": "object"
+      },
+      "LiveEventBatch": {
+        "properties": {
+          "cursor": {
+            "format": "date-time",
+            "title": "Cursor",
+            "type": "string"
+          },
+          "events": {
+            "items": {
+              "$ref": "#/components/schemas/LiveEvent"
+            },
+            "title": "Events",
+            "type": "array"
+          }
+        },
+        "required": [
+          "events",
+          "cursor"
+        ],
+        "title": "LiveEventBatch",
+        "type": "object"
+      },
       "M4bExportRequest": {
         "properties": {
           "created": {
@@ -3407,6 +4030,195 @@
           "refresh_token"
         ],
         "title": "MobileTokenPair",
+        "type": "object"
+      },
+      "MyBook": {
+        "description": "One of the caller's own works, including ones they have deleted.",
+        "properties": {
+          "active_model_family": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Active Model Family"
+          },
+          "author": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Author"
+          },
+          "chapters": {
+            "title": "Chapters",
+            "type": "integer"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "deleted_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Deleted At"
+          },
+          "engine_mismatch": {
+            "default": false,
+            "title": "Engine Mismatch",
+            "type": "boolean"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "language": {
+            "title": "Language",
+            "type": "string"
+          },
+          "narration_character": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Narration Character"
+          },
+          "narration_mode": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Narration Mode"
+          },
+          "narration_warning": {
+            "default": false,
+            "title": "Narration Warning",
+            "type": "boolean"
+          },
+          "rights_basis": {
+            "title": "Rights Basis",
+            "type": "string"
+          },
+          "series_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Series Id"
+          },
+          "series_position": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Series Position"
+          },
+          "series_title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Series Title"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "user_narration_overrides": {
+            "default": 0,
+            "title": "User Narration Overrides",
+            "type": "integer"
+          },
+          "voice_model_family": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Voice Model Family"
+          },
+          "voices": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Voices",
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "author",
+          "language",
+          "status",
+          "chapters",
+          "rights_basis",
+          "created_at"
+        ],
+        "title": "MyBook",
+        "type": "object"
+      },
+      "MyBookPage": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/MyBook"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "total"
+        ],
+        "title": "MyBookPage",
         "type": "object"
       },
       "PasswordChange": {
@@ -3540,6 +4352,69 @@
           "presets"
         ],
         "title": "ProviderInfo",
+        "type": "object"
+      },
+      "QuotaStatus": {
+        "description": "Shared-model allowance for this account. ``applies`` is false when unlimited.",
+        "properties": {
+          "applies": {
+            "title": "Applies",
+            "type": "boolean"
+          },
+          "book_limit": {
+            "title": "Book Limit",
+            "type": "integer"
+          },
+          "book_resets_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Book Resets At"
+          },
+          "books_used": {
+            "title": "Books Used",
+            "type": "integer"
+          },
+          "chapter_limit": {
+            "title": "Chapter Limit",
+            "type": "integer"
+          },
+          "chapter_resets_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Chapter Resets At"
+          },
+          "chapters_used": {
+            "title": "Chapters Used",
+            "type": "integer"
+          },
+          "own_provider": {
+            "default": false,
+            "title": "Own Provider",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "applies",
+          "book_limit",
+          "books_used",
+          "chapter_limit",
+          "chapters_used"
+        ],
+        "title": "QuotaStatus",
         "type": "object"
       },
       "RefreshToken": {
@@ -3766,6 +4641,78 @@
           "attribution_state"
         ],
         "title": "SegmentInfo",
+        "type": "object"
+      },
+      "SharedModelQuotaInfo": {
+        "properties": {
+          "books_per_week": {
+            "title": "Books Per Week",
+            "type": "integer"
+          },
+          "chapters_per_day": {
+            "title": "Chapters Per Day",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "books_per_week",
+          "chapters_per_day"
+        ],
+        "title": "SharedModelQuotaInfo",
+        "type": "object"
+      },
+      "SharedModelQuotaPage": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/AdminUserQuota"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "limits": {
+            "$ref": "#/components/schemas/SharedModelQuotaInfo"
+          }
+        },
+        "required": [
+          "limits",
+          "items"
+        ],
+        "title": "SharedModelQuotaPage",
+        "type": "object"
+      },
+      "SharedModelQuotaSet": {
+        "properties": {
+          "books_per_week": {
+            "maximum": 100.0,
+            "minimum": 1.0,
+            "title": "Books Per Week",
+            "type": "integer"
+          },
+          "chapters_per_day": {
+            "maximum": 1000.0,
+            "minimum": 1.0,
+            "title": "Chapters Per Day",
+            "type": "integer"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "maxLength": 500,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          }
+        },
+        "required": [
+          "books_per_week",
+          "chapters_per_day"
+        ],
+        "title": "SharedModelQuotaSet",
         "type": "object"
       },
       "TTSConfigPage": {
@@ -4225,6 +5172,294 @@
         "title": "UploadResult",
         "type": "object"
       },
+      "UserLLMConfigInfo": {
+        "description": "The caller's own narration provider. The key is never returned.",
+        "properties": {
+          "base_url": {
+            "title": "Base Url",
+            "type": "string"
+          },
+          "context_window": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Context Window"
+          },
+          "enabled": {
+            "default": true,
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "has_key": {
+            "default": false,
+            "title": "Has Key",
+            "type": "boolean"
+          },
+          "key_hint": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Key Hint"
+          },
+          "kind": {
+            "title": "Kind",
+            "type": "string"
+          },
+          "max_tokens": {
+            "title": "Max Tokens",
+            "type": "integer"
+          },
+          "model": {
+            "title": "Model",
+            "type": "string"
+          },
+          "timeout_s": {
+            "title": "Timeout S",
+            "type": "number"
+          },
+          "updated_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Updated At"
+          }
+        },
+        "required": [
+          "kind",
+          "base_url",
+          "model",
+          "timeout_s",
+          "max_tokens"
+        ],
+        "title": "UserLLMConfigInfo",
+        "type": "object"
+      },
+      "UserLLMConfigSet": {
+        "properties": {
+          "api_key": {
+            "anyOf": [
+              {
+                "maxLength": 1000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Api Key"
+          },
+          "base_url": {
+            "maxLength": 500,
+            "minLength": 1,
+            "title": "Base Url",
+            "type": "string"
+          },
+          "context_window": {
+            "anyOf": [
+              {
+                "maximum": 4000000.0,
+                "minimum": 512.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Context Window"
+          },
+          "kind": {
+            "default": "openai_compatible",
+            "enum": [
+              "ollama",
+              "openai_compatible"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "max_tokens": {
+            "default": 1200,
+            "maximum": 32768.0,
+            "minimum": 64.0,
+            "title": "Max Tokens",
+            "type": "integer"
+          },
+          "model": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Model",
+            "type": "string"
+          },
+          "timeout_s": {
+            "default": 90.0,
+            "maximum": 3600.0,
+            "minimum": 1.0,
+            "title": "Timeout S",
+            "type": "number"
+          }
+        },
+        "required": [
+          "base_url",
+          "model"
+        ],
+        "title": "UserLLMConfigSet",
+        "type": "object"
+      },
+      "UserLLMProbe": {
+        "properties": {
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          },
+          "latency_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Latency Ms"
+          },
+          "ok": {
+            "title": "Ok",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "title": "UserLLMProbe",
+        "type": "object"
+      },
+      "UserLLMStatus": {
+        "properties": {
+          "can_prepare": {
+            "default": false,
+            "title": "Can Prepare",
+            "type": "boolean"
+          },
+          "config": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UserLLMConfigInfo"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "configured": {
+            "default": false,
+            "title": "Configured",
+            "type": "boolean"
+          },
+          "quota": {
+            "$ref": "#/components/schemas/QuotaStatus"
+          },
+          "shared_access": {
+            "title": "Shared Access",
+            "type": "boolean"
+          },
+          "shared_model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Shared Model"
+          }
+        },
+        "required": [
+          "shared_access",
+          "quota"
+        ],
+        "title": "UserLLMStatus",
+        "type": "object"
+      },
+      "UserNarrationInfo": {
+        "properties": {
+          "book_id": {
+            "title": "Book Id",
+            "type": "string"
+          },
+          "chapter_ordinal": {
+            "title": "Chapter Ordinal",
+            "type": "integer"
+          },
+          "character_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Character Id"
+          },
+          "source": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source"
+          }
+        },
+        "required": [
+          "book_id",
+          "chapter_ordinal"
+        ],
+        "title": "UserNarrationInfo",
+        "type": "object"
+      },
+      "UserNarrationSet": {
+        "properties": {
+          "character_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Character Id"
+          }
+        },
+        "title": "UserNarrationSet",
+        "type": "object"
+      },
       "UserOut": {
         "properties": {
           "created_at": {
@@ -4239,6 +5474,11 @@
           "id": {
             "title": "Id",
             "type": "string"
+          },
+          "onboarding_complete": {
+            "default": false,
+            "title": "Onboarding Complete",
+            "type": "boolean"
           },
           "role": {
             "title": "Role",
@@ -4672,6 +5912,48 @@
         ]
       }
     },
+    "/api/books/inspect": {
+      "post": {
+        "description": "Preview title/author/description/cover before the user confirms an upload.",
+        "operationId": "inspect_book_api_books_inspect_post",
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_inspect_book_api_books_inspect_post"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BookMetadataPreview"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Inspect Book",
+        "tags": [
+          "books"
+        ]
+      }
+    },
     "/api/books/presign": {
       "post": {
         "description": "Create a work + revision and return a presigned PUT target for the file bytes.",
@@ -4879,6 +6161,130 @@
         "summary": "Generate Book",
         "tags": [
           "books"
+        ]
+      }
+    },
+    "/api/catalogue/cover": {
+      "get": {
+        "description": "Same-origin, cached cover for an allowlisted public catalogue image.",
+        "operationId": "cover_api_catalogue_cover_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "url",
+            "required": true,
+            "schema": {
+              "title": "Url",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Cover",
+        "tags": [
+          "catalogue"
+        ]
+      }
+    },
+    "/api/catalogue/highlights": {
+      "get": {
+        "description": "Hot, trending and latest public books for the home page.",
+        "operationId": "highlights_api_catalogue_highlights_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 12,
+              "maximum": 50,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CatalogueHighlights"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Highlights",
+        "tags": [
+          "catalogue"
+        ]
+      }
+    },
+    "/api/catalogue/import": {
+      "post": {
+        "description": "Import a public-domain edition from an internet catalogue source.",
+        "operationId": "import_public_api_catalogue_import_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CatalogueImportRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CatalogueImportResult"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Import Public",
+        "tags": [
+          "catalogue"
         ]
       }
     },
@@ -5163,6 +6569,16 @@
             "schema": {
               "title": "Job Id",
               "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "allow_query",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Allow Query",
+              "type": "boolean"
             }
           }
         ],
@@ -6572,6 +7988,89 @@
         ]
       }
     },
+    "/api/v1/admin/llm/shared-access": {
+      "put": {
+        "operationId": "set_llm_shared_access_api_v1_admin_llm_shared_access_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LLMSharedAccessSet"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LLMSharedAccessInfo"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Set Llm Shared Access",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/api/v1/admin/llm/users/{user_id}/probe": {
+      "post": {
+        "operationId": "probe_user_llm_config_api_v1_admin_llm_users__user_id__probe_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "user_id",
+            "required": true,
+            "schema": {
+              "title": "User Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LLMProbeResult"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Probe User Llm Config",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
     "/api/v1/admin/overview": {
       "get": {
         "operationId": "overview_api_v1_admin_overview_get",
@@ -6613,6 +8112,66 @@
           }
         },
         "summary": "Providers",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/api/v1/admin/quota": {
+      "get": {
+        "operationId": "shared_model_quota_api_v1_admin_quota_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SharedModelQuotaPage"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Shared Model Quota",
+        "tags": [
+          "admin"
+        ]
+      },
+      "put": {
+        "operationId": "set_shared_model_quota_api_v1_admin_quota_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SharedModelQuotaSet"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SharedModelQuotaInfo"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Set Shared Model Quota",
         "tags": [
           "admin"
         ]
@@ -7383,6 +8942,28 @@
         ]
       }
     },
+    "/api/v1/auth/onboarding/complete": {
+      "post": {
+        "description": "The account has seen the introductory guide. Idempotent.",
+        "operationId": "complete_onboarding_api_v1_auth_onboarding_complete_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Complete Onboarding",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
     "/api/v1/auth/password": {
       "post": {
         "description": "Change the signed-in account's password and revoke all refresh sessions.\n\nThe current access token remains valid until its short 15-minute expiry; every device\nmust sign in again once it tries to refresh.",
@@ -7480,6 +9061,28 @@
         ]
       }
     },
+    "/api/v1/auth/status": {
+      "get": {
+        "description": "Cheap 200 for clients deciding whether to attempt a session restore.",
+        "operationId": "status_api_v1_auth_status_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthStatus"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Status",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
     "/api/v1/books": {
       "get": {
         "operationId": "list_books_v1_api_v1_books_get",
@@ -7570,6 +9173,48 @@
           }
         },
         "summary": "Create Book",
+        "tags": [
+          "books"
+        ]
+      }
+    },
+    "/api/v1/books/inspect": {
+      "post": {
+        "description": "Preview title/author/description/cover before the user confirms an upload.",
+        "operationId": "inspect_book_api_v1_books_inspect_post",
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_inspect_book_api_v1_books_inspect_post"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BookMetadataPreview"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Inspect Book",
         "tags": [
           "books"
         ]
@@ -7782,6 +9427,130 @@
         "summary": "Generate Book",
         "tags": [
           "books"
+        ]
+      }
+    },
+    "/api/v1/catalogue/cover": {
+      "get": {
+        "description": "Same-origin, cached cover for an allowlisted public catalogue image.",
+        "operationId": "cover_api_v1_catalogue_cover_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "url",
+            "required": true,
+            "schema": {
+              "title": "Url",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Cover",
+        "tags": [
+          "catalogue"
+        ]
+      }
+    },
+    "/api/v1/catalogue/highlights": {
+      "get": {
+        "description": "Hot, trending and latest public books for the home page.",
+        "operationId": "highlights_api_v1_catalogue_highlights_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 12,
+              "maximum": 50,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CatalogueHighlights"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Highlights",
+        "tags": [
+          "catalogue"
+        ]
+      }
+    },
+    "/api/v1/catalogue/import": {
+      "post": {
+        "description": "Import a public-domain edition from an internet catalogue source.",
+        "operationId": "import_public_api_v1_catalogue_import_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CatalogueImportRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CatalogueImportResult"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Import Public",
+        "tags": [
+          "catalogue"
         ]
       }
     },
@@ -8034,6 +9803,106 @@
         ]
       }
     },
+    "/api/v1/events": {
+      "get": {
+        "description": "Server-Sent Events: every job change for this caller (all jobs for an admin).",
+        "operationId": "stream_events_api_v1_events_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "since",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 64,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Since"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Stream Events",
+        "tags": [
+          "events"
+        ]
+      }
+    },
+    "/api/v1/events/poll": {
+      "get": {
+        "description": "Cursor form of the stream for clients without EventSource (React Native).",
+        "operationId": "poll_events_api_v1_events_poll_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "since",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 64,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Since"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LiveEventBatch"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Poll Events",
+        "tags": [
+          "events"
+        ]
+      }
+    },
     "/api/v1/health": {
       "get": {
         "operationId": "health_api_v1_health_get",
@@ -8066,6 +9935,16 @@
             "schema": {
               "title": "Job Id",
               "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "allow_query",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Allow Query",
+              "type": "boolean"
             }
           }
         ],
@@ -8528,6 +10407,239 @@
         "summary": "Book Progress",
         "tags": [
           "library"
+        ]
+      }
+    },
+    "/api/v1/me/books": {
+      "get": {
+        "operationId": "list_my_books_api_v1_me_books_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MyBookPage"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List My Books",
+        "tags": [
+          "me"
+        ]
+      }
+    },
+    "/api/v1/me/books/{book_id}/chapters/{chapter_ordinal}/narration": {
+      "delete": {
+        "description": "Drop the account's choice; the global or automatic narration applies again.",
+        "operationId": "clear_my_narration_api_v1_me_books__book_id__chapters__chapter_ordinal__narration_delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "book_id",
+            "required": true,
+            "schema": {
+              "title": "Book Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "chapter_ordinal",
+            "required": true,
+            "schema": {
+              "title": "Chapter Ordinal",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserNarrationInfo"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Clear My Narration",
+        "tags": [
+          "me"
+        ]
+      },
+      "put": {
+        "description": "Set this account's narration voice for a chapter of one of its books.",
+        "operationId": "set_my_narration_api_v1_me_books__book_id__chapters__chapter_ordinal__narration_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "book_id",
+            "required": true,
+            "schema": {
+              "title": "Book Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "chapter_ordinal",
+            "required": true,
+            "schema": {
+              "title": "Chapter Ordinal",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UserNarrationSet"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserNarrationInfo"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Set My Narration",
+        "tags": [
+          "me"
+        ]
+      }
+    },
+    "/api/v1/me/llm/config": {
+      "delete": {
+        "operationId": "delete_llm_config_api_v1_me_llm_config_delete",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserLLMStatus"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Delete Llm Config",
+        "tags": [
+          "me"
+        ]
+      },
+      "get": {
+        "operationId": "get_llm_config_api_v1_me_llm_config_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserLLMStatus"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Llm Config",
+        "tags": [
+          "me"
+        ]
+      },
+      "put": {
+        "operationId": "save_llm_config_api_v1_me_llm_config_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UserLLMConfigSet"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserLLMStatus"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Save Llm Config",
+        "tags": [
+          "me"
+        ]
+      }
+    },
+    "/api/v1/me/llm/probe": {
+      "post": {
+        "operationId": "probe_llm_config_api_v1_me_llm_probe_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserLLMProbe"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Probe Llm Config",
+        "tags": [
+          "me"
         ]
       }
     },

@@ -7,7 +7,8 @@ from aab_core import NotFound, Settings
 from services.api.dependencies import (Caller, can_view, get_caller, get_engine,
                                        get_provider, get_settings, require_writer)
 from services.api.schemas.audio import GenerateResult
-from services.api.schemas.books import (BookDetail, BookPage, BookSummary, M4bExportRequest,
+from services.api.schemas.books import (BookDetail, BookMetadataPreview, BookPage,
+                                        BookSummary, M4bExportRequest,
                                         M4bExportStatus, UploadPresign, UploadResult)
 from services.api.services import audio as audio_service
 from services.api.services import books as books_service
@@ -55,9 +56,12 @@ def list_books_legacy(request: Request, engine: Engine = Depends(get_engine)) ->
 
 @router.get("/books/{book_id}", response_model=BookDetail)
 def get_book(book_id: str, request: Request,
-             engine: Engine = Depends(get_engine)) -> dict:
+             engine: Engine = Depends(get_engine),
+             provider=Depends(get_provider)) -> dict:
     caller = get_caller(request)
-    detail = books_service.book_detail(engine, book_id)
+    detail = books_service.book_detail(
+        engine, book_id, admin=caller.admin, user_id=caller.user_id,
+        active_model=getattr(provider, "model_id", None))
     if not can_view(detail["work"], caller):
         raise NotFound("book not found")
     work = detail["work"]
@@ -68,6 +72,10 @@ def get_book(book_id: str, request: Request,
         "revision_status": detail["revision_status"],
         "error": detail["error"],
         "needs_attention": detail["needs_attention"],
+        "voice_model_family": detail["voice_model_family"],
+        "active_model_family": detail["active_model_family"],
+        "engine_mismatch": detail["engine_mismatch"],
+        "owned_by_me": detail["owned_by_me"],
     }
 
 
@@ -75,12 +83,26 @@ def get_book(book_id: str, request: Request,
              response_model=GenerateResult)
 def generate_book(
     book_id: str,
-    _: None = Depends(require_writer),
+    caller: Caller = Depends(require_writer),
     engine: Engine = Depends(get_engine),
     provider=Depends(get_provider),
 ) -> dict:
     """Queue a render for every chapter of the book. Idempotent per chapter."""
-    return audio_service.generate_book(engine, provider, book_id)
+    return audio_service.generate_book(
+        engine, provider, book_id, requested_by=caller.user_id,
+        admin=caller.admin)
+
+
+@router.post("/books/inspect", response_model=BookMetadataPreview)
+async def inspect_book(
+    file: UploadFile = File(...),
+    language: str = Form("en"),
+    _: Caller = Depends(require_writer),
+) -> dict:
+    """Preview title/author/description/cover before the user confirms an upload."""
+    content = await file.read(books_service.MAX_UPLOAD + 1)
+    return books_service.inspect_upload(
+        filename=file.filename or "book.txt", content=content, language=language)
 
 
 @router.post("/books", status_code=201, response_model=UploadResult)
@@ -110,6 +132,7 @@ async def create_book(
         owner_id=caller.user_id if caller.authenticated else None,
         series_title=series_title,
         series_position=series_position,
+        admin=caller.admin,
     )
 
 
@@ -153,4 +176,5 @@ def presign_book(
         author=author, language=language, rights_basis=rights_basis,
         description=description,
         owner_id=caller.user_id if caller.authenticated else None,
-        series_title=series_title, series_position=series_position)
+        series_title=series_title, series_position=series_position,
+        admin=caller.admin)

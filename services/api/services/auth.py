@@ -31,7 +31,7 @@ EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 def _guard(settings: Settings) -> None:
     if not settings.jwt_secret:
-        raise AuthDisabled("set AAB_JWT_SECRET to enable accounts")
+        raise AuthDisabled("Accounts are not available on this server.")
 
 
 class LoginGuard:
@@ -84,13 +84,14 @@ _login_guard = LoginGuard(
 def _validate_email(email: str) -> str:
     email = email.strip().lower()
     if len(email) > 320 or not EMAIL_RE.fullmatch(email):
-        raise InvalidInput("a valid email address is required")
+        raise InvalidInput("Enter a valid email address.")
     return email
 
 
 def _public(user: dict) -> dict:
     return {"id": user["id"], "email": user["email"], "role": user["role"],
-            "created_at": user["created_at"]}
+            "created_at": user["created_at"],
+            "onboarding_complete": bool(user.get("onboarded_at"))}
 
 
 def _access(settings: Settings, user: dict) -> str:
@@ -116,7 +117,7 @@ def register(settings: Settings, engine: Engine, *, email: str, password: str) -
     email = _validate_email(email)
     if len(password) < settings.min_password_length:
         raise InvalidInput(
-            f"password must be at least {settings.min_password_length} characters")
+            f"Use a password with at least {settings.min_password_length} characters.")
     with engine.begin() as conn:
         first = db.count_users(conn) == 0
         user = db.create_user(conn, email=email, password_hash=hash_password(password),
@@ -136,13 +137,13 @@ def login(settings: Settings, engine: Engine, *, email: str, password: str,
     if retry_after > 0:
         log.warning("auth.login.locked", extra={"email": email, "ip": client_ip,
                                                 "retry_after": round(retry_after, 1)})
-        raise TooManyRequests("too many failed login attempts; try again later")
+        raise TooManyRequests("Too many attempts. Wait a moment and try again.")
     with engine.connect() as conn:
         user = db.get_user_by_email(conn, email)
     if not user or not verify_password(user["password_hash"], password):
         _login_guard.record(key)
         log.warning("auth.login.failed", extra={"email": email, "ip": client_ip})
-        raise InvalidCredentials("email or password is incorrect")
+        raise InvalidCredentials("That email or password doesn't match.")
     _login_guard.clear(key)
     with engine.begin() as conn:
         tokens = _tokens(settings, conn, user)
@@ -196,19 +197,25 @@ def me(engine: Engine, user_id: str) -> dict:
         return _public(db.get_user(conn, user_id))
 
 
+def complete_onboarding(engine: Engine, user_id: str) -> dict:
+    """Record the introductory guide once per account; safe to call repeatedly."""
+    with engine.begin() as conn:
+        return _public(db.mark_user_onboarded(conn, user_id))
+
+
 def change_password(settings: Settings, engine: Engine, *, user_id: str,
                     current_password: str, new_password: str) -> None:
     """Change a password and revoke every refresh session owned by the account."""
     _guard(settings)
     if len(new_password) < settings.min_password_length:
         raise InvalidInput(
-            f"password must be at least {settings.min_password_length} characters")
+            f"Use a password with at least {settings.min_password_length} characters.")
     if current_password == new_password:
-        raise InvalidInput("the new password must be different")
+        raise InvalidInput("Choose a new password that is different from the current one.")
     with engine.begin() as conn:
         user = db.get_user(conn, user_id)
         if not verify_password(user["password_hash"], current_password):
-            raise InvalidCredentials("current password is incorrect")
+            raise InvalidCredentials("That password is incorrect.")
         db.update_user_password(conn, user_id, password_hash=hash_password(new_password))
         revoked = db.revoke_user_sessions(conn, user_id)
         db.record_audit(conn, actor=user["email"], action="user.password_change",

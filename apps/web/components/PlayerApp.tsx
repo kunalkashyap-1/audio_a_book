@@ -23,6 +23,8 @@ import {
   messageOf,
 } from "@/lib/api";
 import { hueFor } from "@/lib/cover";
+import { subscribeEvents } from "@/lib/events";
+import { timeUntil } from "@/lib/format";
 import { useMediaSession } from "@/lib/useMediaSession";
 import { BookDetail } from "./BookDetail";
 import { BrowseView } from "./BrowseView";
@@ -67,6 +69,7 @@ export function PlayerApp() {
   const [progressPct, setProgressPct] = useState(0);
   const [chapterStates, setChapterStates] = useState<Record<string, string>>({});
   const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
   const [generating, setGenerating] = useState(false);
   const [bookmarks, setBookmarks] = useState<BookmarkOut[]>([]);
   const [prefetched, setPrefetched] = useState<{
@@ -76,10 +79,8 @@ export function PlayerApp() {
   const [rate, setRateState] = useState<number>(() => {
     if (typeof window !== "undefined") {
       const stored = Number(localStorage.getItem("aab:rate") || "");
-      if (stored === 1 || stored === 1.25 || stored === 1.5 ||
-          stored === 1.75 || stored === 2) {
-        return stored;
-      }
+      // Any sane speed is accepted, including the slower-than-1x options.
+      if (stored >= 0.5 && stored <= 3) return stored;
     }
     return 1;
   });
@@ -176,6 +177,32 @@ export function PlayerApp() {
     }
   }, [bookId]);
 
+  // Live updates for this account: ingestion, chapter audio and imports all land
+  // while the user is anywhere in the app, so the catalogue and open book refresh
+  // without a page reload. Throttled because a render emits many progress events.
+  const liveRef = useRef({ loadBooks, loadLibrary, refreshBook, bookId });
+  liveRef.current = { loadBooks, loadLibrary, refreshBook, bookId };
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let pending = false;
+    const flush = () => {
+      timer = null;
+      if (!pending) return;
+      pending = false;
+      void liveRef.current.loadBooks();
+      void liveRef.current.loadLibrary();
+      if (liveRef.current.bookId) void liveRef.current.refreshBook();
+    };
+    const unsubscribe = subscribeEvents(() => {
+      pending = true;
+      if (!timer) timer = setTimeout(flush, 800);
+    });
+    return () => {
+      unsubscribe();
+      if (timer) clearTimeout(timer);
+    };
+  }, []);
+
   // Boot: health, catalogue, shelf, bookmarks, and a deep link (?book= / ?view=library).
   useEffect(() => {
     let cancelled = false;
@@ -247,7 +274,7 @@ export function PlayerApp() {
     async (chapterId: string, finished: ChapterManifest) => {
       const audio = audioRef.current;
       if (!audio || !finished.master_url) {
-        setNowState("no audio");
+        setNowState("No audio is available for this chapter.");
         return;
       }
 
@@ -279,6 +306,7 @@ export function PlayerApp() {
       }
 
       audio.src = mediaUrl(finished.master_url);
+      audio.playbackRate = rate;
       void audio.play().catch(() => {});
       lastSavedRef.current = savedMs;
 
@@ -287,7 +315,7 @@ export function PlayerApp() {
       setChapterState(chapterId, "playing");
       void refreshBook();
     },
-    [refreshBook, setChapterState],
+    [rate, refreshBook, setChapterState],
   );
 
   // Poll a rendering chapter until its manifest is ready. There is deliberately no
@@ -314,10 +342,10 @@ export function PlayerApp() {
             if (info.status === "failed" || info.status === "dead"
                 || info.status === "cancelled") {
               if (pollRef.current) clearInterval(pollRef.current);
-              setChapterState(chapterId, "failed");
+              setChapterState(chapterId, "Couldn’t prepare");
               setNowState(info.job_error
-                ? `render failed: ${info.job_error}`
-                : "render failed");
+                ? `Couldn’t prepare audio: ${info.job_error}`
+                : "We couldn’t prepare this chapter. Try again in a moment.");
               return;
             }
             if (info.progress !== lastProgress || info.status !== lastStatus) {
@@ -326,14 +354,14 @@ export function PlayerApp() {
               lastChangeAt = Date.now();
             }
             const idleMin = Math.floor((Date.now() - lastChangeAt) / 60_000);
-            const note = idleMin >= 10 ? ` · no change for ${idleMin} min` : "";
+            const note = idleMin >= 10 ? ` · still working` : "";
             if (info.total) {
-              setChapterState(chapterId, `${info.progress}/${info.total}`);
-              setNowState(`rendering ${info.progress}/${info.total}${note}`);
+              setChapterState(chapterId, `Preparing ${info.progress}/${info.total}`);
+              setNowState(`Preparing audio · ${info.progress}/${info.total}${note}`);
               setProgressPct((100 * info.progress) / info.total);
             } else {
-              setChapterState(chapterId, info.status || "queued");
-              setNowState(`${info.status || "queued"}${note}`);
+              setChapterState(chapterId, "Preparing audio…");
+              setNowState(`Preparing audio…${note}`);
             }
           } catch {
             // Keep polling through transient errors.
@@ -366,13 +394,13 @@ export function PlayerApp() {
           await start(chapterId, data as ChapterManifest);
           return;
         }
-        setChapterState(chapterId, "queued…");
-        setNowState("queued…");
+        setChapterState(chapterId, "Preparing audio…");
+        setNowState("Preparing audio…");
         await api.render(chapterId);
         startPolling(chapterId);
       } catch (err) {
         setError(messageOf(err));
-        setChapterState(chapterId, "error");
+        setChapterState(chapterId, "Couldn’t prepare");
       }
     },
     [start, startPolling, setChapterState],
@@ -569,8 +597,17 @@ export function PlayerApp() {
   const generateAll = useCallback(async () => {
     if (!book) return;
     setGenerating(true);
+    setNotice("");
     try {
-      await api.generate(book.work.id);
+      const result = await api.generate(book.work.id);
+      if (result.deferred > 0) {
+        setNotice(
+          `${result.jobs_created} chapter${result.jobs_created === 1 ? "" : "s"} queued. ` +
+          `${result.deferred} more can be prepared after your shared-model limit resets` +
+          (result.chapter_resets_at ? ` in ${timeUntil(result.chapter_resets_at)}` : "") +
+          ". Add your own provider in Settings to remove the limit.",
+        );
+      }
       setTimeout(() => {
         void refreshBook();
       }, 800);
@@ -664,9 +701,9 @@ export function PlayerApp() {
       hiddenBooks.find((item) => item.id === id)?.title ??
       (book?.work.id === id ? book.work.title : "this book");
     if (!window.confirm(
-      `Remove “${title}” from your home?\n\n` +
-      "It stays available to other listeners and you can restore it from “Hidden from " +
-      "your home” in your Library. Its audio is kept.",
+      `Delete “${title}”?\n\n` +
+      "The book will be deleted from your library and Browse. " +
+      "You can restore it later from My books.",
     )) return;
     try {
       await api.hideBook(id);
@@ -799,6 +836,19 @@ export function PlayerApp() {
                 </button>
               </div>
             )}
+            {notice && (
+              <div className="sticky top-0 z-20 mb-4 flex items-center justify-between gap-3 rounded-lg border border-mint-400/40 bg-ink-900/95 px-4 py-2 text-sm text-mint-300 backdrop-blur">
+                <span>{notice}</span>
+                <button
+                  type="button"
+                  aria-label="Dismiss"
+                  onClick={() => setNotice("")}
+                  className="rounded-full p-1 hover:bg-mint-400/10"
+                >
+                  <X className="h-4 w-4" aria-hidden />
+                </button>
+              </div>
+            )}
 
             {view === "library" ? (
               <LibraryView
@@ -841,6 +891,10 @@ export function PlayerApp() {
                 onPlay={(id) => void toggleBookPlayback(id)}
                 onHide={(id) => void hideBook(id)}
                 onUploaded={(id) => void onUploaded(id)}
+                onImported={() => {
+                  void loadBooks();
+                  void loadLibrary();
+                }}
               />
             )}
           </div>

@@ -13,8 +13,8 @@ import aab_db as db
 import aab_jobs
 from aab_core import AabError, Paused, sha256_hex
 from aab_core.minhash import minhash_signature
-from aab_ingest import (COVER_EXT, Chapter, ParsedBook, detect_segment_language,
-                        language_code, parse)
+from aab_ingest import (COVER_EXT, Chapter, ParsedBook, detect_document_language,
+                        detect_segment_language, language_code, parse)
 from aab_llm import registry as llm_registry
 from aab_llm import websearch
 from aab_llm.client import ChatClient
@@ -23,6 +23,7 @@ from aab_llm.characters import (CastCandidate, LLMCharacter, ResolvedCast,
 from aab_llm.ocr import OcrError, ocr_provider_from_settings
 from aab_llm.parse_scanned import (ScannedStructure, detect_structure, iter_chapters,
                                    parse_scanned_pdf)
+from aab_providers import UnsupportedLanguage, require_supported_languages
 from aab_story import (Unit, analyse_chapter, collect_cast_context, dialogue_certainty,
                        extract_cast, extract_scenes, extract_summary, infer_genders,
                        merge_short, split_blocks)
@@ -159,13 +160,26 @@ def handle(engine: sa.Engine, job: dict, settings) -> None:
 
     if parsed is not None:
         # The document's own metadata wins over the upload form: an EPUB declares its
-        # language, and the narrator bank/OCR/chapter rules must follow the text.
-        resolved = language_code(parsed.language) or work["language"]
-        if resolved != work["language"]:
+        # language, and the narrator bank/OCR/chapter rules must follow the text. But
+        # scanned text and many catalogue records are wrong (Hindi/Sanskrit imports are
+        # routinely tagged ``en``), so a strongly non-Latin script overrides it.
+        declared = language_code(parsed.language) or work["language"]
+        full_text = "\n\n".join(chapter.text for chapter in parsed.chapters)
+        detected = detect_document_language(full_text, declared)
+        if detected != work["language"]:
+            log.info("language %s: %s -> %s (detected from text)",
+                     revision_id, work["language"], detected)
             with engine.begin() as conn:
-                db.set_work_language(conn, work["id"], resolved)
-                db.set_revision_language(conn, revision_id, resolved)
-            work["language"] = resolved
+                db.set_work_language(conn, work["id"], detected)
+                db.set_revision_language(conn, revision_id, detected)
+        work["language"] = detected
+        # Stop before OCR/cast/segment work if the active engines cannot speak it; a
+        # retry is cheap once the operator picks a different engine.
+        try:
+            require_supported_languages(provider, [detected])
+        except UnsupportedLanguage as exc:
+            _fail(engine, revision_id, work["id"], exc)
+            raise
 
     _store_cover(engine, settings, work, parsed)
     _ingest_parsed(engine, settings, work, revision_id, parsed, clients, provider)
@@ -544,9 +558,7 @@ def _store_chapter(engine: sa.Engine, work: dict, revision_id: str, chapter_row:
                          [{"kind": kind, "text": block} for kind, block in blocks])
 
         segments = _segments(units, state.name_to_id, provider.max_chars_per_line,
-                             work["language"],
-                             detect_languages=bool(
-                                 db.get_flag_value(conn, "multilingual_enabled")))
+                             work["language"])
         _apply_corrections(conn, work, segments, state, provider, settings)
         db.insert_segments(conn, revision_id, chapter_row["id"], segments)
 
@@ -624,7 +636,7 @@ def _fail(engine: sa.Engine, revision_id: str, work_id: str, exc: Exception) -> 
 
 
 def _segments(units: list[Unit], name_to_id: dict[str, str], max_chars: int,
-              language: str, *, detect_languages: bool = True) -> list[dict]:
+              language: str) -> list[dict]:
     out: list[dict] = []
     for unit in units:
         chunks = split_for_tts(unit.text, max_chars)
@@ -635,8 +647,7 @@ def _segments(units: list[Unit], name_to_id: dict[str, str], max_chars: int,
                 "kind": "heading" if unit.kind == "heading" else unit.kind,
                 "text": chunk,
                 "phon": speakable(chunk),
-                "language": (detect_segment_language(chunk, language)
-                             if detect_languages else language),
+                "language": detect_segment_language(chunk, language),
                 "speaker_kind": "unattributed" if unattributed else "character",
                 "character_id": None if unattributed else name_to_id[key],
                 "gap_after_ms": unit.gap_after_ms if index == len(chunks) - 1 else 60,

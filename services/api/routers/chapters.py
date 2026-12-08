@@ -31,6 +31,8 @@ def request_audio(
         force=bool(payload and payload.force),
         reason=payload.reason if payload else None,
         actor=actor,
+        requested_by=caller.user_id,
+        admin=caller.admin,
     )
 
 
@@ -46,7 +48,8 @@ def get_audio(
     work = audio_service.chapter_work(engine, chapter_id)
     if not can_view(work, caller):
         raise NotFound("chapter not found")
-    status, payload = audio_service.render_status(settings, engine, chapter_id)
+    status, payload = audio_service.render_status(
+        settings, engine, chapter_id, admin=caller.admin)
     # The manifest points at a generation-specific master. Never let a client reuse a
     # manifest from before a voice-change regeneration.
     return JSONResponse(status_code=status, content=payload,

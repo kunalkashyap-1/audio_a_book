@@ -24,7 +24,7 @@ def install_error_handlers(app: FastAPI) -> None:
             status_code=422,
             content={
                 "code": "validation_error",
-                "message": "request failed validation",
+                "message": "Please check the details you entered.",
                 "detail": jsonable_encoder(exc.errors()),
             },
         )

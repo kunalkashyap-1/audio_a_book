@@ -26,6 +26,8 @@ type AuthValue = {
   login: (credentials: Credentials) => Promise<void>;
   register: (credentials: Credentials) => Promise<void>;
   logout: () => Promise<void>;
+  /** Mark the introductory guide seen; the server remembers it per account. */
+  completeOnboarding: () => Promise<void>;
 };
 
 const AuthContext = createContext<AuthValue | null>(null);
@@ -83,9 +85,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setUser(null);
   }, []);
 
+  const completeOnboarding = useCallback(async () => {
+    const updated = await api.completeOnboarding();
+    setUser(updated);
+  }, []);
+
   const value = useMemo<AuthValue>(
-    () => ({ user, ready, authEnabled, login, register, logout }),
-    [user, ready, authEnabled, login, register, logout],
+    () => ({ user, ready, authEnabled, login, register, logout, completeOnboarding }),
+    [user, ready, authEnabled, login, register, logout, completeOnboarding],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

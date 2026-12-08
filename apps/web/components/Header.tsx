@@ -20,10 +20,15 @@ export function Header({ health, view = "browse", onHome, onLibrary }: Props) {
   const queue = health?.queue ?? {};
   const queued = typeof queue.queued === "number" ? queue.queued : 0;
   const running = typeof queue.running === "number" ? queue.running : 0;
+  const working = queued + running;
 
-  const status = health
-    ? `${health.speech} · ${health.provider} · ${queued} queued, ${running} running`
-    : "offline";
+  const status = !health
+    ? "Offline"
+    : health.status !== "ok"
+      ? "Some features are unavailable"
+      : working > 0
+        ? `Preparing ${working} ${working === 1 ? "chapter" : "chapters"}…`
+        : "Ready";
 
   return (
     <header className="z-30 flex h-16 shrink-0 items-center gap-2 bg-ink-950/90 px-3 backdrop-blur sm:px-5">

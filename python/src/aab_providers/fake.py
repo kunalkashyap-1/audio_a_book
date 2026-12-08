@@ -22,6 +22,9 @@ class FakeProvider(TTSProvider):
     model_version = "1"
     weights_sha256 = "0" * 64
     max_chars_per_line = 320
+    # Not speech, and no language model: a fake-only chain is allowed whatever the
+    # language so offline development and the deterministic test suite still run.
+    is_fake = True
     presets = [
         "base_warm", "voice_a", "voice_b", "voice_c", "voice_d",
         "voice_e", "voice_f", "voice_g", "voice_h",

@@ -1,8 +1,9 @@
 "use client";
 
-import { useDeferredValue, useMemo, useState } from "react";
-import { ChevronDown, Headphones, Search, SearchX, Sparkles, Upload } from "lucide-react";
-import type { BookSummary } from "@aab/contracts";
+import { useDeferredValue, useEffect, useMemo, useState } from "react";
+import { BookOpen, ChevronDown, Headphones, Loader2, Search, SearchX, Sparkles, Upload } from "lucide-react";
+import type { BookSummary, CatalogueHighlights, CatalogueResult } from "@aab/contracts";
+import { api, messageOf } from "@/lib/api";
 import { BookCard } from "./BookCard";
 import { BookGrid } from "./BookGrid";
 import { UploadForm } from "./UploadForm";
@@ -18,13 +19,14 @@ type Props = {
   onPlay: (id: string) => void;
   onHide: (id: string) => void;
   onUploaded: (id: string) => void;
+  onImported: () => void;
 };
 
 const FILTERS: { id: Filter; label: string }[] = [
   { id: "all", label: "All" },
   { id: "public", label: "Public domain" },
   { id: "shelf", label: "On your shelf" },
-  { id: "processing", label: "Processing" },
+  { id: "processing", label: "Preparing" },
 ];
 
 function matchesFilter(book: BookSummary, filter: Filter, libraryIds: Set<string>): boolean {
@@ -50,10 +52,96 @@ export function BrowseView({
   onPlay,
   onHide,
   onUploaded,
+  onImported,
 }: Props) {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
+  const [sourceQuery, setSourceQuery] = useState("");
+  const [sourceResults, setSourceResults] = useState<CatalogueResult[]>([]);
+  const [sourceBusy, setSourceBusy] = useState(false);
+  const [sourceError, setSourceError] = useState("");
+  const [importing, setImporting] = useState<Set<string>>(() => new Set());
+  const [failedImports, setFailedImports] = useState<Set<string>>(() => new Set());
+  const [highlights, setHighlights] = useState<CatalogueHighlights | null>(null);
   const deferredQuery = useDeferredValue(query.trim().toLowerCase());
+
+  useEffect(() => {
+    let cancelled = false;
+    // Discovery is best effort and never blocks the catalogue: a rail simply
+    // stays empty if the server cannot reach its source.
+    void api
+      .catalogueHighlights()
+      .then((next) => {
+        if (!cancelled) setHighlights(next);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const searchSources = async (event: React.FormEvent) => {
+    event.preventDefault();
+    const term = sourceQuery.trim();
+    if (!term) return;
+    setSourceBusy(true);
+    setSourceError("");
+    try {
+      const page = await api.catalogueSearch(term);
+      setSourceResults(page.results);
+    } catch (err) {
+      setSourceError(messageOf(err));
+      setSourceResults([]);
+    } finally {
+      setSourceBusy(false);
+    }
+  };
+
+  // The import endpoint only queues work; the worker creates the book a few
+  // seconds later. Follow the job so the new title appears as soon as it exists,
+  // even when the live event stream is unavailable.
+  const followImport = async (jobId: string, key: string) => {
+    let state = "queued";
+    for (let attempt = 0; attempt < 30; attempt += 1) {
+      await new Promise((resolve) => window.setTimeout(resolve, 2000));
+      try {
+        state = (await api.job(jobId)).state;
+      } catch {
+        continue; // transient failure: keep waiting until the cap
+      }
+      if (state !== "queued" && state !== "running") break;
+    }
+    if (state === "succeeded" || state === "queued" || state === "running") {
+      onImported();
+      return;
+    }
+    setFailedImports((current) => new Set(current).add(key));
+    setSourceError("This edition could not be imported. Try another source.");
+  };
+
+  const importSource = async (result: CatalogueResult) => {
+    const key = `${result.source}:${result.identifier}`;
+    setImporting((current) => new Set(current).add(key));
+    setSourceError("");
+    try {
+      const queued = await api.importCatalogue(result.source, result.identifier, {
+        title: result.title,
+        author: result.author,
+        language: result.language,
+      });
+      void followImport(queued.job_id, key);
+    } catch (err) {
+      // Do not leave an Import button that can only fail again this session.
+      setFailedImports((current) => new Set(current).add(key));
+      setSourceError(messageOf(err));
+    } finally {
+      setImporting((current) => {
+        const next = new Set(current);
+        next.delete(key);
+        return next;
+      });
+    }
+  };
 
   const filtered = useMemo(
     () =>
@@ -71,6 +159,8 @@ export function BrowseView({
     () => books.filter((book) => libraryIds.has(book.id)).slice(0, 8),
     [books, libraryIds],
   );
+
+  const uploads = useMemo(() => books.filter((book) => book.mine).slice(0, 8), [books]);
 
   const totalWords = useMemo(
     () => books.reduce((sum, book) => sum + (book.word_count || 0), 0),
@@ -91,8 +181,8 @@ export function BrowseView({
             </p>
             <h1 className="mt-1 text-3xl font-black tracking-tight sm:text-4xl">Browse</h1>
             <p className="mt-1 max-w-xl text-sm text-mist-400">
-              Public-domain books and your own uploads. Pick a title and the local worker
-              turns it into a full-cast audiobook.
+              Public-domain books and your own uploads. Pick a title and we’ll prepare a
+              full-cast audiobook you can play here.
             </p>
           </div>
           <label className="relative w-full sm:w-72">
@@ -141,6 +231,20 @@ export function BrowseView({
         </div>
       </header>
 
+      <details className="group rounded-2xl bg-ink-900/60 p-4 sm:p-5" open={books.length === 0}>
+        <summary className="flex cursor-pointer list-none items-center gap-2 text-sm font-bold text-mist-200">
+          <Upload className="h-4 w-4 text-mint-400" aria-hidden />
+          Add a book
+          <span className="ml-1 hidden text-xs font-normal text-mist-500 sm:inline">
+            TXT, Markdown, HTML, EPUB, DOCX or text-based PDF
+          </span>
+          <ChevronDown className="ml-auto h-4 w-4 text-mist-500 transition-transform group-open:rotate-180" aria-hidden />
+        </summary>
+        <div className="mt-4 max-w-md">
+          <UploadForm onUploaded={onUploaded} />
+        </div>
+      </details>
+
       {shelf.length > 0 && filter === "all" && !deferredQuery && (
         <section aria-labelledby="jump-back-heading">
           <div className="mb-3 flex items-center gap-2">
@@ -166,21 +270,70 @@ export function BrowseView({
         </section>
       )}
 
+      {uploads.length > 0 && filter === "all" && !deferredQuery && (
+        <section aria-labelledby="uploads-heading">
+          <div className="mb-3 flex items-center gap-2">
+            <Upload className="h-5 w-5 text-mint-400" aria-hidden />
+            <h2 id="uploads-heading" className="text-xl font-bold">
+              Your uploads
+            </h2>
+            <span className="badge">Only you can see these</span>
+          </div>
+          <div className="rail -mx-1 gap-3 px-1 pb-1">
+            {uploads.map((book) => (
+              <div key={book.id} className="w-40 shrink-0 sm:w-44">
+                <BookCard
+                  book={book}
+                  playing={playingBookId === book.id}
+                  inLibrary={libraryIds.has(book.id)}
+                  onOpen={() => onOpen(book.id)}
+                  onPlay={() => onPlay(book.id)}
+                  onHide={() => onHide(book.id)}
+                />
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {books.length > 0 && filter === "all" && !deferredQuery && (
+        <section aria-labelledby="newest-heading">
+          <div className="mb-3 flex items-center gap-2">
+            <Sparkles className="h-5 w-5 text-mint-400" aria-hidden />
+            <h2 id="newest-heading" className="text-xl font-bold">
+              Latest additions
+            </h2>
+          </div>
+          <div className="rail -mx-1 gap-3 px-1 pb-1">
+            {books.slice(0, 8).map((book) => (
+              <div key={book.id} className="w-40 shrink-0 sm:w-44">
+                <BookCard
+                  book={book}
+                  playing={playingBookId === book.id}
+                  inLibrary={libraryIds.has(book.id)}
+                  onOpen={() => onOpen(book.id)}
+                  onPlay={() => onPlay(book.id)}
+                  onHide={() => onHide(book.id)}
+                />
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
       {books.length === 0 && !loading ? (
-        <section className="grid gap-6 rounded-2xl bg-gradient-to-br from-ink-850 to-ink-900 p-6 sm:p-10 lg:grid-cols-[1fr_360px] lg:items-center">
+        <section className="grid gap-6 rounded-2xl bg-gradient-to-br from-ink-850 to-ink-900 p-6 sm:p-10">
           <div>
             <span className="inline-grid h-14 w-14 place-items-center rounded-full bg-mint-400/15 text-mint-400">
               <Headphones className="h-7 w-7" aria-hidden />
             </span>
             <h2 className="mt-4 text-2xl font-black">Your catalogue is empty</h2>
             <p className="mt-2 max-w-md text-sm leading-relaxed text-mist-400">
-              Upload an EPUB, DOCX, HTML, Markdown, TXT or text-based PDF. The worker
-              extracts chapters, casts voices and renders audio you can play here.
+              Upload an EPUB, DOCX, HTML, Markdown, TXT or text-based PDF with the
+              <span className="font-semibold text-mist-200"> Add a book </span>
+              panel above. We’ll find the chapters, choose voices and prepare audio you
+              can play here.
             </p>
-          </div>
-          <div className="rounded-xl bg-ink-950/60 p-4">
-            <h3 className="mb-3 text-sm font-bold">Add your first book</h3>
-            <UploadForm onUploaded={onUploaded} />
           </div>
         </section>
       ) : filtered.length === 0 ? (
@@ -206,7 +359,7 @@ export function BrowseView({
         <section aria-labelledby="catalogue-heading">
           <div className="mb-3 flex items-baseline justify-between gap-4">
             <h2 id="catalogue-heading" className="text-xl font-bold">
-              {filter === "shelf" ? "On your shelf" : filter === "processing" ? "Processing" : "All books"}
+              {filter === "shelf" ? "On your shelf" : filter === "processing" ? "Preparing" : "All books"}
             </h2>
             <span className="text-xs text-mist-500">
               {filtered.length} {filtered.length === 1 ? "title" : "titles"}
@@ -224,18 +377,158 @@ export function BrowseView({
         </section>
       )}
 
-      {books.length > 0 && (
-        <details className="group rounded-2xl bg-ink-900/60 p-4 sm:p-5">
-          <summary className="flex cursor-pointer list-none items-center gap-2 text-sm font-bold text-mist-200">
-            <Upload className="h-4 w-4 text-mint-400" aria-hidden />
-            Have a book file? Add it to the catalogue
-            <ChevronDown className="ml-auto h-4 w-4 text-mist-500 transition-transform group-open:rotate-180" aria-hidden />
-          </summary>
-          <div className="mt-4 max-w-md">
-            <UploadForm onUploaded={onUploaded} />
+      <section aria-labelledby="public-library-heading" className="space-y-4">
+        <div className="flex flex-wrap items-baseline justify-between gap-3">
+          <div>
+            <h2 id="public-library-heading" className="text-xl font-bold">
+              Discover
+            </h2>
+            <p className="mt-1 text-sm text-mist-400">
+              Public-domain books from Project Gutenberg, Open Library and the Internet
+              Archive. Import one and it joins the catalogue above.
+            </p>
           </div>
-        </details>
-      )}
+        </div>
+
+        <SourceRail title="Hot right now" results={highlights?.hot ?? []}
+                    importing={importing} failed={failedImports} onImport={importSource} />
+        <SourceRail title="Trending now" results={highlights?.trending ?? []}
+                    importing={importing} failed={failedImports} onImport={importSource} />
+        <SourceRail title="Latest public releases" results={highlights?.latest ?? []}
+                    importing={importing} failed={failedImports} onImport={importSource} />
+
+        <div className="rounded-2xl bg-ink-900/60 p-4 sm:p-5">
+          <form onSubmit={(event) => void searchSources(event)} className="flex flex-wrap gap-2">
+            <input
+              className="field min-w-0 flex-1"
+              placeholder="Search Project Gutenberg, Open Library or Internet Archive…"
+              aria-label="Search public book sources"
+              value={sourceQuery}
+              onChange={(event) => setSourceQuery(event.target.value)}
+            />
+            <button className="btn" type="submit" disabled={sourceBusy || !sourceQuery.trim()}>
+              {sourceBusy ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> : <Search className="h-4 w-4" aria-hidden />}
+              Search sources
+            </button>
+          </form>
+          <p className="mt-2 text-xs text-mist-500">
+            Internet results come from external public catalogues. Importing downloads the
+            edition and prepares it here; local books above are already prepared.
+          </p>
+          {sourceError && <p className="mt-3 text-xs text-rose-400">{sourceError}</p>}
+          {sourceResults.length > 0 && (
+            <ul className="mt-4 space-y-2">
+              {sourceResults.map((result) => (
+                <SourceResultRow
+                  key={`${result.source}:${result.identifier}`}
+                  result={result}
+                  busy={importing.has(`${result.source}:${result.identifier}`)}
+                  failed={failedImports.has(`${result.source}:${result.identifier}`)}
+                  onImport={() => void importSource(result)}
+                />
+              ))}
+            </ul>
+          )}
+        </div>
+      </section>
     </div>
+  );
+}
+
+/** One discovery rail of external catalogue results, each importable.
+ *  Hidden entirely when its source answered nothing (offline or empty). */
+function SourceRail({
+  title,
+  results,
+  importing,
+  failed,
+  onImport,
+}: {
+  title: string;
+  results: CatalogueResult[];
+  importing: Set<string>;
+  failed: Set<string>;
+  onImport: (result: CatalogueResult) => void;
+}) {
+  if (results.length === 0) return null;
+  return (
+    <div>
+      <div className="mb-2 flex items-center gap-2 text-xs font-semibold uppercase tracking-[0.16em] text-mist-400">
+        {title}
+        <span className="badge">From the internet</span>
+      </div>
+      <ul className="grid gap-2 sm:grid-cols-2">
+        {results.slice(0, 6).map((result) => (
+          <SourceResultRow
+            key={`${result.source}:${result.identifier}`}
+            result={result}
+            busy={importing.has(`${result.source}:${result.identifier}`)}
+            failed={failed.has(`${result.source}:${result.identifier}`)}
+            onImport={() => onImport(result)}
+          />
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+/** Compact source card: cover, provider badge, title, author and a one-line teaser. */
+function SourceResultRow({
+  result,
+  busy,
+  failed,
+  onImport,
+}: {
+  result: CatalogueResult;
+  busy: boolean;
+  failed: boolean;
+  onImport: () => void;
+}) {
+  const [coverBroken, setCoverBroken] = useState(false);
+  return (
+    <li className="flex items-center gap-3 rounded-lg bg-ink-950/50 p-3">
+      {result.cover_url && !coverBroken ? (
+        // Remote catalogue cover, loaded by the browser directly from the provider.
+        <img
+          src={result.cover_url}
+          alt=""
+          loading="lazy"
+          onError={() => setCoverBroken(true)}
+          className="h-16 w-11 shrink-0 rounded object-cover"
+        />
+      ) : (
+        <div className="grid h-16 w-11 shrink-0 place-items-center rounded bg-ink-800 text-mist-500">
+          <BookOpen className="h-5 w-5" aria-hidden />
+        </div>
+      )}
+      <div className="min-w-0 flex-1">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="badge badge-gold">{result.source_name}</span>
+          <span className="text-[11px] text-mist-500">
+            {result.language.toUpperCase()}
+          </span>
+        </div>
+        <p className="mt-0.5 truncate text-sm font-semibold text-mist-100">
+          {result.title}
+        </p>
+        <p className="truncate text-xs text-mist-400">
+          {result.author || "Unknown author"}
+        </p>
+        {result.description && (
+          <p className="mt-0.5 line-clamp-2 text-[11px] leading-snug text-mist-500">
+            {result.description}
+          </p>
+        )}
+      </div>
+      <button
+        type="button"
+        className="btn-ghost !px-3 !py-1.5 !text-xs"
+        disabled={busy || failed}
+        onClick={onImport}
+        title={failed ? "This edition could not be imported" : undefined}
+      >
+        {failed ? "Unavailable" : busy ? "Importing…" : "Import"}
+      </button>
+    </li>
   );
 }

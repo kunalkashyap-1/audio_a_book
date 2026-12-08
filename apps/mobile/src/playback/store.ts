@@ -84,7 +84,7 @@ export const usePlayback = create<PlaybackStore>((set, get) => ({
       set({
         manifest,
         status: "playing",
-        message: manifest.complete ? "" : "partial render",
+        message: manifest.complete ? "" : "Some parts are still being prepared.",
         durationMs: manifest.duration_ms,
       });
     } catch (error) {

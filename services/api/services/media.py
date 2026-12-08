@@ -15,6 +15,7 @@ import aab_db as db
 from aab_core import (AabError, Forbidden, InvalidInput, NotFound, RangeNotSatisfiable,
                       Settings, sha256_hex, utcnow)
 from aab_ingest import detect_format
+from services.api.services import quota as quota_service
 from services.api.services.books import MAX_UPLOAD
 
 RANGE_RE = re.compile(r"bytes=(\d*)-(\d*)")
@@ -97,20 +98,32 @@ def accept_upload(settings: Settings, engine: Engine, upload_id: str, token: str
                 row["token_hash"], sha256_hex(token)):
             raise NotFound("upload not found")
         if row["expires_at"] is not None and row["expires_at"] < utcnow():
-            raise Forbidden("upload token expired")
+            raise Forbidden("This upload link has expired. Start the upload again.")
         revision = (db.get_revision_by_work(conn, row["work_id"])
                     if row["work_id"] else None)
+        if revision is not None:
+            work = db.get_work(conn, revision["work_id"])
+            owner_id = work.get("owner_id")
+            owner_admin = bool(owner_id and db.user_role(conn, owner_id) == "admin")
+            if owner_id:
+                quota_service.require_book_slot(
+                    conn, owner_id, work["id"], admin=owner_admin)
     if revision is None:
         raise NotFound("upload not found")
 
     if len(content) > MAX_UPLOAD:
-        raise InvalidInput("file larger than 30 MB")
+        raise InvalidInput("That file is larger than 30 MB.")
     detect_format(Path(row["path"]).name, content)
     stored = Path(row["path"])
     stored.parent.mkdir(parents=True, exist_ok=True)
     stored.write_bytes(content)
     with engine.begin() as conn:
+        if owner_id:
+            db.lock_user(conn, owner_id)
+            quota_service.require_book_slot(
+                conn, owner_id, work["id"], admin=owner_admin)
         db.update_upload(conn, upload_id, status="uploaded", size=len(content))
         db.enqueue(conn, kind="ingest.revision", target_type="revision",
                    target_id=revision["id"], priority=50,
-                   idempotency_key=f"ingest:{revision['id']}")
+                   idempotency_key=f"ingest:{revision['id']}",
+                   requested_by=owner_id)

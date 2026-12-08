@@ -6,6 +6,7 @@ import {
   ActivityIndicator,
   Alert,
   FlatList,
+  Image,
   Pressable,
   RefreshControl,
   ScrollView,
@@ -14,9 +15,9 @@ import {
   TextInput,
   View,
 } from "react-native";
-import type { BookSummary } from "@aab/contracts";
+import type { BookSummary, CatalogueResult } from "@aab/contracts";
 
-import { api, messageOf } from "@/api/client";
+import { api, messageOf, API_BASE } from "@/api/client";
 import { useAuth } from "@/auth/AuthProvider";
 import { BookCard } from "@/components/BookCard";
 import { EmptyState } from "@/components/EmptyState";
@@ -30,7 +31,7 @@ const FILTERS: { id: Filter; label: string }[] = [
   { id: "all", label: "All" },
   { id: "public", label: "Public domain" },
   { id: "shelf", label: "On your shelf" },
-  { id: "processing", label: "Processing" },
+  { id: "processing", label: "Preparing" },
 ];
 
 function matchesFilter(book: BookSummary, filter: Filter, shelf: Set<string>): boolean {
@@ -52,6 +53,10 @@ export default function BrowseScreen() {
   const { user } = useAuth();
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
+  const [sourceQuery, setSourceQuery] = useState("");
+  const [sourceResults, setSourceResults] = useState<CatalogueResult[]>([]);
+  const [sourceBusy, setSourceBusy] = useState(false);
+  const [importing, setImporting] = useState("");
 
   const health = useQuery({
     queryKey: ["health"],
@@ -59,6 +64,10 @@ export default function BrowseScreen() {
     refetchInterval: 15_000,
   });
   const books = useQuery({ queryKey: ["books"], queryFn: () => api.books() });
+  const highlights = useQuery({
+    queryKey: ["highlights"],
+    queryFn: api.catalogueHighlights,
+  });
   const library = useQuery({
     queryKey: ["library"],
     queryFn: api.library,
@@ -77,7 +86,7 @@ export default function BrowseScreen() {
       void queryClient.invalidateQueries({ queryKey: ["library"] });
       void queryClient.invalidateQueries({ queryKey: ["hidden"] });
     },
-    onError: (err) => Alert.alert("Could not remove book", messageOf(err)),
+    onError: (err) => Alert.alert("Couldn’t delete book", messageOf(err)),
   });
 
   const confirmHide = (book: BookSummary) => {
@@ -86,12 +95,12 @@ export default function BrowseScreen() {
       return;
     }
     Alert.alert(
-      "Remove from your home?",
-      `“${book.title}” disappears from Browse and your shelf. It stays available to other listeners, and you can restore it from your Library. Its audio is kept.`,
+      "Delete this book?",
+      `“${book.title}” will be deleted from your library and Browse. You can restore it later from your Library.`,
       [
         { text: "Cancel", style: "cancel" },
         {
-          text: "Remove",
+          text: "Delete",
           style: "destructive",
           onPress: () => hide.mutate(book.id),
         },
@@ -115,11 +124,59 @@ export default function BrowseScreen() {
     [books.data, shelfIds],
   );
 
+  const uploads = useMemo(
+    () => (books.data?.items ?? []).filter((book) => book.mine).slice(0, 8),
+    [books.data],
+  );
+
+  const latest = useMemo(
+    () => (books.data?.items ?? []).slice(0, 8),
+    [books.data],
+  );
+
+  const searchSources = async () => {
+    const term = sourceQuery.trim();
+    if (!term) return;
+    setSourceBusy(true);
+    try {
+      setSourceResults((await api.catalogueSearch(term)).results);
+    } catch (err) {
+      Alert.alert("Couldn’t search public sources", messageOf(err));
+    } finally {
+      setSourceBusy(false);
+    }
+  };
+
+  const importSource = async (result: CatalogueResult) => {
+    setImporting(result.identifier);
+    try {
+      await api.importCatalogue(result.source, result.identifier, {
+        title: result.title,
+        author: result.author,
+        language: result.language,
+      });
+      Alert.alert(
+        "Importing",
+        `“${result.title}” is being added. It will appear in Browse shortly.`,
+      );
+      setTimeout(() => {
+        void queryClient.invalidateQueries({ queryKey: ["books"] });
+        void queryClient.invalidateQueries({ queryKey: ["library"] });
+      }, 1500);
+    } catch (err) {
+      Alert.alert("Couldn’t import book", messageOf(err));
+    } finally {
+      setImporting("");
+    }
+  };
+
   const status = health.data
-    ? `${health.data.speech} · ${health.data.provider}`
+    ? health.data.status === "ok"
+      ? "Ready"
+      : "Limited"
     : health.isError
-      ? "offline"
-      : "connecting…";
+      ? "Offline"
+      : "Connecting…";
 
   const openBook = (id: string) => {
     router.push({ pathname: "/book/[id]", params: { id } });
@@ -160,7 +217,7 @@ export default function BrowseScreen() {
       </Text>
       <Text style={styles.hero}>Browse</Text>
       <Text style={styles.subtitle}>
-        Public-domain books and your own uploads, turned into full-cast audiobooks locally.
+        Public-domain books and your own uploads, turned into full-cast audiobooks.
       </Text>
 
       <View style={styles.searchWrap}>
@@ -220,6 +277,160 @@ export default function BrowseScreen() {
           </ScrollView>
         </View>
       ) : null}
+      {uploads.length > 0 && filter === "all" && !query.trim() ? (
+        <View style={styles.shelf}>
+          <View style={styles.sectionTitleRow}>
+            <Upload color={colors.mint400} size={18} />
+            <Text style={styles.sectionTitle}>Your uploads</Text>
+          </View>
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.rail}
+          >
+            {uploads.map((book) => (
+              <View key={book.id} style={styles.railCard}>
+                <BookCard
+                  book={book}
+                  inLibrary={shelfIds.has(book.id)}
+                  onOpen={() => openBook(book.id)}
+                />
+              </View>
+            ))}
+          </ScrollView>
+        </View>
+      ) : null}
+
+      {latest.length > 0 && filter === "all" && !query.trim() ? (
+        <View style={styles.shelf}>
+          <View style={styles.sectionTitleRow}>
+            <Sparkles color={colors.mint400} size={18} />
+            <Text style={styles.sectionTitle}>Latest additions</Text>
+          </View>
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.rail}
+          >
+            {latest.map((book) => (
+              <View key={book.id} style={styles.railCard}>
+                <BookCard
+                  book={book}
+                  inLibrary={shelfIds.has(book.id)}
+                  onOpen={() => openBook(book.id)}
+                />
+              </View>
+            ))}
+          </ScrollView>
+        </View>
+      ) : null}
+
+      <View style={styles.sources}>
+        <View style={styles.sectionTitleRow}>
+          <BookOpen color={colors.mint400} size={18} />
+          <Text style={styles.sectionTitle}>Public sources</Text>
+        </View>
+        <Text style={styles.sourceHint}>
+          Books in this library are ready to listen. Internet results come from Project
+          Gutenberg, Open Library and the Internet Archive and are imported first.
+        </Text>
+        {[
+          ...(highlights.data?.hot ?? []).slice(0, 2).map((result) => ({ result, label: "Hot" })),
+          ...(highlights.data?.trending ?? []).slice(0, 2).map((result) => ({ result, label: "Trending" })),
+        ].map(({ result, label }) => (
+          <View key={`${label}:${result.source}:${result.identifier}`} style={styles.sourceRow}>
+              {result.cover_url ? (
+                <Image
+                  source={{
+                    uri: result.cover_url.startsWith("/")
+                      ? `${API_BASE}${result.cover_url}`
+                      : result.cover_url,
+                  }}
+                  style={styles.sourceCover}
+                  accessibilityLabel=""
+                />
+              ) : null}
+            <View style={styles.sourceText}>
+              <Text numberOfLines={1} style={styles.sourceTitle}>
+                {result.title}
+              </Text>
+              <Text numberOfLines={1} style={styles.sourceMeta}>
+                {label} · {result.source_name} · {result.author || "Unknown author"}
+              </Text>
+              {result.description ? (
+                <Text numberOfLines={2} style={styles.sourceMeta}>
+                  {result.description}
+                </Text>
+              ) : null}
+            </View>
+            <Pressable
+              onPress={() => void importSource(result)}
+              disabled={importing === result.identifier}
+              style={styles.sourceImport}
+              accessibilityRole="button"
+              accessibilityLabel={`Import ${result.title}`}
+            >
+              {importing === result.identifier ? (
+                <ActivityIndicator color={colors.ink950} size="small" />
+              ) : (
+                <Text style={styles.sourceImportText}>Import</Text>
+              )}
+            </Pressable>
+          </View>
+        ))}
+        <View style={styles.searchWrap}>
+          <Search color={colors.mist500} size={17} style={styles.searchIcon} />
+          <TextInput
+            value={sourceQuery}
+            onChangeText={setSourceQuery}
+            placeholder="Search public book sources…"
+            placeholderTextColor={colors.mist500}
+            style={styles.searchInput}
+            autoCorrect={false}
+            returnKeyType="search"
+            onSubmitEditing={() => void searchSources()}
+            accessibilityLabel="Search public book sources"
+          />
+          <Pressable
+            onPress={() => void searchSources()}
+            disabled={sourceBusy || !sourceQuery.trim()}
+            hitSlop={8}
+            accessibilityRole="button"
+            accessibilityLabel="Search public sources"
+          >
+            {sourceBusy ? (
+              <ActivityIndicator color={colors.mint400} size="small" />
+            ) : (
+              <Text style={styles.sourceGo}>Go</Text>
+            )}
+          </Pressable>
+        </View>
+        {sourceResults.slice(0, 5).map((result) => (
+          <View key={`${result.source}:${result.identifier}`} style={styles.sourceRow}>
+            <View style={styles.sourceText}>
+              <Text numberOfLines={1} style={styles.sourceTitle}>
+                {result.title}
+              </Text>
+              <Text numberOfLines={1} style={styles.sourceMeta}>
+                {result.source_name} · {result.author || "Unknown author"}
+              </Text>
+            </View>
+            <Pressable
+              onPress={() => void importSource(result)}
+              disabled={importing === result.identifier}
+              style={styles.sourceImport}
+              accessibilityRole="button"
+              accessibilityLabel={`Import ${result.title}`}
+            >
+              {importing === result.identifier ? (
+                <ActivityIndicator color={colors.ink950} size="small" />
+              ) : (
+                <Text style={styles.sourceImportText}>Import</Text>
+              )}
+            </Pressable>
+          </View>
+        ))}
+      </View>
     </View>
   );
 
@@ -393,6 +604,60 @@ const styles = StyleSheet.create({
   },
   railCard: {
     width: 156,
+  },
+  sources: {
+    marginTop: spacing.lg,
+    gap: spacing.sm,
+  },
+  sourceHint: {
+    color: colors.mist500,
+    fontSize: type.caption,
+    lineHeight: 18,
+  },
+  sourceGo: {
+    color: colors.mint300,
+    fontSize: type.small,
+    fontWeight: "800",
+  },
+  sourceRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.md,
+    backgroundColor: colors.ink900,
+    borderRadius: radius.md,
+    padding: spacing.sm,
+  },
+  sourceText: {
+    flex: 1,
+  },
+  sourceCover: {
+    width: 36,
+    height: 52,
+    borderRadius: radius.sm,
+    backgroundColor: colors.ink850,
+  },
+  sourceTitle: {
+    color: colors.mist100,
+    fontSize: type.small,
+    fontWeight: "700",
+  },
+  sourceMeta: {
+    color: colors.mist500,
+    fontSize: type.caption,
+    marginTop: 2,
+  },
+  sourceImport: {
+    backgroundColor: colors.mint400,
+    borderRadius: radius.pill,
+    paddingHorizontal: spacing.md,
+    paddingVertical: 6,
+    minWidth: 64,
+    alignItems: "center",
+  },
+  sourceImportText: {
+    color: colors.ink950,
+    fontSize: type.caption,
+    fontWeight: "800",
   },
   loading: {
     alignItems: "center",

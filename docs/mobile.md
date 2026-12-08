@@ -2,7 +2,9 @@
 
 React Native client that mirrors the web shell: catalogue, library, book detail,
 player and account settings, with background playback and offline chapter downloads.
-It talks to the same FastAPI server through `@aab/contracts` types.
+It also includes the one-time introduction, a **My books** restore view inside the
+library, and a **Narration AI** screen for the account's own provider. It talks to the
+same FastAPI server through `@aab/contracts` types.
 
 ## Stack
 
@@ -33,6 +35,7 @@ POST /api/v1/auth/mobile/login
 POST /api/v1/auth/mobile/refresh
 POST /api/v1/auth/mobile/logout
 POST /api/v1/auth/password
+POST /api/v1/auth/onboarding/complete
 GET  /api/v1/auth/export
 ```
 
@@ -40,8 +43,26 @@ Access tokens last 15 minutes and the refresh session lasts 24 hours (absolute).
 client refreshes silently when an access token expires, and refresh tokens rotate on use
 without extending the 24-hour session. Logging out revokes the refresh token and clears
 secure storage. Changing the password (Settings → Change password) revokes every session
-on every device. The public catalogue and playback of shareable books work without an
-account; library, uploads, bookmarks and progress require one.
+on every device. The first sign-in shows a short introductory guide once per account;
+completing it is recorded on the server, so it does not reappear on another device. The
+public catalogue and playback of shareable books work without an account; library,
+uploads, bookmarks and progress require one.
+
+Settings → **Narration AI** manages the account's own provider through `/api/v1/me/llm`.
+One provider + model serves every AI task for that account's books; without one, the
+account uses the shared model while the administrator allows it. The same screen shows the
+shared-model allowance (books this week, chapters today and each reset countdown); a
+provider of the account's own removes those limits.
+
+While the app is open it polls the account's activity feed every five seconds
+(`/api/v1/events/poll`) and refreshes the affected screens, so ingest and chapter audio
+finish without the user reopening anything. Polling pauses in the background.
+
+Uploading previews the document's metadata (title, author, description, cover) before it is
+sent, and the title field only becomes editable once a file is chosen. Browse lists the
+account's own uploads first and can search Project Gutenberg / Standard Ebooks / Open
+Library / Internet Archive, importing a result into the library. A book whose voices were
+cast for a different speech engine shows a warning on its detail screen.
 
 Point the app at a server with `EXPO_PUBLIC_API_URL`:
 
@@ -107,11 +128,11 @@ App icons and splash assets live in `apps/mobile/assets/` and are wired through
 ## Layout
 
 ```
-apps/mobile/app/                 Expo Router routes: (tabs), book/[id], player, upload, login
+apps/mobile/app/                 Expo Router routes: (tabs), book/[id], player, upload, login, narration
 apps/mobile/src/api/client.ts    fetch wrapper, token refresh, media URL signing
 apps/mobile/src/auth/            auth provider + secure-store token persistence
 apps/mobile/src/playback/        expo-audio player, Zustand store, status bridge
 apps/mobile/src/lib/downloads.ts offline chapter files + cached manifests
-apps/mobile/src/components/      shared UI (covers, badges, cards, mini player, screen)
+apps/mobile/src/components/      shared UI (covers, badges, cards, mini player, screen, onboarding)
 apps/mobile/src/theme/           design tokens matching the web palette
 ```

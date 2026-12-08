@@ -234,8 +234,8 @@ export function BookDetail({
             type="button"
             onClick={onDeleteBook}
             className="grid h-11 w-11 place-items-center rounded-full border border-mist-500/40 text-mist-300 transition-colors hover:border-rose-400/60 hover:text-rose-400"
-            aria-label="Remove this book from your home"
-            title="Remove from your home"
+            aria-label="Delete this book"
+            title="Delete book"
           >
             <Trash2 className="h-5 w-5" aria-hidden />
           </button>
@@ -245,10 +245,10 @@ export function BookDetail({
             className="btn-ghost"
             onClick={onGenerate}
             disabled={generating || chapters.length === 0}
-            title="Queue every chapter for rendering"
+            title="Prepare every chapter"
           >
             <RefreshCw className={`h-4 w-4 ${generating ? "animate-spin" : ""}`} aria-hidden />
-            {generating ? "Queueing…" : "Generate all"}
+            {generating ? "Preparing…" : "Prepare all"}
           </button>
 
           {resumable && resumeChapter && (
@@ -260,16 +260,26 @@ export function BookDetail({
         </div>
       </header>
 
+      {book.engine_mismatch && (
+        <div className="rounded-xl border border-amber-400/40 bg-amber-400/5 px-4 py-3 text-sm text-amber-200">
+          <p className="font-semibold">The speech engine changed</p>
+          <p className="mt-1 text-xs leading-relaxed text-amber-100/80">
+            The cast was voiced for {book.voice_model_family ?? "another engine"}, but the
+            engine now is {book.active_model_family ?? "different"}. Prepare the chapters
+            again to refresh the audio with the current voices.
+          </p>
+        </div>
+      )}
+
       {failed && (
         <div
           role="alert"
           className="rounded-xl border border-rose-400/40 bg-rose-400/5 px-4 py-3 text-sm text-rose-300"
         >
-          <p className="font-semibold">This book could not be processed.</p>
+          <p className="font-semibold">This book couldn’t be prepared.</p>
           {book.error && <p className="mt-1 text-xs">{book.error}</p>}
           <p className="mt-2 text-xs text-mist-300">
-            Try a TXT, Markdown, HTML, EPUB, DOCX or text-based PDF file. Scanned PDFs
-            need OCR, which is disabled on this instance.
+            Try uploading it again, or choose a different file.
           </p>
         </div>
       )}
@@ -279,10 +289,10 @@ export function BookDetail({
           role="status"
           className="rounded-xl border border-amber-400/40 bg-amber-400/5 px-4 py-3 text-sm text-amber-200"
         >
-          <p className="font-semibold">Voice cast needs attention.</p>
+          <p className="font-semibold">Some voices need a review.</p>
           <p className="mt-1 text-xs text-amber-100/80">
-            Some voices were assigned without a verified model decision. Re-upload this book
-            when the configured LLM route is healthy.
+            We couldn’t confirm every voice for this book. You can listen now, or prepare
+            the audio again later.
           </p>
         </div>
       )}
@@ -308,7 +318,7 @@ export function BookDetail({
           <span className="text-xs text-mist-500">
             {chapters.length > 0
               ? `${chapters.length} · ${formatLongDuration(minutes)}`
-              : "waiting for the contents page"}
+              : "Finding chapters…"}
           </span>
         </div>
 
@@ -316,7 +326,7 @@ export function BookDetail({
           <p className="px-2 pb-3 text-sm text-mist-400">
             {failed
               ? "No chapters were detected."
-              : "Analysing the book — chapters appear as soon as the contents page is read."}
+              : "Finding chapters — they appear as soon as the book has been read."}
           </p>
         ) : (
           <ol className="space-y-0.5">
@@ -369,9 +379,9 @@ export function BookDetail({
                         {chapter.audio_stale && (
                           <span
                             className="badge badge-gold shrink-0"
-                            title="Voice assignment changed — regenerate this chapter to hear the new voice"
+                            title="The voice for this chapter changed. Prepare the audio again to hear it."
                           >
-                            stale
+                            Voice changed
                           </span>
                         )}
                       </span>
@@ -417,9 +427,7 @@ export function BookDetail({
               <span
                 key={member.character_id ?? `cast-${index}`}
                 className="chip"
-                title={`${member.role || "character"} · voice ${member.voice || "unknown"}${
-                  member.verified_by ? ` · ${member.verified_by}` : ""
-                }`}
+                title={`${member.role || "character"} · voice ${member.voice || "unknown"}`}
               >
                 <Mic2 className="h-3 w-3 text-mint-400" aria-hidden />
                 {member.name} · {member.voice || "voice"}

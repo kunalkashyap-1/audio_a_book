@@ -1,22 +1,40 @@
 import type { ChapterState } from "@aab/contracts";
 
-/** Compact status label for a chapter row, matching the zero-build player. */
+/** Friendly status label for a chapter row. */
 export function chapterLabel(chapter: ChapterState): string {
   switch (chapter.status) {
     case "ready":
-      return "ready";
+      return "Ready";
     case "rendering":
-      return chapter.total ? `${chapter.progress}/${chapter.total}` : "rendering";
+      return chapter.total ? `Preparing ${chapter.progress}/${chapter.total}` : "Preparing audio…";
     case "ready_with_gaps":
-      return "ready (gaps)";
+      return "Ready · some parts missing";
     case "processing":
-      return "processing…";
+      return "Reading the book…";
     case "empty":
-      return "empty";
+      return "No text found";
     case "not_started":
-      return "not started";
+      return "Not started";
+    case "failed":
+    case "dead":
+    case "cancelled":
+      return "Couldn’t prepare";
     default:
-      return chapter.status;
+      return "Preparing…";
+  }
+}
+
+/** Friendly badge for a whole book, or null when it is ready and needs no badge. */
+export function bookStatusLabel(status: string): string | null {
+  switch (status) {
+    case "ready":
+      return null;
+    case "failed":
+    case "dead":
+    case "cancelled":
+      return "Couldn’t prepare";
+    default:
+      return "Preparing…";
   }
 }
 
@@ -24,6 +42,20 @@ export function shortDate(value: string | null | undefined): string {
   if (!value) return "";
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? "" : date.toLocaleDateString();
+}
+
+/** "5 minutes" / "3 hours" / "2 days" until an ISO instant, for quota resets. */
+export function timeUntil(value: string | null | undefined): string {
+  if (!value) return "";
+  const ms = new Date(value).getTime() - Date.now();
+  if (Number.isNaN(ms)) return "";
+  if (ms <= 0) return "now";
+  const minutes = Math.ceil(ms / 60_000);
+  if (minutes < 60) return `${minutes} minute${minutes === 1 ? "" : "s"}`;
+  const hours = Math.ceil(minutes / 60);
+  if (hours < 24) return `${hours} hour${hours === 1 ? "" : "s"}`;
+  const days = Math.ceil(hours / 24);
+  return `${days} day${days === 1 ? "" : "s"}`;
 }
 
 /** Compact "m:ss" clock label used by bookmark rows and the sleep timer. */

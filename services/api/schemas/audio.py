@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import datetime
+
 from pydantic import BaseModel, Field
 
 
@@ -44,6 +46,9 @@ class GenerateResult(BaseModel):
 
     chapters: int
     jobs_created: int
+    # Chapters left for after the shared-model allowance resets (0 when unlimited).
+    deferred: int = 0
+    chapter_resets_at: datetime | None = None
 
 
 class ManifestSegment(BaseModel):

@@ -1,11 +1,15 @@
 import { Platform } from "react-native";
 import type {
   BookDetail,
+  BookMetadataPreview,
   BookPage,
   BookProgress,
   BookmarkCreate,
   BookmarkList,
   BookmarkOut,
+  CatalogueHighlights,
+  CatalogueImportResult,
+  CatalogueSearchPage,
   ChapterManifest,
   Credentials,
   GenerateResult,
@@ -13,6 +17,7 @@ import type {
   HiddenBookPage,
   LibraryEntry,
   LibraryPage,
+  LiveEventBatch,
   MobileTokenPair,
   ProgressState,
   ProgressUpdate,
@@ -20,6 +25,10 @@ import type {
   RenderPending,
   RenderRequest,
   UploadResult,
+  UserLLMConfigSet,
+  UserLLMProbe,
+  UserLLMStatus,
+  UserNarrationInfo,
   UserOut,
 } from "@aab/contracts";
 
@@ -246,6 +255,23 @@ export function mediaUrl(path: string | null | undefined): string {
 export const api = {
   health: () => request<Health>("/api/v1/health"),
 
+  completeOnboarding: () =>
+    request<UserOut>("/api/v1/auth/onboarding/complete", { method: "POST" }),
+
+  llmStatus: () => request<UserLLMStatus>("/api/v1/me/llm/config"),
+
+  saveLlmConfig: (payload: UserLLMConfigSet) =>
+    request<UserLLMStatus>("/api/v1/me/llm/config", {
+      method: "PUT",
+      ...jsonBody(payload),
+    }),
+
+  deleteLlmConfig: () =>
+    request<UserLLMStatus>("/api/v1/me/llm/config", { method: "DELETE" }),
+
+  probeLlmConfig: () =>
+    request<UserLLMProbe>("/api/v1/me/llm/probe", { method: "POST" }),
+
   books: (offset = 0, limit = 100) =>
     request<BookPage>(
       `/api/v1/books?${new URLSearchParams({
@@ -264,6 +290,47 @@ export const api = {
 
   uploadBook: (form: FormData) =>
     request<UploadResult>("/api/v1/books", { method: "POST", body: form }),
+
+  setMyNarration: (bookId: string, chapterOrdinal: number, characterId: string) =>
+    request<UserNarrationInfo>(
+      `/api/v1/me/books/${encodeURIComponent(bookId)}/chapters/${chapterOrdinal}/narration`,
+      { method: "PUT", ...jsonBody({ character_id: characterId }) },
+    ),
+
+  clearMyNarration: (bookId: string, chapterOrdinal: number) =>
+    request<UserNarrationInfo>(
+      `/api/v1/me/books/${encodeURIComponent(bookId)}/chapters/${chapterOrdinal}/narration`,
+      { method: "DELETE" },
+    ),
+
+  inspectBook: (form: FormData) =>
+    request<BookMetadataPreview>("/api/v1/books/inspect", {
+      method: "POST",
+      body: form,
+    }),
+
+  catalogueSearch: (query: string) =>
+    request<CatalogueSearchPage>(
+      `/api/v1/catalogue/search?q=${encodeURIComponent(query)}`,
+    ),
+
+  catalogueHighlights: () =>
+    request<CatalogueHighlights>("/api/v1/catalogue/highlights"),
+
+  pollEvents: (since?: string) =>
+    request<LiveEventBatch>(
+      `/api/v1/events/poll${since ? `?since=${encodeURIComponent(since)}` : ""}`,
+    ),
+
+  importCatalogue: (
+    adapterId: string,
+    identifier: string,
+    metadata?: { title?: string; author?: string | null; language?: string },
+  ) =>
+    request<CatalogueImportResult>("/api/v1/catalogue/import", {
+      method: "POST",
+      ...jsonBody({ adapter_id: adapterId, identifier, ...metadata }),
+    }),
 
   generate: (bookId: string) =>
     request<GenerateResult>(`/api/v1/books/${encodeURIComponent(bookId)}/generate`, {
@@ -336,7 +403,14 @@ export const api = {
 };
 
 export function messageOf(error: unknown): string {
-  if (error instanceof ApiError) return error.message;
-  if (error instanceof Error) return error.message;
-  return "Something went wrong";
+  if (error instanceof ApiError) {
+    if (error.status >= 500) {
+      return "Something went wrong on the server. Please try again in a moment.";
+    }
+    return error.message || "Something went wrong. Please try again.";
+  }
+  if (error instanceof Error && error.name === "TypeError") {
+    return "We can’t reach the server right now. Check your connection and try again.";
+  }
+  return "Something went wrong. Please try again.";
 }

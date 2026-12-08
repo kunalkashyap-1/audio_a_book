@@ -93,7 +93,7 @@ export default function AccountPage() {
           </p>
 
           {!ready ? (
-            <p className="mt-5 text-sm text-mist-400">Checking session…</p>
+            <p className="mt-5 text-sm text-mist-400">Loading your account…</p>
           ) : (
             <form onSubmit={submit} className="mt-5 grid gap-3">
               <label className="grid gap-1 text-xs text-mist-400">
@@ -144,7 +144,7 @@ export default function AccountPage() {
           {ready && user ? (
             <div className="mt-5 border-t border-ink-800 pt-4">
               <p className="text-xs text-mist-400">
-                Download a JSON copy of your account, shelf, progress and bookmarks.
+                Download a copy of your account, shelf, progress and bookmarks.
               </p>
               <button
                 type="button"

@@ -17,6 +17,7 @@ import aab_db as db
 from aab_core import Conflict, NotFound, Settings, secretbox
 from aab_llm import registry as llm_registry
 from services.api.dependencies import Caller
+from services.api.services import quota as quota_service
 
 
 def actor_of(caller: Caller) -> str:
@@ -40,6 +41,7 @@ def _work(row: dict) -> dict:
         "id": row["id"], "title": row["title"], "author": row["author"],
         "language": row["language"], "rights_basis": row["rights_basis"],
         "shareable": bool(row["shareable"]), "owner_id": row["owner_id"],
+        "owner_email": row.get("owner_email"),
         "status": row["status"], "chapters": int(row["chapters"]),
         "created_at": row["created_at"],
         "voice_model_family": row.get("voice_model_family"),
@@ -609,6 +611,9 @@ def llm_config(engine: Engine, settings: Settings) -> dict:
     with engine.connect() as conn:
         providers = db.list_llm_providers(conn)
         routes = db.list_llm_routes(conn)
+        shared_access = db.llm_shared_access(conn)
+        user_configs = [_admin_user_llm_info(row, settings)
+                        for row in db.list_user_llm_configs(conn)]
     by_id = {row["id"]: row for row in providers}
     out_routes = []
     for task in db.LLM_TASKS:
@@ -625,7 +630,86 @@ def llm_config(engine: Engine, settings: Settings) -> dict:
             "updated_at": route["updated_at"],
         })
     return {"providers": [_llm_provider_info(row, settings) for row in providers],
-            "routes": out_routes, "tasks": list(db.LLM_TASKS)}
+            "routes": out_routes, "tasks": list(db.LLM_TASKS),
+            "shared_access": shared_access,
+            "user_configs": user_configs}
+
+
+def _admin_user_llm_info(row: dict, settings: Settings) -> dict:
+    return {
+        "user_id": row["id"], "email": row["email"], "role": row["role"],
+        "kind": row["kind"], "base_url": row["base_url"], "model": row["model"],
+        "has_key": bool(row.get("api_key_enc")),
+        "key_hint": _provider_hint(row, settings),
+        "timeout_s": float(row["timeout_s"]), "max_tokens": int(row["max_tokens"]),
+        "context_window": row.get("context_window"),
+        "enabled": bool(row.get("enabled", True)),
+        "updated_at": row["updated_at"],
+    }
+
+
+def set_llm_shared_access(engine: Engine, caller: Caller, settings: Settings, *,
+                          enabled: bool, reason: str | None) -> dict:
+    with engine.begin() as conn:
+        before = db.llm_shared_access(conn)
+        row = db.set_flag(conn, key=db.LLM_SHARED_ACCESS_KEY,
+                          value={"enabled": bool(enabled)})
+        db.record_audit(
+            conn, actor=actor_of(caller), action="llm.shared_access",
+            target_type="feature_flag", target_id=db.LLM_SHARED_ACCESS_KEY,
+            before={"enabled": before}, after={"enabled": bool(enabled)},
+            reason=reason)
+    return {"key": row["key"], "enabled": bool(enabled),
+            "updated_at": row["updated_at"]}
+
+
+def probe_user_llm_config(engine: Engine, caller: Caller, settings: Settings,
+                          user_id: str) -> dict:
+    """Operator test for an account's private provider; the key stays server-side."""
+    from services.api.services import me as me_service
+
+    with engine.begin() as conn:
+        db.get_user(conn, user_id)
+        db.record_audit(conn, actor=actor_of(caller),
+                        action="llm.user_probe", target_type="user",
+                        target_id=user_id, reason="admin")
+    return me_service.probe_user_config(engine, settings, user_id)
+
+
+def shared_model_quota(engine: Engine) -> dict:
+    """Global allowance plus each account's current shared-model usage."""
+    with engine.connect() as conn:
+        limits = db.shared_model_limits(conn)
+        items = []
+        for user in db.list_users(conn):
+            config = db.get_user_llm_config(conn, user["id"])
+            books = db.book_quota_usage(conn, user["id"])
+            chapters = db.chapter_quota_usage(conn, user["id"])
+            items.append({
+                "user_id": user["id"], "email": user["email"],
+                "role": user["role"],
+                "own_provider": bool(config and config.get("enabled", True)),
+                "books_used": books["used"],
+                "book_resets_at": quota_service.as_utc(books["resets_at"]),
+                "chapters_used": chapters["used"],
+                "chapter_resets_at": quota_service.as_utc(chapters["resets_at"]),
+            })
+    return {"limits": limits, "items": items}
+
+
+def set_shared_model_quota(engine: Engine, caller: Caller, *,
+                           books_per_week: int, chapters_per_day: int,
+                           reason: str | None) -> dict:
+    with engine.begin() as conn:
+        before = db.shared_model_limits(conn)
+        after = db.set_shared_model_limits(
+            conn, books_per_week=books_per_week,
+            chapters_per_day=chapters_per_day)
+        db.record_audit(
+            conn, actor=actor_of(caller), action="quota.set",
+            target_type="feature_flag", target_id="shared_model_quota",
+            before=before, after=after, reason=reason)
+    return after
 
 
 def create_llm_provider(engine: Engine, caller: Caller, settings: Settings, *,

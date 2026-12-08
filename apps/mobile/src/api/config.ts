@@ -15,7 +15,7 @@ export function resolveApiBase(
       base: resolved,
       error: options.dev
         ? null
-        : "This Android build has no API URL configured. Set EXPO_PUBLIC_API_URL to the HTTPS address of your server and rebuild the app.",
+        : "This app isn’t connected to a library server. Ask whoever provided the app for help.",
     };
   }
 
@@ -25,7 +25,7 @@ export function resolveApiBase(
   } catch {
     return {
       base,
-      error: `The configured API URL "${base}" is not a valid http(s) URL.`,
+      error: "The server address doesn’t look right. Ask whoever provided the app for help.",
     };
   }
 
@@ -34,14 +34,14 @@ export function resolveApiBase(
   if (parsed.protocol !== "https:") {
     return {
       base,
-      error: `Release builds require an HTTPS API URL; "${base}" uses ${parsed.protocol.replace(":", "")}.`,
+      error: "This app can’t connect securely to its server. Ask whoever provided the app for help.",
     };
   }
   const host = parsed.hostname.toLowerCase();
   if (host === "localhost" || host === "127.0.0.1" || host === "10.0.2.2") {
     return {
       base,
-      error: `Release builds cannot use the development host "${host}". Configure a public HTTPS API URL.`,
+      error: "This app can’t reach its server from here. Ask whoever provided the app for help.",
     };
   }
   return { base, error: null };

@@ -22,6 +22,13 @@ class ProviderUnavailable(ProviderError):
     retryable = True
 
 
+class UnsupportedLanguage(ProviderError):
+    """No configured engine has a phonemizer/voice for the requested language."""
+
+    code = "unsupported_language"
+    retryable = False
+
+
 @dataclass(frozen=True)
 class TTSLine:
     line_id: str
@@ -58,6 +65,9 @@ class TTSProvider(ABC):
     sample_rate: int = 24000
     max_chars_per_line: int = 320
     presets: list[str]
+    # The deterministic development voice is not a language engine: a chain that only
+    # contains it must not block offline/test renders, but it never counts as support.
+    is_fake = False
 
     @abstractmethod
     def synthesize(self, lines: list[TTSLine], voice: Voice) -> list[AudioPart]:
@@ -99,3 +109,66 @@ def build_provider(settings: Settings, selection=None) -> TTSProvider:
     if len(chain) == 1:
         return chain[0]
     return ProviderRouter(chain)
+
+
+def language_key(value: str | None) -> str:
+    """Base language code used by voice banks: ``en-US`` → ``en``, ``zh_Hans`` → ``zh``."""
+    return (value or "").strip().lower().replace("_", "-").split("-")[0]
+
+
+def engine_chain(provider: TTSProvider) -> list[TTSProvider]:
+    """The ordered engines behind a router/guard, or the provider itself."""
+    chain = getattr(provider, "chain", None)
+    return list(chain) if chain else [provider]
+
+
+def supported_languages(provider: TTSProvider) -> set[str] | None:
+    """Languages the configured *real* engines can narrate.
+
+    ``None`` means the chain contains only the deterministic fake voice, which is used
+    by tests/offline installs and must not block a render. A fake fallback appended to a
+    real chain never contributes support, so an unsupported language is reported instead
+    of silently rendering beeps.
+    """
+    real = [item for item in engine_chain(provider)
+            if not getattr(item, "is_fake", False)]
+    if not real:
+        return None
+    languages: set[str] = set()
+    for item in real:
+        try:
+            capabilities = item.capabilities()
+        except Exception:  # a broken capability probe must not claim support
+            continue
+        for code in capabilities.get("languages") or []:
+            key = language_key(code)
+            if key and key != "na":
+                languages.add(key)
+    return languages
+
+
+def unsupported_languages(provider: TTSProvider, languages) -> list[str]:
+    """Base codes in ``languages`` that no real configured engine can narrate."""
+    supported = supported_languages(provider)
+    if supported is None:
+        return []
+    requested = {language_key(code) for code in languages}
+    return sorted(code for code in requested if code and code not in supported)
+
+
+def require_supported_languages(provider: TTSProvider, languages) -> None:
+    """Fail before synthesis when the active chain has no voice for a language."""
+    missing = unsupported_languages(provider, languages)
+    if not missing:
+        return
+    supported = sorted(supported_languages(provider) or ())
+    detail = (f" Configured engines support: {', '.join(supported)}."
+              if supported else "")
+    raise UnsupportedLanguage(
+        "No configured speech engine can narrate "
+        + ", ".join(repr(code) for code in missing)
+        + "."
+        + detail
+        + " Choose an engine that supports it in Admin → Speech synthesis,"
+        + " or import a book in a supported language."
+    )

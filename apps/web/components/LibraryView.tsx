@@ -1,6 +1,6 @@
 "use client";
 
-import { BookOpen, ChevronDown, EyeOff, Library, RotateCcw } from "lucide-react";
+import { BookOpen, ChevronDown, Library, RotateCcw, Trash2 } from "lucide-react";
 import type { BookSummary } from "@aab/contracts";
 import { BookGrid } from "./BookGrid";
 
@@ -80,13 +80,12 @@ export function LibraryView({
       {hiddenBooks.length > 0 && (
         <details className="group rounded-xl bg-ink-900/70 p-4">
           <summary className="flex cursor-pointer list-none items-center gap-2 text-sm font-bold text-mist-200">
-            <EyeOff className="h-4 w-4 text-mist-400" aria-hidden />
-            Hidden from your home · {hiddenBooks.length}
+            <Trash2 className="h-4 w-4 text-mist-400" aria-hidden />
+            Deleted books · {hiddenBooks.length}
             <ChevronDown className="ml-auto h-4 w-4 text-mist-500 transition-transform group-open:rotate-180" aria-hidden />
           </summary>
           <p className="mt-2 text-xs text-mist-400">
-            Hidden books stay available to other listeners. Restoring one puts it back in
-            Browse; add it to your shelf again whenever you like.
+            These books are not in your catalogue or library. Restore one to add it back.
           </p>
           <ul className="mt-3 space-y-0.5">
             {hiddenBooks.map((book) => (

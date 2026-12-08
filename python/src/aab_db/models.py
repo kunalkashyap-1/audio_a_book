@@ -18,6 +18,9 @@ users = sa.Table(
     sa.Column("password_hash", sa.String(200), nullable=False),
     sa.Column("role", sa.String(20), nullable=False, server_default="user"),
     sa.Column("created_at", sa.DateTime, nullable=False),
+    # Set once when the account has seen the introductory guide. NULL means "not yet";
+    # the guide is per account, not per browser or device.
+    sa.Column("onboarded_at", sa.DateTime),
 )
 
 series = sa.Table(
@@ -232,6 +235,18 @@ narration_overrides = sa.Table(
     sa.Column("updated_at", sa.DateTime, nullable=False),
 )
 
+# Per-account narration voice. It wins over the operator's global override for that
+# account only; clearing it falls back to the global entry (or the automatic decision).
+user_narration_overrides = sa.Table(
+    "user_narration_overrides", metadata,
+    sa.Column("user_id", sa.String(40), sa.ForeignKey("users.id"), primary_key=True),
+    sa.Column("work_id", sa.String(40), sa.ForeignKey("works.id"), primary_key=True),
+    sa.Column("chapter_ordinal", sa.Integer, primary_key=True),
+    sa.Column("character_id", sa.String(40), sa.ForeignKey("characters.id"),
+              nullable=False),
+    sa.Column("updated_at", sa.DateTime, nullable=False),
+)
+
 performance_directives = sa.Table(
     "performance_directives", metadata,
     sa.Column("segment_id", sa.String(40), sa.ForeignKey("narration_segments.id"),
@@ -318,8 +333,14 @@ jobs = sa.Table(
     sa.Column("progress", sa.Integer, nullable=False, server_default="0"),
     sa.Column("total", sa.Integer, nullable=False, server_default="0"),
     sa.Column("error", sa.JSON),
+    # Task-specific input carried from the enqueuer to the handler (e.g. the
+    # catalogue card metadata for a public import). Never read by the job engine.
+    sa.Column("payload", sa.JSON),
     sa.Column("created_at", sa.DateTime, nullable=False),
     sa.Column("updated_at", sa.DateTime, nullable=False),
+    # Who asked for this job. Worker-side LLM resolution uses this account's private
+    # provider when one exists; NULL means the system/operator configuration.
+    sa.Column("requested_by", sa.String(40)),
     sa.Index("ix_jobs_claim", "state", "priority", "created_at"),
 )
 
@@ -478,6 +499,27 @@ llm_routes = sa.Table(
     sa.Column("model", sa.String(200)),
     sa.Column("fallback_provider_id", sa.String(40),
               sa.ForeignKey("llm_providers.id")),
+    sa.Column("updated_at", sa.DateTime, nullable=False),
+)
+
+# One private narration provider per account. It is deliberately simpler than the
+# admin-managed registry: a single endpoint/model serves every LLM task for that
+# account's books. Absence of a row means "inherit the shared configuration when the
+# administrator allows it".
+user_llm_config = sa.Table(
+    "user_llm_config", metadata,
+    sa.Column("user_id", sa.String(40), sa.ForeignKey("users.id"), primary_key=True),
+    sa.Column("kind", sa.String(30), nullable=False,
+              server_default="openai_compatible"),
+    sa.Column("base_url", sa.String(500), nullable=False),
+    sa.Column("model", sa.String(200), nullable=False),
+    sa.Column("api_key_enc", sa.Text),
+    sa.Column("capabilities", sa.JSON, nullable=False, server_default="{}"),
+    sa.Column("timeout_s", sa.Float, nullable=False, server_default="90"),
+    sa.Column("max_tokens", sa.Integer, nullable=False, server_default="1200"),
+    sa.Column("context_window", sa.Integer),
+    sa.Column("enabled", sa.Boolean, nullable=False, server_default=sa.true()),
+    sa.Column("created_at", sa.DateTime, nullable=False),
     sa.Column("updated_at", sa.DateTime, nullable=False),
 )
 

@@ -43,6 +43,26 @@ def _entry_languages(entry) -> list[str]:
             if el.text and el.text.strip()]
 
 
+def _entry_cover(entry) -> str | None:
+    for link in entry.findall(f"{{{ATOM}}}link"):
+        href = link.get("href")
+        if href and str(link.get("rel", "")).endswith("image"):
+            href = href.strip()
+            # OPDS hrefs may be relative to the feed origin.
+            if href.startswith("/"):
+                return f"https://standardebooks.org{href}"
+            return href
+    return None
+
+
+def _entry_description(entry) -> str | None:
+    for tag in (f"{{{ATOM}}}summary", f"{{{ATOM}}}content", f"{{{DC}}}description"):
+        el = entry.find(tag)
+        if el is not None and (el.text or "").strip():
+            return el.text.strip()
+    return None
+
+
 class StandardEbooks(CatalogueAdapter):
     id = "standardebooks"
     name = "Standard Ebooks"
@@ -67,6 +87,8 @@ class StandardEbooks(CatalogueAdapter):
                 author=authors[0] if authors else None,
                 language=languages[0] if languages else "en",
                 rights_basis="public_domain_us", territories=("US",),
+                cover_url=_entry_cover(entry),
+                description=_entry_description(entry),
             ))
         return results
 

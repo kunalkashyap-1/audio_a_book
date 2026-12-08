@@ -11,11 +11,13 @@ import sqlalchemy as sa
 
 import aab_db as db
 from aab_audio import build_master, duration_ms, write_wav
+from aab_ingest import detect_document_language, detect_segment_language
 from aab_llm import attribution
 from aab_llm import context as llm_context
 from aab_llm import registry as llm_registry
 from aab_llm.narration import (NARRATION_PROMPT_VERSION, ChapterVoice,
                                analyze_chapter_voice)
+from aab_providers import UnsupportedLanguage, require_supported_languages
 from aab_tts import (model_block, params_block, perf_block, render_key, speakable,
                      speaker_identity, voice_block)
 from aab_tts.qc import QCResult, qc_part, qc_roundtrip
@@ -457,6 +459,40 @@ def handle(engine: sa.Engine, job: dict, settings) -> None:
         # Phase 7 flags: cloning off by default; multilingual voice pick is a stub.
         cloning_enabled = bool(db.get_flag_value(conn, "cloning_enabled"))
         multilingual = bool(db.get_flag_value(conn, "multilingual_enabled"))
+        segments = db.chapter_segments(conn, chapter["id"])
+
+    # Legacy rows may still carry the upload/catalogue language: detection used to be
+    # gated behind a flag, and a wrong declaration stuck to every segment. Re-detect
+    # from the chapter text before planning so old books heal on their next render too.
+    # The render key includes the language, so relabelled rows cannot reuse wrong audio.
+    chapter_language = detect_document_language(
+        "\n".join(segment["text"] for segment in segments), work["language"])
+    changes = []
+    for segment in segments:
+        detected = detect_segment_language(segment["text"], chapter_language)
+        if detected != segment["language"]:
+            changes.append((segment["id"], detected))
+            segment["language"] = detected
+    if changes:
+        with engine.begin() as conn:
+            for segment_id, language in changes:
+                conn.execute(sa.update(db.narration_segments)
+                             .where(db.narration_segments.c.id == segment_id)
+                             .values(language=language))
+        log.info("language %s: %d segment(s) relabelled from text",
+                 chapter["id"], len(changes))
+    languages = {segment["language"] for segment in segments}
+
+    # Stop before attribution, planning or synthesis. The provider chain deliberately
+    # ends with a fake voice and engines downgrade unsupported languages to a default
+    # phonemizer, so without this check a book in an unsupported language would "succeed"
+    # with wrong-sounding audio (or beeps) and burn the generation budget.
+    try:
+        require_supported_languages(provider, languages)
+    except UnsupportedLanguage:
+        with engine.begin() as conn:
+            db.set_render_set_status(conn, render_set_id, "failed")
+        raise
 
     _attribute_chapter(engine, settings, chapter, work)
     with engine.connect() as conn:

@@ -22,7 +22,8 @@ log = logging.getLogger("aab.tts")
 
 from aab_core import AabError, Settings
 
-from . import ProviderError, ProviderUnavailable, TTSProvider
+from . import (ProviderError, ProviderUnavailable, TTSProvider, UnsupportedLanguage,
+               unsupported_languages)
 
 
 @dataclass(frozen=True)
@@ -161,12 +162,23 @@ class ProviderRouter:
         return self._chain[0] if self._chain else None
 
     def synthesize(self, lines, voice):
+        # A language no real engine speaks must not be delegated to the deterministic
+        # fake at the end of the chain: that publishes beeps (or the engine's wrong
+        # phonemizer) and looks like success. Real engines are still tried, so a chain
+        # with a language-specific engine keeps its fallback; only the fake is skipped.
+        missing = unsupported_languages(self, {line.lang for line in lines})
         last: Exception | None = None
         for provider in self._chain:
+            if missing and getattr(provider, "is_fake", False):
+                continue
             try:
                 return provider.synthesize(lines, voice)
             except ProviderError as exc:
                 last = exc
+        if missing:
+            raise UnsupportedLanguage(
+                "No configured speech engine can narrate "
+                + ", ".join(repr(code) for code in missing) + ".")
         raise last or ProviderError("no usable providers in the chain")
 
     def health(self) -> list[dict]:

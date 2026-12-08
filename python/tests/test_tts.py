@@ -12,7 +12,9 @@ from fastapi.testclient import TestClient
 
 import aab_db as db
 from aab_core import Settings
-from aab_providers import AudioPart, ProviderError, ProviderUnavailable, TTSLine, Voice
+from aab_providers import (AudioPart, ProviderError, ProviderUnavailable, TTSLine,
+                           UnsupportedLanguage, Voice, require_supported_languages,
+                           supported_languages, unsupported_languages)
 from aab_providers.fake import FakeProvider
 from aab_providers.kokoro import KokoroProvider
 from aab_providers.router import ProviderRouter, build_provider_chain
@@ -414,7 +416,108 @@ def test_provider_router_synthesize_and_health() -> None:
     assert provider.health()[0]["model_id"] == "fake-formant"
 
 
+class _EnglishOnlyProvider(FakeProvider):
+    """A real engine whose capability probe says it only speaks English."""
+
+    is_fake = False
+
+    def capabilities(self) -> dict:
+        caps = super().capabilities()
+        caps["languages"] = ["en"]
+        return caps
+
+    def synthesize(self, lines, voice):
+        if any(line.lang != "en" for line in lines):
+            raise UnsupportedLanguage("english-only engine")
+        return super().synthesize(lines, voice)
+
+
+def test_fake_fallback_never_claims_language_support() -> None:
+    # A fake-only chain is the offline/test escape hatch and allows anything.
+    assert supported_languages(FakeProvider()) is None
+    require_supported_languages(FakeProvider(), ["hi", "sa"])
+
+    # A fake appended to a real chain must not make unsupported languages pass.
+    router = ProviderRouter([_EnglishOnlyProvider(), FakeProvider()])
+    assert supported_languages(router) == {"en"}
+    assert unsupported_languages(router, ["en", "hi"]) == ["hi"]
+    with pytest.raises(UnsupportedLanguage, match="'hi'"):
+        require_supported_languages(router, ["hi"])
+    require_supported_languages(router, ["en"])
+
+    # The router itself must not fall through to the fake voice for that language.
+    with pytest.raises(UnsupportedLanguage, match="'hi'"):
+        router.synthesize([TTSLine(line_id="s1", text="नमस्ते", lang="hi")],
+                          Voice(preset_id="base_warm", revision=1))
+    # A fake-only chain remains usable for offline development and tests.
+    assert ProviderRouter([FakeProvider()]).synthesize(
+        [TTSLine(line_id="s1", text="नमस्ते", lang="hi")],
+        Voice(preset_id="base_warm", revision=1))
+
+
 # Worker QC integration ---------------------------------------------------
+
+def test_tts_preflight_stops_before_synthesis(engine, settings, tmp_path,
+                                              monkeypatch) -> None:
+    from aab_jobs import drain
+    from services.worker.worker.jobs import tts as tts_job
+    from services.worker.worker.main import HANDLERS
+    from test_pipeline import HINDI, render_chapter, seed_book
+
+    source = tmp_path / "hindi.txt"
+    source.write_text(HINDI)
+    seeded = seed_book(engine, settings, source)
+    drain(engine, settings.worker_id, HANDLERS, settings)
+    with engine.connect() as conn:
+        chapter = db.list_chapters(conn, seeded["work"]["id"])[0]
+    render_chapter(engine, settings, chapter)
+    with engine.connect() as conn:
+        job = conn.execute(
+            sa.select(db.jobs).where(db.jobs.c.kind == "tts.chapter")
+        ).mappings().one()
+        render_set_id = job["target_id"]
+
+    monkeypatch.setattr(tts_job, "get_provider",
+                        lambda *args, **kwargs: _EnglishOnlyProvider())
+    with pytest.raises(UnsupportedLanguage, match="'hi'"):
+        tts_job.handle(engine, dict(job), settings)
+
+    with engine.connect() as conn:
+        renders = int(conn.execute(
+            sa.select(sa.func.count()).select_from(db.audio_renders)).scalar_one())
+        render_set = db.get_render_set(conn, render_set_id)
+    assert renders == 0
+    assert render_set["status"] == "failed"
+
+
+def test_render_relabels_legacy_segments_from_the_text(engine, settings,
+                                                       tmp_path) -> None:
+    """Books ingested before text detection keep wrong rows; a render heals them."""
+    from aab_jobs import drain
+    from services.worker.worker.main import HANDLERS
+    from test_pipeline import HINDI, render_chapter, seed_book
+
+    source = tmp_path / "hindi.txt"
+    source.write_text(HINDI)
+    seeded = seed_book(engine, settings, source)
+    drain(engine, settings.worker_id, HANDLERS, settings)
+    with engine.begin() as conn:
+        # Simulate a book stored before detection: every language is the wrong "en".
+        conn.execute(sa.update(db.works).values(language="en"))
+        conn.execute(sa.update(db.revisions).values(language="en"))
+        conn.execute(sa.update(db.narration_segments).values(language="en"))
+    with engine.connect() as conn:
+        chapter = db.list_chapters(conn, seeded["work"]["id"])[0]
+
+    render_chapter(engine, settings, chapter)
+    drain(engine, settings.worker_id, HANDLERS, settings)
+
+    with engine.connect() as conn:
+        segments = db.chapter_segments(conn, chapter["id"])
+        render_sets = conn.execute(sa.select(db.render_sets)).mappings().all()
+    assert {segment["language"] for segment in segments} == {"hi"}
+    assert any(row["status"] == "ready" for row in render_sets)
+
 
 def test_worker_marks_qc_status(settings, engine) -> None:
     from aab_jobs import drain

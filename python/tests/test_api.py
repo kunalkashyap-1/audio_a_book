@@ -106,7 +106,7 @@ def test_upload_creates_book_and_ingests(settings) -> None:
             "total", "rendering", "audio_stale", "narration_mode", "narration_state",
             "narration_character", "narration_confidence",
             "narration_override_character_id",
-            "narration_override_character"} == set(detail["chapters"][0])
+            "narration_override_character", "narration_override_source"} == set(detail["chapters"][0])
 
 
 def test_v1_catalogue_is_paginated_legacy_is_bare(settings) -> None:
@@ -121,14 +121,16 @@ def test_v1_catalogue_is_paginated_legacy_is_bare(settings) -> None:
     assert len(page["items"]) == 1
     assert {"id", "title", "author", "language", "status", "chapters",
             "rights_basis", "word_count", "description", "cover_url",
-            "series_id", "series_title", "series_position", "created_at"} == \
+            "series_id", "series_title", "series_position", "created_at",
+            "mine"} == \
         set(page["items"][0])
 
     legacy = client.get("/api/books").json()
     assert isinstance(legacy, list) and len(legacy) == 2
     assert {"id", "title", "author", "language", "status", "chapters",
             "rights_basis", "word_count", "description", "cover_url",
-            "series_id", "series_title", "series_position", "created_at"} == \
+            "series_id", "series_title", "series_position", "created_at",
+            "mine"} == \
         set(legacy[0])
     assert {b["title"] for b in legacy} == {"Book A", "Book B"}
 
@@ -201,7 +203,7 @@ def test_presigned_upload_requires_secret(settings) -> None:
     # Forbidden is 404 by design: it never confirms what exists.
     assert r.status_code == 404
     assert r.json()["code"] == "forbidden"
-    assert "AAB_ADMIN_TOKEN" in r.json()["message"]
+    assert r.json()["message"] == "Uploads are not available on this server."
 
 
 def test_upload_rejects_oversize(settings) -> None:
@@ -362,6 +364,32 @@ def test_failed_render_surfaces_the_job_error_and_requeues(settings) -> None:
     assert retry.json()["status"] == "queued"
     run_jobs(client)
     assert client.get(f"/api/v1/chapters/{chapter_id}/audio").status_code == 200
+
+
+def test_unsupported_language_is_explained_to_listeners(settings) -> None:
+    """Only an actionable language failure bypasses the generic message."""
+    from services.api.services import audio as audio_service
+
+    client = make_client(settings)
+    book_id = upload(client)["book_id"]
+    run_jobs(client)
+    chapter_id = first_chapter(client, book_id)
+    job_id = client.post(f"/api/v1/chapters/{chapter_id}/audio").json()["job_id"]
+    with client.app.state.engine.begin() as conn:
+        db.fail_job(conn, job_id, code="unsupported_language",
+                    message="No configured speech engine can narrate 'sa'.",
+                    retryable=False)
+
+    _, body = audio_service.render_status(
+        settings, client.app.state.engine, chapter_id, admin=False)
+    assert body["job_error"] == "No configured speech engine can narrate 'sa'."
+
+    with client.app.state.engine.begin() as conn:
+        db.fail_job(conn, job_id, code="provider_unavailable",
+                    message="no speech engine configured", retryable=False)
+    _, body = audio_service.render_status(
+        settings, client.app.state.engine, chapter_id, admin=False)
+    assert "no speech engine configured" not in body["job_error"]
 
 
 def test_audio_delivery_with_ranges(settings) -> None:
@@ -531,7 +559,10 @@ def test_generate_book_skips_chapters_still_processing(settings) -> None:
     _drop_chapter_body(client, chapters[1]["id"])
 
     body = client.post(f"/api/v1/books/{book_id}/generate").json()
-    assert body == {"chapters": 1, "jobs_created": 1}
+    assert body["chapters"] == 1
+    assert body["jobs_created"] == 1
+    assert body["deferred"] == 0
+    assert body["chapter_resets_at"] is None
 
 
 # ---------------------------------------------------------------- auth and privacy

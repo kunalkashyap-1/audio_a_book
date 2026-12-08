@@ -19,12 +19,17 @@ import type {
   AdminSeriesPage,
   AdminWork,
   AdminWorkPage,
+  AuthStatus,
   BookDetail,
+  BookMetadataPreview,
   BookPage,
   BookProgress,
   BookmarkCreate,
   BookmarkList,
   BookmarkOut,
+  CatalogueHighlights,
+  CatalogueImportResult,
+  CatalogueSearchPage,
   ChapterManifest,
   ChapterNarrationResult,
   ChapterNarrationSet,
@@ -45,14 +50,19 @@ import type {
   LLMProviderUpdate,
   LLMRouteInfo,
   LLMRouteSet,
+  LLMSharedAccessInfo,
   LibraryEntry,
   LibraryPage,
+  MyBookPage,
   ProgressState,
   ProgressUpdate,
   PasswordChange,
   ProviderInfo,
   RenderPending,
   RenderRequest,
+  SharedModelQuotaInfo,
+  SharedModelQuotaPage,
+  SharedModelQuotaSet,
   TTSConfigPage,
   TTSProviderCreate,
   TTSProviderInfo,
@@ -61,6 +71,10 @@ import type {
   TTSRouteSet,
   TokenPair,
   UploadResult,
+  UserLLMConfigSet,
+  UserLLMProbe,
+  UserLLMStatus,
+  UserNarrationInfo,
   UserOut,
   VoiceRecastPayload,
   VoiceRecastResult,
@@ -131,18 +145,32 @@ export function onAuthExpired(cb: () => void): () => void {
 }
 function emitAuthExpired(): void {
   accessToken = null;
+  sessionPossible = false;
   for (const listener of authExpiredListeners) { try { listener(); } catch { /* noop */ } }
 }
 
 const isAuthPath = (path: string): boolean => path.startsWith("/api/v1/auth/");
 
+/**
+ * Whether a refresh attempt could succeed. The refresh token is HttpOnly, so the
+ * client cannot see it; `/auth/status` reports it on boot and login/logout keep this
+ * in sync. Without it an anonymous visit would fire a doomed refresh (and a 401 in
+ * the console) on every page load.
+ */
+let sessionPossible = false;
+export function setSessionPossible(value: boolean): void {
+  sessionPossible = value;
+}
+
 /** Try a single silent refresh; on success install the new access token. */
 async function tryRefresh(): Promise<boolean> {
+  if (!sessionPossible) return false;
   try {
     const pair = await refreshOnce();
     setAccessToken(pair.access_token);
     return true;
   } catch {
+    sessionPossible = false;
     return false;
   }
 }
@@ -221,6 +249,27 @@ export const api = {
   upload: (form: FormData) =>
     call<UploadResult>("/api/v1/books", { method: "POST", body: form }),
 
+  inspectBook: (form: FormData) =>
+    call<BookMetadataPreview>("/api/v1/books/inspect", { method: "POST", body: form }),
+
+  catalogueSearch: (query: string) =>
+    call<CatalogueSearchPage>(
+      `/api/v1/catalogue/search?q=${encodeURIComponent(query)}`,
+    ),
+
+  catalogueHighlights: () =>
+    call<CatalogueHighlights>("/api/v1/catalogue/highlights"),
+
+  importCatalogue: (
+    adapterId: string,
+    identifier: string,
+    metadata?: { title?: string; author?: string | null; language?: string },
+  ) =>
+    call<CatalogueImportResult>("/api/v1/catalogue/import", {
+      method: "POST",
+      ...jsonBody({ adapter_id: adapterId, identifier, ...metadata }),
+    }),
+
   generate: (bookId: string) =>
     call<GenerateResult>(`/api/v1/books/${encodeURIComponent(bookId)}/generate`, {
       method: "POST",
@@ -249,9 +298,43 @@ export const api = {
   /** Relies on the HttpOnly cookie; no Authorization header is needed. */
   refresh: () => call<TokenPair>("/api/v1/auth/refresh", { method: "POST" }),
 
+  /** Whether accounts are enabled and whether a refresh cookie is present. */
+  authStatus: () => call<AuthStatus>("/api/v1/auth/status"),
+
   logout: () => call<void>("/api/v1/auth/logout", { method: "POST" }),
 
   me: () => call<UserOut>("/api/v1/auth/me"),
+
+  completeOnboarding: () =>
+    call<UserOut>("/api/v1/auth/onboarding/complete", { method: "POST" }),
+
+  myBooks: () => call<MyBookPage>("/api/v1/me/books"),
+
+  setMyNarration: (bookId: string, chapterOrdinal: number, characterId: string) =>
+    call<UserNarrationInfo>(
+      `/api/v1/me/books/${encodeURIComponent(bookId)}/chapters/${chapterOrdinal}/narration`,
+      { method: "PUT", ...jsonBody({ character_id: characterId }) },
+    ),
+
+  clearMyNarration: (bookId: string, chapterOrdinal: number) =>
+    call<UserNarrationInfo>(
+      `/api/v1/me/books/${encodeURIComponent(bookId)}/chapters/${chapterOrdinal}/narration`,
+      { method: "DELETE" },
+    ),
+
+  llmStatus: () => call<UserLLMStatus>("/api/v1/me/llm/config"),
+
+  saveLlmConfig: (payload: UserLLMConfigSet) =>
+    call<UserLLMStatus>("/api/v1/me/llm/config", {
+      method: "PUT",
+      ...jsonBody(payload),
+    }),
+
+  deleteLlmConfig: () =>
+    call<UserLLMStatus>("/api/v1/me/llm/config", { method: "DELETE" }),
+
+  probeLlmConfig: () =>
+    call<UserLLMProbe>("/api/v1/me/llm/probe", { method: "POST" }),
 
   library: () => call<LibraryPage>("/api/v1/library"),
 
@@ -444,6 +527,27 @@ export const api = {
       { method: "POST" },
     ),
 
+  adminSetLlmSharedAccess: (enabled: boolean, reason?: string | null) =>
+    call<LLMSharedAccessInfo>("/api/v1/admin/llm/shared-access", {
+      method: "PUT",
+      ...jsonBody({ enabled, reason: reason || null }),
+    }),
+
+  adminProbeUserLlmConfig: (userId: string) =>
+    call<LLMProbeResult>(
+      `/api/v1/admin/llm/users/${encodeURIComponent(userId)}/probe`,
+      { method: "POST" },
+    ),
+
+  adminSharedModelQuota: () =>
+    call<SharedModelQuotaPage>("/api/v1/admin/quota"),
+
+  adminSetSharedModelQuota: (payload: SharedModelQuotaSet) =>
+    call<SharedModelQuotaInfo>("/api/v1/admin/quota", {
+      method: "PUT",
+      ...jsonBody(payload),
+    }),
+
   // ---------------- speech synthesis (TTS), mirrors the LLM registry ---------------
   adminTtsConfig: () => call<TTSConfigPage>("/api/v1/admin/tts/config"),
 
@@ -502,7 +606,14 @@ export function mediaUrl(url: string | null | undefined): string {
 }
 
 export function messageOf(error: unknown): string {
-  if (error instanceof ApiError) return error.message;
-  if (error instanceof Error) return error.message;
-  return "Something went wrong";
+  if (error instanceof ApiError) {
+    if (error.status >= 500) {
+      return "Something went wrong on the server. Please try again in a moment.";
+    }
+    return error.message || "Something went wrong. Please try again.";
+  }
+  if (error instanceof TypeError) {
+    return "We can’t reach the server right now. Check your connection and try again.";
+  }
+  return "Something went wrong. Please try again.";
 }
