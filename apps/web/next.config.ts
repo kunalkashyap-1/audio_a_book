@@ -3,6 +3,16 @@ import type { NextConfig } from "next";
 const apiUrl = process.env.AAB_API_URL || "http://localhost:8000";
 const isDev = process.env.NODE_ENV !== "production";
 
+// On Vercel the API is reached through the rewrite below, so an unset AAB_API_URL
+// silently ships a proxy that answers 502 (DNS_HOSTNAME_EMPTY) on every API call.
+// Fail the build instead of the first request; the value is read at build time.
+if (process.env.VERCEL && !process.env.AAB_API_URL) {
+  throw new Error(
+    "AAB_API_URL is not set. Add it in the Vercel project (Production and Preview), " +
+      "for example https://aabapi.example.com, then redeploy.",
+  );
+}
+
 const nextConfig: NextConfig = {
   reactStrictMode: true,
   // The contracts package ships TypeScript source with type-only imports from the web app.
