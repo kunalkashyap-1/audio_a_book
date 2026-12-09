@@ -82,6 +82,10 @@ def normalise_speech_text(text: str) -> str:
     Devanagari digits become ASCII so they are spoken.
     """
     text = normalise_text(text)
+    # A PDF line-break hyphen arrives as U+00AC ("Ma¬ jor", "plat¬ form"). The space
+    # after it is part of the break, so removing both rejoins the word; left in, the
+    # model rejects the character or reads it as noise.
+    text = re.sub(r"\u00ac\s*", "", text)
     text = text.replace("\u200c", "").replace("\u200d", "")  # ZWNJ / ZWJ
     text = text.replace("॥", "।").replace("ऽ", "")
     # Candra e is a Marathi vowel, but Hindi OCR mostly emits it for candrabindu

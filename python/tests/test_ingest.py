@@ -437,4 +437,6 @@ def test_normalise_speech_text_folds_unsupported_devanagari() -> None:
     assert normalise_speech_text("बेदिङ्\u200c-गाउन") == "बेदिङ्-गाउन"
     # Hindi OCR misreads candrabindu as candra e; an anusvara marks a loanword vowel.
     assert normalise_speech_text("चन्दर हॅसा") == "चन्दर हँसा"
+    # PDF line-break hyphens rejoin the word instead of reaching the model.
+    assert normalise_speech_text("Old Ma\u00ac jor and plat\u00ac form") == "Old Major and platform"
     assert normalise_speech_text("बॅंक") == "बैंक"
