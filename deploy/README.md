@@ -89,11 +89,13 @@ Vercel project → Settings → Environment Variables:
 AAB_API_URL=https://aabapi.example.com   # scheme required, no trailing slash
 ```
 
-Enable it for Production (and Preview if you use preview deployments) and redeploy:
-the value is read at build time, so an existing deployment keeps its old config. The
-browser keeps calling the Vercel domain on purpose — `/api/*` and `/media/*` are
-forwarded to `AAB_API_URL` server-side, which keeps the refresh cookie first-party and
-avoids CORS. A missing or malformed value fails the build.
+`NEXT_PUBLIC_` is only for values the browser bundle needs; this one is read in
+`next.config.ts` at build time, so the plain name is correct (prefixing it would break
+the proxy). Enable it for Production (and Preview if you use preview deployments) and
+redeploy: the value is read at build time, so an existing deployment keeps its old
+config. The browser keeps calling the Vercel domain on purpose — `/api/*` and
+`/media/*` are forwarded to `AAB_API_URL` server-side, which keeps the refresh cookie
+first-party and avoids CORS. A missing or malformed value fails the build.
 
 ## 5. Memory tuning
 
