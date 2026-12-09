@@ -5,32 +5,33 @@ For when you'd rather run the stack as system services than via `scripts/dev.sh`
 ## Install
 
 ```bash
-sudo cp systemd/aab-api.service systemd/aab-worker.service /etc/systemd/system/
+sudo cp deploy/systemd/aab-api.service deploy/systemd/aab-worker.service /etc/systemd/system/
 sudo systemctl daemon-reload
 ```
 
 Optional, same host — the daily backup timer:
 
 ```bash
-sudo cp systemd/aab-backup.service systemd/aab-backup.timer /etc/systemd/system/
+sudo cp deploy/systemd/aab-backup.service deploy/systemd/aab-backup.timer /etc/systemd/system/
 sudo systemctl daemon-reload
 ```
 
 ## Configure
 
-Edit the units for your layout — `WorkingDirectory` (the repo checkout) and `ExecStart`
-(the venv's uvicorn, or `systemctl edit aab-api`):
+The units ship with the Pi layout: checkout in `~/open_audio_book`, venv beside it,
+`.env` inside the checkout, service running as the deploying user. Edit the units (or
+`systemctl edit aab-api`) if your paths differ:
 
 ```bash
 sudo systemctl edit aab-api
 ```
 
-Both services share `AAB_HOME` (default `./var`). Optional env overrides in drop-in files:
+Both services read the same `.env`; copy the template and set secrets there:
 
 ```bash
-sudo mkdir -p /etc/aab
-sudo nano /etc/aab/api.env      # e.g. AAB_TTS_PROVIDER=kokoro, AAB_ADMIN_TOKEN=…
-sudo nano /etc/aab/worker.env
+cp deploy/aab.env.example .env
+chmod 600 .env
+editor .env                     # AAB_ADMIN_TOKEN, AAB_JWT_SECRET, database URL, …
 ```
 
 ## Start

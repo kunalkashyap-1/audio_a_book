@@ -1,0 +1,15 @@
+# Open Audio Book backup — systemd oneshot unit.
+#
+# Install:   sudo cp deploy/systemd/aab-backup.* /etc/systemd/system/ && sudo systemctl daemon-reload
+# Paths match the Pi deployment (see aab-api.service); edit them for other layouts.
+[Unit]
+Description=Open Audio Book data backup
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/cr1pto/open_audio_book
+ExecStart=/home/cr1pto/open_audio_book/venv/bin/python scripts/backup.py make --keep 7
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=timers.target

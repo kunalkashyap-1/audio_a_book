@@ -1,3 +1,7 @@
+# Paths match the Pi deployment: the checkout lives in the deploying user's home
+# (~/open_audio_book, the target of deploy/sync-to-pi.sh) and the service runs as that
+# user. For a dedicated box with a system user and /opt/aab, change User, Group,
+# WorkingDirectory, EnvironmentFile and the ExecStart interpreter together.
 [Unit]
 Description=AAB API (FastAPI)
 Documentation=https://github.com/open-audio-book
@@ -6,12 +10,12 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=aab
-Group=aab
-WorkingDirectory=/opt/aab
-EnvironmentFile=/opt/aab/.env
+User=cr1pto
+Group=cr1pto
+WorkingDirectory=/home/cr1pto/open_audio_book
+EnvironmentFile=/home/cr1pto/open_audio_book/.env
 Environment=PYTHONUNBUFFERED=1
-ExecStart=/opt/aab/venv/bin/python -m uvicorn services.api.main:app --host $AAB_API_HOST --port $AAB_API_PORT --workers 1
+ExecStart=/home/cr1pto/open_audio_book/venv/bin/python -m uvicorn services.api.main:app --host $AAB_API_HOST --port $AAB_API_PORT --workers 1
 Restart=always
 RestartSec=2
 # The API is light, but it holds the TTS engine so /health and render requests can

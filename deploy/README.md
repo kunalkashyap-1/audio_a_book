@@ -12,17 +12,24 @@ sudo apt install -y python3-venv ffmpeg tesseract-ocr poppler-utils build-essent
                     systemd-zram-generator
 ```
 
-## 2. Service account and code
+## 2. Code and virtualenv
+
+The units in `deploy/systemd/` and `deploy/sync-to-pi.sh` assume one layout: the
+checkout in the deploying user's home (`~/open_audio_book`), the venv beside it
+(`~/open_audio_book/venv`), `.env` inside the checkout, and the service running as
+that user. This is what the Pi actually runs:
 
 ```bash
-sudo useradd --system --home /opt/aab --shell /usr/sbin/nologin aab
-sudo mkdir -p /opt/aab /var/lib/aab/media /var/lib/aab/models /etc/aab
-sudo chown -R aab:aab /opt/aab /var/lib/aab
-
-sudo -u aab git clone <repo-url> /opt/aab
-sudo -u aab python3 -m venv /opt/aab/venv
-sudo -u aab /opt/aab/venv/bin/pip install -e '/opt/aab/python[postgres,supertonic3]'
+cd ~
+git clone <repo-url> open_audio_book
+cd open_audio_book
+python3 -m venv venv
+venv/bin/pip install -e './python[postgres,supertonic3]'
 ```
+
+A dedicated box can use a system user and `/opt/aab` instead; edit `User`, `Group`,
+`WorkingDirectory`, `EnvironmentFile` and the `ExecStart` interpreter in both unit
+files to match (the header comment says the same).
 
 Model weights: run `scripts/setup_tts.sh` once as the `aab` user (Kokoro), and let
 Supertonic download its ~400 MB assets into `AAB_MODELS_DIR` on first use, or copy

@@ -121,11 +121,11 @@ auth-audit/backup suites), `./scripts/smoke.sh` PASS, and the launch runbook
       with an absolute 24-hour refresh session that rotation never extends.
 - [x] Backups: `scripts/backup.py` — consistent SQLite snapshot via backup API + media copy,
       `--keep` pruning, `list`, `verify` (integrity + foreign-key + row counts), `restore`;
-      `systemd/aab-backup.{service,timer}` (daily 02:00); runbooks
+      `deploy/systemd/aab-backup.{service,timer}` (daily 02:00); runbooks
       [docs/runbooks/backup-restore.md](docs/runbooks/backup-restore.md) with a documented drill.
 - [x] Edge/TLS: `infra/edge/Caddyfile` (Caddy, 443 TLS + 80 redirect; `:api/*` → `api:8000`,
       `/media/*` → `api:8000`, `/*` → `web:3000`); runbook [docs/runbooks/edge-tls.md](docs/runbooks/edge-tls.md).
-- [x] Native hosting: `systemd/aab-api.service`, `aab-worker.service`; runbook
+- [x] Native hosting: `deploy/systemd/aab-api.service`, `aab-worker.service`; runbook
       [docs/runbooks/native-systemd.md](docs/runbooks/native-systemd.md).
 - [x] Android release hardening: generated icon/adaptive/splash/favicon assets, release
       builds require an HTTPS `EXPO_PUBLIC_API_URL` (no emulator fallback), Android cleartext

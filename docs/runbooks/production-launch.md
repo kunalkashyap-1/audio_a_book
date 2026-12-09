@@ -121,7 +121,7 @@ AAB_HOME=/tmp/aab-restore ./scripts/backup.py restore "/mnt/offbox/aab/$LATEST"
 Then confirm `aab.db` opens, `PRAGMA integrity_check` returns `ok`, and a known media file
 exists. The automated suite covers the same path (`python/tests/test_backup.py`).
 
-`systemd/aab-backup.timer` runs daily when using native hosting. Off-box copying and
+`deploy/systemd/aab-backup.timer` runs daily when using native hosting. Off-box copying and
 retention are the operator's responsibility.
 
 ## 6. Android release (operator: Expo + Play credentials)

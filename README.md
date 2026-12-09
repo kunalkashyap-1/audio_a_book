@@ -499,7 +499,7 @@ Launch checklist: [docs/runbooks/production-launch.md](docs/runbooks/production-
 - Restore drill: take a backup, stop the stack, delete the live db+media,
   `./scripts/restore.sh <dir>`, verify health + one chapter plays. Runbook:
   [docs/runbooks/backup-restore.md](docs/runbooks/backup-restore.md).
-- `systemd/aab-backup.service` + `aab-backup.timer`: daily at 02:00, `Persistent=true`.
+- `deploy/systemd/aab-backup.service` + `aab-backup.timer`: daily at 02:00, `Persistent=true`.
 
 ### TLS front door (edge)
 

@@ -16,7 +16,7 @@ The manual copy procedure is in the appendix. Prefer `scripts/backup.sh` +
 | `./scripts/backup.sh list` | list backups, newest first |
 | `./scripts/backup.sh verify <dir>` | sqlite `integrity_check`, `foreign_key_check`, row counts |
 | `./scripts/restore.sh <dir>` | stop → verify → restore → start; stack mode detected |
-| `systemd/aab-backup.service` + `aab-backup.timer` | daily 02:00 backups, `Persistent=true` |
+| `deploy/systemd/aab-backup.service` + `aab-backup.timer` | daily 02:00 backups, `Persistent=true` |
 
 ## What to back up
 
