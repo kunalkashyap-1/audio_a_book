@@ -81,8 +81,19 @@ journalctl -u aab-worker -f
 ```
 
 They start automatically on boot (`enable`). The API listens on `127.0.0.1:8000`;
-expose it with a Cloudflare Tunnel / Tailscale Funnel and point the Vercel web app's
-`AAB_API_URL` at the public URL.
+expose it with a Cloudflare Tunnel / Tailscale Funnel, then point the web app at it.
+
+Vercel project → Settings → Environment Variables:
+
+```dotenv
+AAB_API_URL=https://aabapi.example.com   # scheme required, no trailing slash
+```
+
+Enable it for Production (and Preview if you use preview deployments) and redeploy:
+the value is read at build time, so an existing deployment keeps its old config. The
+browser keeps calling the Vercel domain on purpose — `/api/*` and `/media/*` are
+forwarded to `AAB_API_URL` server-side, which keeps the refresh cookie first-party and
+avoids CORS. A missing or malformed value fails the build.
 
 ## 5. Memory tuning
 

@@ -1,17 +1,43 @@
 import type { NextConfig } from "next";
 
-const apiUrl = process.env.AAB_API_URL || "http://localhost:8000";
-const isDev = process.env.NODE_ENV !== "production";
+const configuredApiUrl = process.env.AAB_API_URL?.trim();
 
-// On Vercel the API is reached through the rewrite below, so an unset AAB_API_URL
-// silently ships a proxy that answers 502 (DNS_HOSTNAME_EMPTY) on every API call.
-// Fail the build instead of the first request; the value is read at build time.
-if (process.env.VERCEL && !process.env.AAB_API_URL) {
+// The browser always calls this app's own origin; these rewrites forward /api and
+// /media to the API server-side. That keeps the refresh cookie first-party and the
+// page CSP at connect-src 'self', with no CORS on the API.
+function normalizeApiUrl(value: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error(
+      `AAB_API_URL must be an absolute URL including the scheme, for example ` +
+        `https://api.example.com (got ${JSON.stringify(value)}).`,
+    );
+  }
+  if (!/^https?:$/.test(parsed.protocol) || !parsed.hostname) {
+    throw new Error(
+      `AAB_API_URL must be an http(s) URL with a hostname (got ${JSON.stringify(value)}).`,
+    );
+  }
+  return parsed.origin;
+}
+
+// On Vercel an unset or malformed value silently ships a proxy that answers 502 on
+// every API call. Fail the build instead of the first request; the value is read at
+// build time, so changing it requires a new deployment.
+if (process.env.VERCEL && !configuredApiUrl) {
   throw new Error(
     "AAB_API_URL is not set. Add it in the Vercel project (Production and Preview), " +
-      "for example https://aabapi.example.com, then redeploy.",
+      "for example https://api.example.com, then redeploy.",
   );
 }
+
+const apiUrl = configuredApiUrl
+  ? normalizeApiUrl(configuredApiUrl)
+  : "http://localhost:8000";
+const isDev = process.env.NODE_ENV !== "production";
+
 
 const nextConfig: NextConfig = {
   reactStrictMode: true,
