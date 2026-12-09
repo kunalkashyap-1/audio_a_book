@@ -56,18 +56,14 @@ binds no public address - only outbound connections plus its metrics port
 
 ### First administrator
 
-Register on the web first. Accounts start as regular users; promote the account on the
-host with the operator script:
+Register on the web first. Accounts start as regular users; promote the account in the
+database:
 
-```bash
-cd ~/open_audio_book
-./scripts/make-admin.sh owner@example.com
+```sql
+UPDATE users SET role = 'admin' WHERE email = 'owner@example.com';
 ```
 
-The script reads the repository `.env`, works with SQLite and PostgreSQL, and records an
-audit row. Equivalent SQL:
-`UPDATE users SET role = 'admin' WHERE email = 'owner@example.com';`
-(SQLite: `sqlite3 aab.db`; PostgreSQL: Supabase SQL editor or psql). Sign in again so the
+PostgreSQL: Supabase SQL editor or psql. SQLite: `sqlite3 aab.db`. Sign in again so the
 new role is issued in the access token.
 
 ## 4. Services

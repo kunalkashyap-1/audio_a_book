@@ -270,12 +270,10 @@ network and the wrong default for the public internet.
 
 For multi-user hosting, set `AAB_JWT_SECRET` (>= 32 bytes) to enable local email+password
 accounts — no external identity provider, no email service. Accounts start as regular
-users. Register normally, then promote the account locally (the
-script reads the repository `.env` and works on SQLite and Postgres):
+users. Register normally, then promote the account in the database (SQLite or Postgres):
 
-```bash
-./scripts/make-admin.sh you@example.com
-# or: UPDATE users SET role = 'admin' WHERE email = 'you@example.com';
+```sql
+UPDATE users SET role = 'admin' WHERE email = 'you@example.com';
 ```
 
 The API lives under `/api/v1/auth`:

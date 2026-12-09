@@ -71,8 +71,8 @@ curl -fsS -X POST "https://$AAB_HOST/api/v1/auth/register" \
   -H 'Content-Type: application/json' \
   -d '{"email":"owner@example.com","password":"a-long-unique-password"}'
 
-# On the host, promote that account (reads the repository .env):
-./scripts/make-admin.sh owner@example.com
+# Promote that account in the database:
+#   UPDATE users SET role = 'admin' WHERE email = 'owner@example.com';
 ```
 
 Equivalent SQL: `UPDATE users SET role = 'admin' WHERE email = 'owner@example.com';`

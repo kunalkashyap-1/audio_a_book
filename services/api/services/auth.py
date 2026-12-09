@@ -5,7 +5,7 @@ sessions and token issuance. Access tokens are short-lived JWTs; refresh tokens 
 opaque and stored only as SHA-256 digests, rotated on every refresh.
 
 Accounts start as regular users. The admin role is assigned out of band by the
-operator (``scripts/make-admin.sh`` or SQL).
+operator with a SQL UPDATE on the users table.
 """
 
 from __future__ import annotations

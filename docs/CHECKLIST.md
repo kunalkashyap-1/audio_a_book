@@ -38,7 +38,7 @@ The complete flow runs on one machine with no cloud account, credits or paid key
 - [x] Optional `AAB_ADMIN_TOKEN` (header or bearer) gating writes; public reads
 - [x] Local accounts: argon2id passwords, 15-minute JWT access + rotating opaque refresh
       session (absolute 24 hours), roles `user/admin`, accounts start as `user` (admin is
-      granted with `scripts/make-admin.sh` or SQL), opt-in via
+      granted by a SQL UPDATE), opt-in via
       `AAB_JWT_SECRET` (still $0); password change revokes every refresh session
 - [x] Owner-scoped user data: `owner_id` on works, library shelf and per-chapter playback
       progress endpoints; additive SQLite column migration on startup

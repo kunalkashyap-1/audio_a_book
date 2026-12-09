@@ -2133,14 +2133,6 @@ def update_user_display_name(conn, user_id: str, display_name: str | None) -> di
     return get_user(conn, user_id)
 
 
-def update_user_role(conn, user_id: str, role: str) -> dict:
-    """Assign ``user`` or ``admin``. Only the local admin CLI should call this."""
-    if role not in {"user", "admin"}:
-        raise InvalidInput("role must be either 'user' or 'admin'")
-    conn.execute(update(users).where(users.c.id == user_id).values(role=role))
-    return get_user(conn, user_id)
-
-
 def get_user(conn, user_id: str) -> dict:
     row = conn.execute(select(users).where(users.c.id == user_id)).mappings().first()
     if not row:

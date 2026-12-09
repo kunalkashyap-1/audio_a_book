@@ -14,6 +14,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import aab_db as db
+import sqlalchemy as sa
 from aab_llm import registry as llm_registry
 from services.api.app import create_app
 from services.worker.worker import main as worker_main
@@ -45,7 +46,7 @@ def register(client: TestClient, email: str, *, admin: bool = False) -> dict:
         # No HTTP route grants admin: promote out of band, then sign in again.
         with client.app.state.engine.begin() as conn:
             user = db.get_user_by_email(conn, email)
-            db.update_user_role(conn, user["id"], "admin")
+            conn.execute(sa.text("UPDATE users SET role='admin' WHERE id=:id"), {"id": user["id"]})
         login = client.post("/api/v1/auth/login",
                             json={"email": email, "password": "password1234"})
         assert login.status_code == 200, login.text

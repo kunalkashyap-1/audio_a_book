@@ -397,7 +397,7 @@ the file size; suffix ranges, `ETag`/`If-Range` and `HEAD` are not implemented.
 flowchart TD
   subgraph ENABLED["AAB_JWT_SECRET set"]
     REG["POST /api/v1/auth/register"] --> USER["role = user always"]
-    CLI["scripts/make-admin.sh<br/>or SQL UPDATE"] --> ADMIN["role = admin"]
+    CLI["SQL UPDATE on users"] --> ADMIN["role = admin"]
     LOGIN["POST /api/v1/auth/login"] --> TOK["HS256 access token in memory<br/>30 min"]
     LOGIN --> COOKIE["aab_refresh cookie<br/>HttpOnly · SameSite=lax · 30 d<br/>SHA-256 digest in sessions"]
     COOKIE --> REF["POST /auth/refresh<br/>rotate digest, revoke old"]

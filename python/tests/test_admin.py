@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+import sqlalchemy as sa
 from sqlalchemy import update
 
 import aab_db as db
@@ -46,7 +47,7 @@ def register(client: TestClient, email: str, *, admin: bool = False) -> dict:
         # No HTTP route grants admin: promote out of band, then sign in again.
         with client.app.state.engine.begin() as conn:
             user = db.get_user_by_email(conn, email)
-            db.update_user_role(conn, user["id"], "admin")
+            conn.execute(sa.text("UPDATE users SET role='admin' WHERE id=:id"), {"id": user["id"]})
         login = client.post("/api/v1/auth/login",
                             json={"email": email, "password": "password1234"})
         assert login.status_code == 200, login.text

@@ -11,6 +11,7 @@ import dataclasses
 from pathlib import Path
 
 import pytest
+import sqlalchemy as sa
 from fastapi.testclient import TestClient
 
 import aab_db as db
@@ -114,7 +115,7 @@ def test_admin_role_is_assigned_out_of_band(auth_settings) -> None:
     client = make_client(auth_settings)
     body = register(client, "promoted@example.com")
     with client.app.state.engine.begin() as conn:
-        db.update_user_role(conn, body["user"]["id"], "admin")
+        conn.execute(sa.text("UPDATE users SET role='admin' WHERE id=:id"), {"id": body["user"]["id"]})
     login = client.post("/api/v1/auth/login",
                         json={"email": "promoted@example.com",
                               "password": "password1234"})
@@ -200,8 +201,6 @@ def test_refresh_without_cookie_is_401(auth_settings) -> None:
 
 
 def test_refresh_does_not_extend_the_absolute_session(auth_settings) -> None:
-    import sqlalchemy as sa
-
     client = make_client(auth_settings)
     register(client, "absolute@example.com")
     with client.app.state.engine.connect() as conn:
