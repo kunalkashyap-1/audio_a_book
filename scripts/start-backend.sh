@@ -26,7 +26,8 @@ fi
 if [ -n "${AAB_ENV_FILE:-}" ]; then
   env_files=("$AAB_ENV_FILE")
 else
-  env_files=("/etc/aab/aab.env" "$ROOT/.env")
+  # One config location: the project's own .env. /etc/aab/aab.env is the legacy path.
+  env_files=("$ROOT/.env" "/etc/aab/aab.env")
 fi
 for env_file in "${env_files[@]}"; do
   if [ -f "$env_file" ]; then

@@ -22,11 +22,21 @@ def make_client(settings) -> TestClient:
     return TestClient(create_app(settings))
 
 
-def register(client: TestClient, email: str) -> dict:
+def register(client: TestClient, email: str, *, admin: bool = False) -> dict:
     response = client.post("/api/v1/auth/register",
                            json={"email": email, "password": "password1234"})
     assert response.status_code == 201, response.text
-    return response.json()
+    body = response.json()
+    if admin:
+        # No HTTP route grants admin: promote out of band, then sign in again.
+        with client.app.state.engine.begin() as conn:
+            user = db.get_user_by_email(conn, email)
+            db.update_user_role(conn, user["id"], "admin")
+        login = client.post("/api/v1/auth/login",
+                            json={"email": email, "password": "password1234"})
+        assert login.status_code == 200, login.text
+        body = login.json()
+    return body
 
 
 def auth_header(token: str) -> dict:
@@ -49,7 +59,7 @@ def queue(client: TestClient, *, requested_by: str | None, key: str,
 
 def test_poll_returns_only_the_callers_events(auth_settings) -> None:
     client = make_client(auth_settings)
-    admin = register(client, "admin@example.com")
+    admin = register(client, "admin@example.com", admin=True)
     reader = register(client, "reader@example.com")
     other = register(client, "other@example.com")
     queue(client, requested_by=reader["user"]["id"], key="reader")
@@ -80,7 +90,7 @@ def test_poll_requires_a_caller(auth_settings) -> None:
 
 def test_failures_are_friendly_for_users_and_raw_for_admins(auth_settings) -> None:
     client = make_client(auth_settings)
-    admin = register(client, "admin@example.com")
+    admin = register(client, "admin@example.com", admin=True)
     reader = register(client, "reader@example.com")
     queue(client, requested_by=reader["user"]["id"], key="broken",
           error={"code": "worker_crash", "message": "CUDA out of memory at line 42"})

@@ -32,15 +32,36 @@ at 2 a.m.
 
 ## 3. Configuration
 
+Everything lives in the repository's own `.env` - one file, no second config location:
+
 ```bash
-sudo cp deploy/aab.env.example /etc/aab/aab.env
-sudo chmod 600 /etc/aab/aab.env
-sudo editor /etc/aab/aab.env        # set DATABASE_URL, secrets, LLM endpoint
+cp deploy/aab.env.example .env
+chmod 600 .env
+editor .env        # set DATABASE_URL, AAB_API_HOST/PORT, secrets, LLM endpoint
 ```
 
 `AAB_MEDIA_BUDGET_GB=50` caps the app's storage on the pen drive; the admin panel
 (System section) shows usage against it. `AAB_WORKER_IDLE_UNLOAD_SECONDS=300` unloads
-the TTS models after five idle minutes.
+the TTS models after five idle minutes. `AAB_API_HOST`/`AAB_API_PORT` decide where the
+API listens (`127.0.0.1` behind a tunnel, `0.0.0.0` for direct LAN access). The worker
+binds no public address - only outbound connections plus its metrics port
+(`AAB_WORKER_METRICS_PORT`).
+
+### First administrator
+
+Register on the web first. Accounts start as regular users; promote the account on the
+host with the operator script:
+
+```bash
+cd ~/open_audio_book
+./scripts/make-admin.sh owner@example.com
+```
+
+The script reads the repository `.env`, works with SQLite and PostgreSQL, and records an
+audit row. Equivalent SQL:
+`UPDATE users SET role = 'admin' WHERE email = 'owner@example.com';`
+(SQLite: `sqlite3 aab.db`; PostgreSQL: Supabase SQL editor or psql). Sign in again so the
+new role is issued in the access token.
 
 ## 4. Services
 

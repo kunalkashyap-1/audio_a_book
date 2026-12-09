@@ -36,11 +36,21 @@ def make_client(settings) -> TestClient:
     return TestClient(create_app(settings))
 
 
-def register(client: TestClient, email: str) -> dict:
+def register(client: TestClient, email: str, *, admin: bool = False) -> dict:
     response = client.post("/api/v1/auth/register",
                            json={"email": email, "password": "password1234"})
     assert response.status_code == 201, response.text
-    return response.json()
+    body = response.json()
+    if admin:
+        # No HTTP route grants admin: promote out of band, then sign in again.
+        with client.app.state.engine.begin() as conn:
+            user = db.get_user_by_email(conn, email)
+            db.update_user_role(conn, user["id"], "admin")
+        login = client.post("/api/v1/auth/login",
+                            json={"email": email, "password": "password1234"})
+        assert login.status_code == 200, login.text
+        body = login.json()
+    return body
 
 
 def auth_header(token: str) -> dict:
@@ -188,7 +198,7 @@ def test_jobs_record_the_requesting_account(auth_settings) -> None:
 
 def test_private_provider_routes_only_that_accounts_work(auth_settings) -> None:
     client = make_client(auth_settings)
-    admin = register(client, "admin@example.com")
+    admin = register(client, "admin@example.com", admin=True)
     alice = register(client, "alice@example.com")
     bob = register(client, "bob@example.com")
     engine = client.app.state.engine
@@ -228,7 +238,7 @@ def test_private_provider_routes_only_that_accounts_work(auth_settings) -> None:
 
 def test_shared_access_off_leaves_accounts_without_a_provider_unrouted(auth_settings) -> None:
     client = make_client(auth_settings)
-    admin = register(client, "admin@example.com")
+    admin = register(client, "admin@example.com", admin=True)
     alice = register(client, "alice@example.com")
     bob = register(client, "bob@example.com")
     engine = client.app.state.engine

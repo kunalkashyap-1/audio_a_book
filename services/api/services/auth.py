@@ -1,8 +1,11 @@
 """Account use cases: register, login, refresh, logout, profile.
 
-Cookie handling stays in the router; this layer owns validation, first-user-admin,
+Cookie handling stays in the router; this layer owns validation, role assignment,
 sessions and token issuance. Access tokens are short-lived JWTs; refresh tokens are
 opaque and stored only as SHA-256 digests, rotated on every refresh.
+
+Accounts start as regular users. The admin role is assigned out of band by the
+operator (``scripts/make-admin.sh`` or SQL).
 """
 
 from __future__ import annotations
@@ -122,10 +125,9 @@ def register(settings: Settings, engine: Engine, *, email: str, password: str,
         raise InvalidInput(
             f"Use a password with at least {settings.min_password_length} characters.")
     with engine.begin() as conn:
-        first = db.count_users(conn) == 0
+        # New accounts start unprivileged; admin is assigned out of band.
         user = db.create_user(conn, email=email, password_hash=hash_password(password),
-                              role="admin" if first else "user",
-                              display_name=display_name)
+                              role="user", display_name=display_name)
         tokens = _tokens(settings, conn, user)
         db.record_audit(conn, actor=email, action="user.register",
                         target_type="user", target_id=user["id"])

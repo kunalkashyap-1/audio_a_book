@@ -177,7 +177,8 @@ multi-voice chapter — and the same chapter is served from cache to the next st
 **Launch note (ADR-0007).** No OIDC or external identity provider at $0. The launch has two
 optional local gates: `AAB_ADMIN_TOKEN` (shared operator token on write endpoints) and
 `AAB_JWT_SECRET` (email+password accounts with argon2id, JWT access tokens and rotating
-refresh cookies; roles `user/admin`, first registrant is admin). Both are off by default for
+refresh cookies; roles `user/admin`, accounts start as `user`, and admin is assigned
+with `scripts/make-admin.sh` or SQL). Both are off by default for
 single-operator use. Uploads default to private and carry `owner_id` for signed-in users;
 only public-domain works appear in the anonymous catalogue, private works and their media
 return `404` unless the caller is the owner, an admin or the operator token, and no bytes are

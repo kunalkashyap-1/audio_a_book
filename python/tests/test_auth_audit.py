@@ -76,13 +76,13 @@ def test_login_lockout_after_repeated_failures(auth_settings) -> None:
     assert r.json()["code"] == "too_many_requests"
 
 
-def test_first_registered_user_is_admin(auth_settings) -> None:
-    """A fresh instance bootstraps its operator from the first sign-up."""
+def test_registration_creates_regular_accounts(auth_settings) -> None:
+    """New accounts always start unprivileged."""
     client = make_client(auth_settings)
     first = client.post("/api/v1/auth/register",
                         json={"email": "owner@example.com", "password": "password1234"})
     assert first.status_code == 201, first.text
-    assert first.json()["user"]["role"] == "admin"
+    assert first.json()["user"]["role"] == "user"
 
     second = client.post("/api/v1/auth/register",
                          json={"email": "reader@example.com", "password": "password1234"})

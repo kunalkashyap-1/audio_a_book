@@ -9,7 +9,7 @@ Type=simple
 User=aab
 Group=aab
 WorkingDirectory=/opt/aab
-EnvironmentFile=/etc/aab/aab.env
+EnvironmentFile=/opt/aab/.env
 Environment=PYTHONUNBUFFERED=1
 ExecStart=/opt/aab/venv/bin/python -m services.worker.worker.main
 # Restart=always is what makes AAB_WORKER_IDLE_EXIT_SECONDS work: the worker exits

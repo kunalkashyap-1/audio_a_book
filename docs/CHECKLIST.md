@@ -37,7 +37,8 @@ The complete flow runs on one machine with no cloud account, credits or paid key
       generate a whole book, job status, range-capable `/media/{path}`
 - [x] Optional `AAB_ADMIN_TOKEN` (header or bearer) gating writes; public reads
 - [x] Local accounts: argon2id passwords, 15-minute JWT access + rotating opaque refresh
-      session (absolute 24 hours), roles `user/admin`, first registrant is admin, opt-in via
+      session (absolute 24 hours), roles `user/admin`, accounts start as `user` (admin is
+      granted with `scripts/make-admin.sh` or SQL), opt-in via
       `AAB_JWT_SECRET` (still $0); password change revokes every refresh session
 - [x] Owner-scoped user data: `owner_id` on works, library shelf and per-chapter playback
       progress endpoints; additive SQLite column migration on startup
@@ -66,7 +67,7 @@ The complete flow runs on one machine with no cloud account, credits or paid key
       envelope, `/api/v1` with `/api` aliases, paginated catalogue, OpenAPI docs at `/docs`
 - [x] 119 tests passing, including an HTTP contract suite (upload → ingest → 202 → 200
       manifest → range delivery, error envelope, privacy matrix, both prefixes), an auth
-      contract suite (register/login/me, 409/401/403, first-user admin, refresh rotation +
+      contract suite (register/login/me, 409/401/403, regular role on registration, refresh rotation +
       revocation, owner visibility, library and progress scoping), an admin contract suite
       (gate matrix, retry/cancel state transitions + events, conflict cases, private catalogue
       visibility, audited work/flag writes, read-only providers, overview counts), render-claim

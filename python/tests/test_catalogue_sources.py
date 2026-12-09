@@ -255,9 +255,6 @@ def test_open_library_import_full_flow(auth_settings, monkeypatch) -> None:
                         {"openlibrary": aab_catalogue.get_adapter("openlibrary")})
 
     client = TestClient(create_app(auth_settings))
-    # The first account is the administrator, so create it before the reader under test.
-    client.post("/api/v1/auth/register",
-                json={"email": "admin@example.com", "password": "password1234"})
     registered = client.post("/api/v1/auth/register",
                              json={"email": "reader@example.com",
                                    "password": "password1234"}).json()

@@ -269,8 +269,16 @@ network and the wrong default for the public internet.
 ### Accounts (still $0)
 
 For multi-user hosting, set `AAB_JWT_SECRET` (>= 32 bytes) to enable local email+password
-accounts — no external identity provider, no email service. The first account becomes
-`admin`; later ones are `user`. The API lives under `/api/v1/auth`:
+accounts — no external identity provider, no email service. Accounts start as regular
+users. Register normally, then promote the account locally (the
+script reads the repository `.env` and works on SQLite and Postgres):
+
+```bash
+./scripts/make-admin.sh you@example.com
+# or: UPDATE users SET role = 'admin' WHERE email = 'you@example.com';
+```
+
+The API lives under `/api/v1/auth`:
 
 ```bash
 AAB_JWT_SECRET="$(openssl rand -hex 32)" ./scripts/dev.sh
@@ -278,6 +286,10 @@ curl -X POST http://localhost:8000/api/v1/auth/register \
   -H 'Content-Type: application/json' \
   -d '{"email":"you@example.com","password":"a-long-password"}'
 ```
+
+`AAB_ADMIN_TOKEN` remains the operator credential for the admin API and the `/admin`
+token box; it does not create or promote accounts. Sign in again after promotion so the
+new role is issued in the access token.
 
 Registration/login return a **15-minute** bearer access token in the body and set a
 **24-hour** `aab_refresh` cookie (HttpOnly, SameSite=lax, `/api/v1/auth` path, Secure on

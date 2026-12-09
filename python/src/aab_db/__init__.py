@@ -59,7 +59,28 @@ def make_engine(url: str) -> sa.Engine:
 _SIMPLE_DEFAULT_RE = re.compile(r"^-?\d+(\.\d+)?$|^'.*'$|^(true|false|null)$", re.I)
 
 
+# One schema initialisation at a time across processes. The API and worker start
+# together and both call init_db; without the lock their CREATE TABLE / ALTER TABLE
+# race on PostgreSQL's system catalogs ("duplicate key ... pg_type_typname_nsp_index").
+_INIT_LOCK_KEY = 0x414142  # arbitrary constant shared by every AAB process
+
+
 def init_db(engine: sa.Engine) -> None:
+    if engine.dialect.name != "postgresql":
+        _init_schema(engine)
+        return
+    # Session-level advisory lock: it is released by the explicit unlock below, and
+    # automatically if this process dies, so a crashed startup never wedges the next one.
+    with engine.connect() as lock:
+        lock.execute(sa.text("SELECT pg_advisory_lock(:key)"), {"key": _INIT_LOCK_KEY})
+        try:
+            _init_schema(engine)
+        finally:
+            lock.execute(sa.text("SELECT pg_advisory_unlock(:key)"),
+                         {"key": _INIT_LOCK_KEY})
+
+
+def _init_schema(engine: sa.Engine) -> None:
     metadata.create_all(engine)
     _migrate_voice_hash(engine)
     _migrate_additive(engine)
@@ -2109,6 +2130,14 @@ def create_user(conn, *, email: str, password_hash: str, role: str = "user",
 def update_user_display_name(conn, user_id: str, display_name: str | None) -> dict:
     conn.execute(update(users).where(users.c.id == user_id)
                  .values(display_name=display_name))
+    return get_user(conn, user_id)
+
+
+def update_user_role(conn, user_id: str, role: str) -> dict:
+    """Assign ``user`` or ``admin``. Only the local admin CLI should call this."""
+    if role not in {"user", "admin"}:
+        raise InvalidInput("role must be either 'user' or 'admin'")
+    conn.execute(update(users).where(users.c.id == user_id).values(role=role))
     return get_user(conn, user_id)
 
 

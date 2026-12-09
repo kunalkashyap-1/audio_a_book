@@ -66,11 +66,17 @@ ssh -L 3001:127.0.0.1:3001 user@host   # Grafana
 ## 3. Accounts
 
 ```bash
-# The first registration becomes the administrator.
+# Self-registration creates a regular user. No HTTP route grants admin.
 curl -fsS -X POST "https://$AAB_HOST/api/v1/auth/register" \
   -H 'Content-Type: application/json' \
   -d '{"email":"owner@example.com","password":"a-long-unique-password"}'
+
+# On the host, promote that account (reads the repository .env):
+./scripts/make-admin.sh owner@example.com
 ```
+
+Equivalent SQL: `UPDATE users SET role = 'admin' WHERE email = 'owner@example.com';`
+Sign in again so the access token carries the new role.
 
 Then confirm:
 

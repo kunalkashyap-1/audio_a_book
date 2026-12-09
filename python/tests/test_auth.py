@@ -21,11 +21,12 @@ from aab_jobs import drain
 
 SAMPLE = Path(__file__).parent / "fixtures" / "sample.txt"
 SECRET = "test-jwt-secret-at-least-32-bytes-long!!"
+ADMIN_TOKEN = "test-operator-token"
 
 
 @pytest.fixture()
 def auth_settings(settings):
-    return dataclasses.replace(settings, jwt_secret=SECRET)
+    return dataclasses.replace(settings, jwt_secret=SECRET, admin_token=ADMIN_TOKEN)
 
 
 def make_client(settings) -> TestClient:
@@ -33,7 +34,8 @@ def make_client(settings) -> TestClient:
 
 
 def register(client: TestClient, email: str, password: str = "password1234") -> dict:
-    r = client.post("/api/v1/auth/register", json={"email": email, "password": password})
+    r = client.post("/api/v1/auth/register",
+                    json={"email": email, "password": password})
     assert r.status_code == 201, r.text
     return r.json()
 
@@ -71,15 +73,53 @@ def test_routes_return_403_when_auth_disabled(settings) -> None:
 
 # ---------------------------------------------------------------- register / login / me
 
-def test_register_first_user_is_admin_and_sets_cookie(auth_settings) -> None:
+def test_register_never_grants_admin_by_order(auth_settings) -> None:
+    """The first self-registered account is a regular user, not an administrator."""
     client = make_client(auth_settings)
     body = register(client, "first@example.com")
-    assert body["user"]["role"] == "admin"
+    assert body["user"]["role"] == "user"
     assert body["user"]["email"] == "first@example.com"
     assert "aab_refresh" in client.cookies
     assert body["access_token"]
     assert body["expires_in"] == 900  # 15 minutes; the session itself lasts 24 hours
     assert "refresh_token" not in body  # httpOnly cookie only
+
+
+def test_registration_creates_a_regular_account(auth_settings) -> None:
+    """Every sign-up starts unprivileged, whatever headers it carries."""
+    client = make_client(auth_settings)
+    attempts = [
+        ({"email": "plain@example.com"}, {}),
+        ({"email": "extra-header@example.com"}, {"x-admin-token": ADMIN_TOKEN}),
+        ({"email": "junk-header@example.com"}, {"x-admin-token": "not-the-token"}),
+    ]
+    for body, headers in attempts:
+        r = client.post("/api/v1/auth/register",
+                        json={**body, "password": "password1234"},
+                        headers=headers)
+        assert r.status_code == 201, r.text
+        assert r.json()["user"]["role"] == "user"
+
+
+def test_registration_works_without_operator_configuration(settings) -> None:
+    client = make_client(dataclasses.replace(settings, jwt_secret=SECRET))
+    r = client.post("/api/v1/auth/register",
+                    json={"email": "nobody@example.com", "password": "password1234"})
+    assert r.status_code == 201, r.text
+    assert r.json()["user"]["role"] == "user"
+
+
+def test_admin_role_is_assigned_out_of_band(auth_settings) -> None:
+    """The supported path: register normally, promote in the database, sign in again."""
+    client = make_client(auth_settings)
+    body = register(client, "promoted@example.com")
+    with client.app.state.engine.begin() as conn:
+        db.update_user_role(conn, body["user"]["id"], "admin")
+    login = client.post("/api/v1/auth/login",
+                        json={"email": "promoted@example.com",
+                              "password": "password1234"})
+    assert login.status_code == 200, login.text
+    assert login.json()["user"]["role"] == "admin"
 
 
 def test_second_user_is_regular_user(auth_settings) -> None:
@@ -234,6 +274,7 @@ def test_mobile_register_login_refresh_and_logout(auth_settings) -> None:
                     json={"email": "mobile@example.com", "password": "password1234"})
     assert r.status_code == 201, r.text
     first = r.json()
+    assert first["user"]["role"] == "user"
     assert first["refresh_token"]
     assert "aab_refresh" not in client.cookies       # no browser jar for native clients
     assert client.get("/api/v1/auth/me",
@@ -255,6 +296,14 @@ def test_mobile_register_login_refresh_and_logout(auth_settings) -> None:
                        json={"refresh_token": second["refresh_token"]}).status_code == 204
     assert client.post("/api/v1/auth/mobile/refresh",
                        json={"refresh_token": second["refresh_token"]}).status_code == 401
+
+
+def test_mobile_registration_creates_a_regular_account(auth_settings) -> None:
+    client = make_client(auth_settings)
+    r = client.post("/api/v1/auth/mobile/register",
+                    json={"email": "mreader@example.com", "password": "password1234"})
+    assert r.status_code == 201, r.text
+    assert r.json()["user"]["role"] == "user"
 
 
 def test_mobile_login_is_rate_limited_and_returns_refresh_token(auth_settings) -> None:

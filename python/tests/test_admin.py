@@ -37,10 +37,21 @@ def make_client(settings) -> TestClient:
     return TestClient(create_app(settings))
 
 
-def register(client: TestClient, email: str) -> dict:
-    r = client.post("/api/v1/auth/register", json={"email": email, "password": "password1234"})
+def register(client: TestClient, email: str, *, admin: bool = False) -> dict:
+    r = client.post("/api/v1/auth/register",
+                    json={"email": email, "password": "password1234"})
     assert r.status_code == 201, r.text
-    return r.json()
+    body = r.json()
+    if admin:
+        # No HTTP route grants admin: promote out of band, then sign in again.
+        with client.app.state.engine.begin() as conn:
+            user = db.get_user_by_email(conn, email)
+            db.update_user_role(conn, user["id"], "admin")
+        login = client.post("/api/v1/auth/login",
+                            json={"email": email, "password": "password1234"})
+        assert login.status_code == 200, login.text
+        body = login.json()
+    return body
 
 
 def auth_header(token: str) -> dict:
@@ -86,9 +97,14 @@ def test_admin_gate_matrix(auth_settings) -> None:
     assert anon.json()["code"] == "unauthorized"
 
     first = register(client, "first@example.com")
-    assert first["user"]["role"] == "admin"
+    assert first["user"]["role"] == "user"
     assert client.get("/api/v1/admin/overview",
-                      headers=auth_header(first["access_token"])).status_code == 200
+                      headers=auth_header(first["access_token"])).status_code == 401
+
+    admin = register(client, "owner@example.com", admin=True)
+    assert admin["user"]["role"] == "admin"
+    assert client.get("/api/v1/admin/overview",
+                      headers=auth_header(admin["access_token"])).status_code == 200
 
     user = register(client, "regular@example.com")
     assert user["user"]["role"] == "user"
@@ -472,7 +488,7 @@ def test_admin_dialogue_corrections(settings) -> None:
 
 def test_audit_browse(auth_settings) -> None:
     client = make_client(auth_settings)
-    user = register(client, "auditor@example.com")
+    user = register(client, "auditor@example.com", admin=True)
     h = auth_header(user["access_token"])
     upload(client, user["access_token"])
 

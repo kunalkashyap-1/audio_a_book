@@ -2,7 +2,8 @@
 
 **Launch note (ADR-0007).** No spend to control at $0 and no external identity provider. Two
 local gates exist: `AAB_ADMIN_TOKEN` (shared operator token) and `AAB_JWT_SECRET`
-(email+password accounts, roles `user/admin`, first registrant becomes admin). With neither
+(email+password accounts, roles `user/admin`; accounts start as `user`, and admin is
+assigned with `scripts/make-admin.sh` or SQL). With neither
 set, the instance is single-operator by assumption. Catalogue filtering by `shareable` plus the
 owner predicate keeps private uploads invisible to anonymous callers and to other users,
 including their media; library and playback progress are owner-scoped.
