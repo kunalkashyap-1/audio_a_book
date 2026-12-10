@@ -26,7 +26,7 @@ from services.api.schemas.events import LiveEvent, LiveEventBatch
 
 router = APIRouter(tags=["events"])
 
-POLL_SECONDS = 2.0
+POLL_SECONDS = 4.0
 HEARTBEAT_SECONDS = 15.0
 BATCH_LIMIT = 200
 

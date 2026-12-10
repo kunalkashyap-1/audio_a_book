@@ -240,8 +240,8 @@ export function PlayerApp() {
 
   useEffect(() => {
     const timer = setInterval(() => {
-      if (!playingId) void refreshBook();
-    }, 12000);
+      if (!playingId && !document.hidden) void refreshBook();
+    }, 30000);
     return () => clearInterval(timer);
   }, [playingId, refreshBook]);
 
@@ -328,7 +328,14 @@ export function PlayerApp() {
       let lastProgress = -1;
       let lastStatus = "";
       let lastChangeAt = Date.now();
+      // Back off while nothing changes: a long render must not cost one request
+      // every 1.5 s for hours, and a hidden tab costs nothing at all.
+      let delay = 1500;
+      let lastCheck = 0;
       pollRef.current = setInterval(() => {
+        if (document.hidden) return;
+        if (Date.now() - lastCheck < delay) return;
+        lastCheck = Date.now();
         void (async () => {
           try {
             const { status, data } = await api.renderStatus(chapterId);
@@ -359,6 +366,9 @@ export function PlayerApp() {
               lastProgress = info.progress;
               lastStatus = info.status;
               lastChangeAt = Date.now();
+              delay = 1500;
+            } else {
+              delay = Math.min(15000, Math.round(delay * 1.5));
             }
             const idleMin = Math.floor((Date.now() - lastChangeAt) / 60_000);
             const note = idleMin >= 10 ? ` · still working` : "";
@@ -374,7 +384,7 @@ export function PlayerApp() {
             // Keep polling through transient errors.
           }
         })();
-      }, 1500);
+      }, 1000);
     },
     [start, setChapterState],
   );
