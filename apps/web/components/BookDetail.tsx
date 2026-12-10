@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Bookmark,
   BookmarkCheck,
@@ -10,6 +10,7 @@ import {
   Clock,
   Headphones,
   Mic2,
+  MoreVertical,
   Play,
   RefreshCw,
   Trash2,
@@ -46,6 +47,7 @@ type Props = {
   onBack: () => void;
   onPlay: (chapterId: string) => void;
   onGenerate: () => void;
+  onRerender: (chapterId: string) => void;
   generating: boolean;
   bookmarks: BookmarkOut[];
   onBookmarkCurrent: () => void;
@@ -75,6 +77,7 @@ export function BookDetail({
   onBack,
   onPlay,
   onGenerate,
+  onRerender,
   generating,
   bookmarks,
   onBookmarkCurrent,
@@ -83,6 +86,33 @@ export function BookDetail({
 }: Props) {
   const { work, cast, chapters } = book;
   const failed = work.status === "failed" || Boolean(book.error);
+  // Per-chapter actions: right-click on desktop, the trailing button everywhere.
+  const [menu, setMenu] = useState<{ chapterId: string; x: number; y: number } | null>(null);
+
+  useEffect(() => {
+    if (!menu) return;
+    const close = () => setMenu(null);
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setMenu(null);
+    };
+    window.addEventListener("click", close);
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("scroll", close, true);
+    return () => {
+      window.removeEventListener("click", close);
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("scroll", close, true);
+    };
+  }, [menu]);
+
+  const confirmRerender = (chapterId: string) => {
+    const title = chapters.find((chapter) => chapter.id === chapterId)?.title;
+    if (window.confirm(
+      `Re-render “${title || "this chapter"}”? The current audio is replaced when the new one is ready.`,
+    )) {
+      onRerender(chapterId);
+    }
+  };
   const voiceNeedsAttention =
     book.needs_attention ?? cast.some((member) => member.verified_by === "fallback");
   const hue = hueFor(work.title);
@@ -340,10 +370,14 @@ export function BookDetail({
                   ? Math.min(100, (100 * entry.position) / entry.duration)
                   : 0;
               return (
-                <li key={chapter.id}>
+                <li key={chapter.id} className="group/row relative">
                   <button
                     type="button"
                     onClick={() => onPlay(chapter.id)}
+                    onContextMenu={(event) => {
+                      event.preventDefault();
+                      setMenu({ chapterId: chapter.id, x: event.clientX, y: event.clientY });
+                    }}
                     disabled={disabled}
                     aria-label={`${chapter.title || `Chapter ${chapter.ordinal + 1}`} — ${stateText}`}
                     className={`group flex w-full items-center gap-3 rounded-md px-2 py-2.5 text-left transition-colors hover:bg-ink-800 disabled:cursor-not-allowed disabled:opacity-50 ${
@@ -408,10 +442,45 @@ export function BookDetail({
                       )}
                     </span>
                   </button>
+                  <button
+                    type="button"
+                    aria-label={`Actions for ${chapter.title || `chapter ${chapter.ordinal + 1}`}`}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      const box = event.currentTarget.getBoundingClientRect();
+                      setMenu({ chapterId: chapter.id, x: box.right, y: box.bottom });
+                    }}
+                    className="absolute right-1 top-1/2 grid h-8 w-8 -translate-y-1/2 place-items-center rounded-md text-mist-400 opacity-100 transition-opacity hover:bg-ink-700 hover:text-mist-100 focus:opacity-100 sm:opacity-0 sm:group-hover/row:opacity-100 sm:group-focus-within/row:opacity-100"
+                  >
+                    <MoreVertical className="h-4 w-4" aria-hidden />
+                  </button>
                 </li>
               );
             })}
           </ol>
+        )}
+        {menu && (
+          <div
+            role="menu"
+            aria-label="Chapter actions"
+            className="fixed z-50 min-w-44 rounded-lg border border-ink-700 bg-ink-850 p-1 shadow-xl"
+            style={{ left: Math.min(menu.x, window.innerWidth - 190), top: menu.y }}
+            onClick={(event) => event.stopPropagation()}
+          >
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const chapterId = menu.chapterId;
+                setMenu(null);
+                confirmRerender(chapterId);
+              }}
+              className="flex w-full items-center gap-2 rounded-md px-3 py-2 text-left text-sm text-mist-100 hover:bg-ink-700"
+            >
+              <RefreshCw className="h-4 w-4 text-mint-400" aria-hidden />
+              Re-render chapter
+            </button>
+          </div>
         )}
       </section>
 

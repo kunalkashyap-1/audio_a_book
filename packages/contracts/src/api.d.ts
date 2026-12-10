@@ -3568,6 +3568,11 @@ export interface components {
             force: boolean;
             /** Reason */
             reason?: string | null;
+            /**
+             * Rebuild
+             * @default false
+             */
+            rebuild: boolean;
         };
         /**
          * RenderPending

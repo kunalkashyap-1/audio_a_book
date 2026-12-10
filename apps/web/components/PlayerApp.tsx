@@ -323,7 +323,7 @@ export function PlayerApp() {
   // "timeout" only hides a healthy, progressing job. We stop on a manifest, on a
   // terminal job failure, and otherwise keep going; a stall is surfaced as a note.
   const startPolling = useCallback(
-    (chapterId: string) => {
+    (chapterId: string, minGeneration = 0) => {
       if (pollRef.current) clearInterval(pollRef.current);
       let lastProgress = -1;
       let lastStatus = "";
@@ -333,8 +333,15 @@ export function PlayerApp() {
           try {
             const { status, data } = await api.renderStatus(chapterId);
             if (status === 200) {
+              const ready = data as ChapterManifest;
+              // A rebuild keeps the old master published until the new
+              // generation lands: don't start playback from the stale one.
+              if ((ready.render_generation ?? 1) < minGeneration) {
+                setChapterState(chapterId, "Re-rendering…");
+                return;
+              }
               if (pollRef.current) clearInterval(pollRef.current);
-              await start(chapterId, data as ChapterManifest);
+              await start(chapterId, ready);
               return;
             }
             const info = data as RenderPending;
@@ -370,6 +377,24 @@ export function PlayerApp() {
       }, 1500);
     },
     [start, setChapterState],
+  );
+
+  // Operator/owner action from the chapter menu: replace a master even when the
+  // text and voices are unchanged.
+  const rerenderChapter = useCallback(
+    async (chapterId: string) => {
+      try {
+        const result = await api.render(chapterId, {
+          rebuild: true,
+          reason: "manual chapter re-render",
+        });
+        setChapterState(chapterId, "Re-rendering…");
+        startPolling(chapterId, result.render_generation ?? 1);
+      } catch {
+        setChapterState(chapterId, "Couldn’t re-render");
+      }
+    },
+    [startPolling, setChapterState],
   );
 
   const playChapter = useCallback(
@@ -875,6 +900,7 @@ export function PlayerApp() {
                 onBack={goBack}
                 onPlay={(id) => void playChapter(id, book)}
                 onGenerate={() => void generateAll()}
+                onRerender={(chapterId) => void rerenderChapter(chapterId)}
                 generating={generating}
                 bookmarks={bookmarks}
                 onBookmarkCurrent={bookmarkCurrent}

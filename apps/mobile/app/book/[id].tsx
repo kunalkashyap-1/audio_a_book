@@ -103,6 +103,29 @@ export default function BookDetailScreen() {
     },
   });
 
+  const rerender = useMutation({
+    mutationFn: (chapterId: string) =>
+      api.render(chapterId, { rebuild: true, reason: "manual chapter re-render" }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["book", id] });
+      Alert.alert("Re-rendering", "This chapter is being prepared again. The old audio plays until the new one is ready.");
+    },
+    onError: (err) => Alert.alert("Couldn’t re-render chapter", messageOf(err)),
+  });
+
+  const confirmRerender = (chapter: ChapterState) => {
+    const title = chapter.title || `Chapter ${chapter.ordinal + 1}`;
+    Alert.alert(
+      "Re-render chapter?",
+      `“${title}” will be generated again, even if its text and voices did not change. ` +
+        "The current audio is replaced when the new one is ready.",
+      [
+        { text: "Cancel", style: "cancel" },
+        { text: "Re-render", style: "destructive", onPress: () => rerender.mutate(chapter.id) },
+      ],
+    );
+  };
+
   const hide = useMutation({
     mutationFn: () => api.hideBook(id as string),
     onSuccess: () => {
@@ -397,8 +420,11 @@ export default function BookDetailScreen() {
             <Pressable
               key={chapter.id}
               onPress={() => void openPlayer(chapter)}
+              onLongPress={() => confirmRerender(chapter)}
+              delayLongPress={400}
               style={({ pressed }) => [styles.chapter, pressed && styles.chapterPressed]}
               accessibilityRole="button"
+              accessibilityHint="Long press for chapter actions, such as re-rendering the audio"
               accessibilityLabel={`${chapter.title || `Chapter ${chapter.ordinal + 1}`}, ${chapterLabel(chapter)}`}
             >
               <View style={styles.chapterOrdinal}>

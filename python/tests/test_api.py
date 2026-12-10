@@ -319,6 +319,36 @@ def test_force_render_is_gated_by_the_voice_hash(settings) -> None:
     assert len(audit) == 1
 
 
+def test_explicit_rebuild_replaces_ready_audio_with_unchanged_voices(settings) -> None:
+    client = make_client(settings)
+    book_id = upload(client)["book_id"]
+    run_jobs(client)
+    chapter_id = first_chapter(client, book_id)
+
+    client.post(f"/api/v1/chapters/{chapter_id}/audio")
+    run_jobs(client)
+
+    # force alone is a no-op: nothing about the voices changed.
+    noop = client.post(f"/api/v1/chapters/{chapter_id}/audio", json={"force": True})
+    assert noop.json()["forced"] is False
+    assert noop.json()["render_generation"] == 1
+
+    rebuilt = client.post(f"/api/v1/chapters/{chapter_id}/audio",
+                          json={"rebuild": True, "reason": "bad master"})
+    assert rebuilt.status_code == 202
+    assert rebuilt.json()["forced"] is True
+    assert rebuilt.json()["render_generation"] == 2
+
+    # A live job owns the render set: a second rebuild does not fork a generation.
+    while_live = client.post(f"/api/v1/chapters/{chapter_id}/audio", json={"rebuild": True})
+    assert while_live.status_code == 202
+    assert while_live.json()["render_generation"] == 2
+
+    run_jobs(client)
+    manifest = client.get(f"/api/v1/chapters/{chapter_id}/audio").json()
+    assert "master-g2" in manifest["master_url"]
+
+
 def test_pending_chapter_returns_202(settings) -> None:
     client = make_client(settings)
     book_id = upload(client)["book_id"]

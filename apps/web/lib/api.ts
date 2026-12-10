@@ -282,7 +282,7 @@ export const api = {
       `/api/v1/chapters/${encodeURIComponent(chapterId)}/audio`,
     ),
 
-  render: (chapterId: string, options?: { force?: boolean; reason?: string }) =>
+  render: (chapterId: string, options?: { force?: boolean; rebuild?: boolean; reason?: string }) =>
     call<RenderRequest>(`/api/v1/chapters/${encodeURIComponent(chapterId)}/audio`, {
       method: "POST",
       ...(options ? jsonBody(options) : {}),

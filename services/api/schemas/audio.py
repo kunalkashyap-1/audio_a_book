@@ -13,6 +13,9 @@ class RenderOptions(BaseModel):
     """
 
     force: bool = False
+    # Start a new generation even when text and voices are unchanged (replace a bad
+    # master). ``force`` alone still only re-renders when the voice hash changed.
+    rebuild: bool = False
     reason: str | None = Field(default=None, max_length=500)
 
 

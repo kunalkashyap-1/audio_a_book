@@ -29,6 +29,7 @@ def request_audio(
     return audio_service.request_render(
         engine, provider, chapter_id,
         force=bool(payload and payload.force),
+        rebuild=bool(payload and payload.rebuild),
         reason=payload.reason if payload else None,
         actor=actor,
         requested_by=caller.user_id,

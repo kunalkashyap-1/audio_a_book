@@ -4587,6 +4587,11 @@
               }
             ],
             "title": "Reason"
+          },
+          "rebuild": {
+            "default": false,
+            "title": "Rebuild",
+            "type": "boolean"
           }
         },
         "title": "RenderOptions",

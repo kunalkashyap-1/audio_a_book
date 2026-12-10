@@ -25,7 +25,8 @@ def chapter_work(engine: Engine, chapter_id: str) -> dict:
 
 
 def request_render(engine: Engine, provider: TTSProvider, chapter_id: str, *,
-                   force: bool = False, reason: str | None = None,
+                   force: bool = False, rebuild: bool = False,
+                   reason: str | None = None,
                    actor: str = "system", requested_by: str | None = None,
                    admin: bool = False) -> dict:
     """Queue a chapter render, optionally only when its voices actually changed.
@@ -34,6 +35,10 @@ def request_render(engine: Engine, provider: TTSProvider, chapter_id: str, *,
     stored voice hash already matches the chapter's current assignments, the ready audio
     is returned and no job is created. A changed speaker, a re-picked voice or a new
     profile revision starts a new generation.
+
+    ``rebuild`` skips those checks and always starts a new generation for ready audio
+    (unless a job is already live), which is how an operator replaces a bad master that
+    was produced from the same text and voices.
     """
     with engine.connect() as conn:
         chapter = db.get_chapter(conn, chapter_id)
@@ -56,14 +61,14 @@ def request_render(engine: Engine, provider: TTSProvider, chapter_id: str, *,
 
     if render_set:
         ready = render_set["status"] in {"ready", "ready_with_gaps"}
-        if ready and not force:
+        if ready and not force and not rebuild:
             return {
                 "job_id": render_set["job_id"], "status": render_set["status"],
                 "progress": render_set["progress"], "total": render_set["total"],
                 "render_generation": render_set.get("render_generation", 1),
                 "forced": False,
             }
-        if force and ready and render_set.get("voice_hash") == current_hash:
+        if force and not rebuild and ready and render_set.get("voice_hash") == current_hash:
             return {
                 "job_id": render_set["job_id"], "status": render_set["status"],
                 "progress": render_set["progress"], "total": render_set["total"],
@@ -77,7 +82,7 @@ def request_render(engine: Engine, provider: TTSProvider, chapter_id: str, *,
                 "render_generation": render_set.get("render_generation", 1),
                 "forced": False,
             }
-        if force and ready:
+        if (force or rebuild) and ready:
             # Voices changed: start a new generation. The old master and manifest
             # stay in place until the worker atomically publishes the replacement.
             with engine.begin() as conn:
@@ -113,7 +118,8 @@ def request_render(engine: Engine, provider: TTSProvider, chapter_id: str, *,
                             "voice_hash": render_set.get("voice_hash")},
                     after={"render_generation": generation,
                            "voice_hash": current_hash},
-                    reason=reason or "voice assignment changed")
+                    reason=reason or ("manual rebuild" if rebuild
+                                      else "voice assignment changed"))
             return {
                 "job_id": job_id, "status": "queued", "progress": 0,
                 "total": render_set["total"], "render_generation": generation,
