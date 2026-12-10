@@ -77,6 +77,11 @@ def test_ingest_cleans_scanned_ocr_furniture_before_storing(engine, settings,
     assert body in texts
     # Furniture is dropped before segmentation, so no leftover empty lines remain.
     assert all(text.strip() for text in texts)
+    # Every removal is written to the diff log (kept for a week by default).
+    logs = list((settings.home / "logs" / "text-cleanup").glob("*.jsonl"))
+    assert logs, "the hygiene diff log should exist"
+    entries = [line for line in logs[0].read_text().splitlines()]
+    assert any('"archive-stamp"' in line or '"running-head"' in line for line in entries)
 
 
 HINDI = (

@@ -14,6 +14,7 @@ import json
 import re
 import time
 from collections import Counter
+from functools import lru_cache
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -46,8 +47,7 @@ _IMPRINT = re.compile(
     r"copyright\b|©|all\s+rights\s+reserved|isbn\b|"
     r"first\s+(?:published|edition)|library\s+of\s+congress|"
     r"manufactured\s+in|distributed\s+by|"
-    r"this\s+(?:edition|book)\s+(?:is|was)\s+published|"
-    r"a\s+\w[\w\s&'-]{0,40}\s+(?:book|edition)"
+    r"this\s+(?:edition|book)\s+(?:is|was)\s+published"
     r")",
     re.IGNORECASE,
 )
@@ -83,12 +83,17 @@ def _head_key(line: str) -> str:
     return re.sub(r"\s+", " ", key)
 
 
+_CHAPTER_MARK = re.compile(
+    r"^(?:chapter|part|book|section|volume|prologue|epilogue|appendix|"
+    r"अध्याय|глава|kapitel|chapitre)\b", re.IGNORECASE)
+
+
 def _learn_varying_heads(lines: list[str], min_repeats: int = 3) -> set[str]:
     """Running heads whose page number varies, matched on the digit-normalised form.
 
-    Only head-shaped lines count, and the key must either carry a number (a page
-    marker) or be a multi-word all-caps line, so ordinary short dialogue cannot
-    be mistaken for a header.
+    A key must carry a number (a page marker) to qualify: an all-caps line without
+    one is as likely to be a refrain or dialogue. Chapter markers ("CHAPTER 3",
+    "Part 2") are never heads, even when they repeat with different numbers.
     """
     counts: dict[str, int] = {}
     for line in lines:
@@ -97,8 +102,8 @@ def _learn_varying_heads(lines: list[str], min_repeats: int = 3) -> set[str]:
             counts[_head_key(text)] = counts.get(_head_key(text), 0) + 1
     return {
         key for key, count in counts.items()
-        if count >= min_repeats
-        and ("#" in key or (key.isupper() and len(key.split()) >= 2))
+        if count >= min_repeats and "#" in key
+        and not _CHAPTER_MARK.match(key)
     }
 
 
@@ -109,10 +114,14 @@ def _furniture_rule(line: str) -> str | None:
         return "page-number"
     if _BARE_NUMBER.match(line) and not _YEAR.match(line.strip("-. ")):
         return "page-number"
-    if len(line) <= _FURNITURE_MAX:
+    if len(line) <= _FURNITURE_MAX and len(line.split()) <= 12:
         if _ARCHIVE.search(line):
             return "archive-stamp"
-        if _IMPRINT.match(line) or _IMPRINT_NAME.match(line):
+        if _IMPRINT.match(line):
+            return "imprint"
+        # A bare house name is an imprint; "Macmillan was late that day." is prose.
+        if (len(line) <= 40 and not line.endswith((".", "!", "?"))
+                and _IMPRINT_NAME.match(line)):
             return "imprint"
     return None
 
@@ -163,8 +172,8 @@ class DiffLog:
     def record(self, where: str, notes: tuple[HygieneNote, ...]) -> None:
         if not notes:
             return
-        self.prune()
         if self._path is None:
+            self.prune()
             self.directory.mkdir(parents=True, exist_ok=True)
             stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
             self._path = self.directory / f"{stamp}-{self.revision_id}.jsonl"
@@ -194,7 +203,13 @@ class DiffLog:
 
 # ---------------------------------------------------------------- spelling
 
-_TOKEN = re.compile(r"[A-Za-z][A-Za-z'’]*")
+_TOKEN = re.compile(r"[^\W\d_]+(?:['’][^\W\d_]+)*")
+# A verifier may only return one word, never a phrase or markup.
+_WORD_REPLY = re.compile(r"[^\W\d_]+(?:['’-][^\W\d_]+)*")
+# Languages pyspellchecker 0.9 ships a dictionary for. Anything else is skipped:
+# checking Hindi or Polish against English would "correct" real words.
+_SPELLING_LANGUAGES = frozenset(
+    {"ar", "eu", "de", "en", "es", "fa", "fr", "it", "lv", "nl", "pt", "ru"})
 _MAX_SUSPECTS = 80
 
 
@@ -222,13 +237,26 @@ def _bounded_distance(a: str, b: str, limit: int = 1) -> int:
     return previous[-1]
 
 
-def _default_dictionary():
-    """pyspellchecker when it is installed; ``None`` leaves the text untouched."""
+@lru_cache(maxsize=8)
+def _dictionary_for(code: str):
+    """One loaded dictionary per language: parsing its word list is not cheap."""
     try:
         from spellchecker import SpellChecker
     except ImportError:
         return None
-    return SpellChecker(distance=1)
+    return SpellChecker(distance=1, language=code)
+
+
+def _default_dictionary(language: str | None = None):
+    """The book's own dictionary, or ``None`` when that language has none.
+
+    Defaulting to English for every book would flag French or Spanish words as
+    misspelled; a language without a dictionary is left untouched instead.
+    """
+    code = (language or "en").strip().lower().replace("_", "-").split("-", 1)[0]
+    if code not in _SPELLING_LANGUAGES:
+        return None
+    return _dictionary_for(code)
 
 
 def _context(text: str, token: str, width: int = 60) -> str:
@@ -257,7 +285,8 @@ def _dictionary_suspects(text: str, dictionary) -> list[tuple[str, str]]:
     return suspects[:_MAX_SUSPECTS]
 
 
-def correct_spellings(text: str, *, dictionary=None, verifier=None) -> CleanedText:
+def correct_spellings(text: str, *, dictionary=None, verifier=None,
+                      language: str | None = None) -> CleanedText:
     """Fix rare lowercase OCR misspellings; an optional verifier reviews proposals.
 
     The dictionary does the work: only unknown tokens that occur at most twice, are
@@ -267,7 +296,7 @@ def correct_spellings(text: str, *, dictionary=None, verifier=None) -> CleanedTe
     proposal. If the verifier fails, the dictionary's proposals are kept.
     """
     if dictionary is None:
-        dictionary = _default_dictionary()
+        dictionary = _default_dictionary(language)
     if dictionary is None:
         return CleanedText(text)
     suspects = _dictionary_suspects(text, dictionary)
@@ -286,8 +315,8 @@ def correct_spellings(text: str, *, dictionary=None, verifier=None) -> CleanedTe
                 continue
             if verdict is None:
                 proposals.pop(token)
-            elif isinstance(verdict, str) and re.fullmatch(
-                    r"[A-Za-z][A-Za-z'’-]*", verdict) and verdict != token:
+            elif (isinstance(verdict, str) and _WORD_REPLY.fullmatch(verdict)
+                  and verdict != token):
                 proposals[token] = verdict
 
     notes: list[HygieneNote] = []

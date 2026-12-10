@@ -142,9 +142,61 @@ def test_spelling_without_a_dictionary_is_a_no_op() -> None:
     import aab_ingest.hygiene as hygiene
 
     original = hygiene._default_dictionary
-    hygiene._default_dictionary = lambda: None
+    hygiene._default_dictionary = lambda _language=None: None
     try:
         text = "The conld not stop."
         assert hygiene.correct_spellings(text).text == text
     finally:
         hygiene._default_dictionary = original
+
+
+def test_chapter_markers_are_never_treated_as_running_heads() -> None:
+    from aab_ingest import clean_chapter_text
+
+    text = ("CHAPTER 3\nThe first thing.\nCHAPTER 4\nThe second thing.\n"
+            "CHAPTER 5\nThe third thing.")
+    assert clean_chapter_text(text).text == text
+
+
+def test_house_names_are_imprints_but_prose_is_kept() -> None:
+    from aab_ingest import clean_chapter_text
+
+    text = ("Penguin Books\nMacmillan was late that day.\n"
+            "A wonderful book about farm life.\n")
+    result = clean_chapter_text(text)
+    assert result.text == "Macmillan was late that day.\nA wonderful book about farm life.\n"
+
+
+def test_dictionary_follows_the_book_language() -> None:
+    pytest = __import__("pytest")
+    pytest.importorskip("spellchecker")
+    import aab_ingest.hygiene as hygiene
+
+    assert hygiene._default_dictionary("hi") is None      # no Hindi dictionary
+    assert hygiene._default_dictionary("pl") is None      # unknown language: skip
+    french = hygiene._default_dictionary("fr")
+    english = hygiene._default_dictionary("en")
+    assert french is not None and english is not None
+    assert french.known(["bonjour"]) == {"bonjour"}
+    assert english.known(["bonjour"]) == set()
+
+
+def test_unsupported_language_is_left_untouched() -> None:
+    from aab_ingest import correct_spellings
+
+    text = "The conld not stop."       # English typo, but the book is Hindi
+    assert correct_spellings(text, language="hi").text == text
+
+
+def test_cyrillic_tokens_can_be_checked() -> None:
+    from aab_ingest import correct_spellings
+
+    class Russian:
+        def known(self, words):
+            return {w for w in words if w in {"привет", "мир"}}
+
+        def correction(self, word):
+            return {"привт": "привет"}.get(word)
+
+    result = correct_spellings("привт мир", dictionary=Russian())
+    assert result.text == "привет мир"

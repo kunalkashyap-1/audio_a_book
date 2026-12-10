@@ -388,8 +388,13 @@ def _spell_verifier(client, settings):
     """
     if client is None or not settings.spellcheck_llm:
         return None
+    state = {"down": False}
 
     def verify(items):
+        # One failed call means the route is down for this job: don't pay the
+        # timeout again for every following chapter.
+        if state["down"]:
+            return {}
         listing = "\n".join(
             json.dumps({"word": token, "proposed": proposal, "context": context},
                        ensure_ascii=False)
@@ -402,7 +407,11 @@ def _spell_verifier(client, settings):
                 "is already right. Fix only that word: never rewrite the context.")},
             {"role": "user", "content": listing},
         ]
-        reply = client.chat_json(messages, retries=0, timeout=15)
+        try:
+            reply = client.chat_json(messages, retries=0, timeout=15)
+        except Exception:
+            state["down"] = True
+            raise
         return reply if isinstance(reply, dict) else {}
     return verify
 
@@ -414,11 +423,12 @@ def _ingest_parsed(engine: sa.Engine, settings, work: dict, revision_id: str,
     verifier = _spell_verifier(clients.chapters, settings)
     cleaned_chapters = []
     for chapter in parsed.chapters:
-        result = clean_chapter_text(chapter.text)
-        result = correct_spellings(result.text, verifier=verifier)
-        diff_log.record(chapter.title, result.notes)
+        cleaned = clean_chapter_text(chapter.text)
+        spelled = correct_spellings(cleaned.text, verifier=verifier,
+                                    language=work["language"])
+        diff_log.record(chapter.title, cleaned.notes + spelled.notes)
         cleaned_chapters.append(
-            Chapter(title=chapter.title, text=result.text, confidence=chapter.confidence,
+            Chapter(title=chapter.title, text=spelled.text, confidence=chapter.confidence,
                     pov_label=chapter.pov_label, part=chapter.part,
                     structure_source=chapter.structure_source))
     parsed = ParsedBook(title=parsed.title, language=parsed.language,
@@ -535,9 +545,10 @@ def _ingest_streamed(engine: sa.Engine, job: dict, settings, work: dict,
                 continue
             text = chapter.text
             cleaned = clean_chapter_text(text)
-            cleaned = correct_spellings(cleaned.text, verifier=verifier)
-            diff_log.record(chapter.title, cleaned.notes)
-            text = cleaned.text
+            spelled = correct_spellings(cleaned.text, verifier=verifier,
+                                        language=work["language"])
+            diff_log.record(chapter.title, cleaned.notes + spelled.notes)
+            text = spelled.text
             if not text.strip():
                 with engine.begin() as conn:
                     db.update_chapter_word_count(conn, row["id"], 0)
