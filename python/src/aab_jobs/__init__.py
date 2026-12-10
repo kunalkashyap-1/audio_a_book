@@ -52,7 +52,12 @@ def _start_heartbeat(engine: sa.Engine, job_id: str, worker_id: str,
         while not stop.wait(_LEASE_SECONDS):
             try:
                 with engine.begin() as conn:
-                    renew_job(conn, job_id, worker_id)
+                    # Renew first: only then is this job's lease fresh enough that
+                    # requeueing expired ones cannot touch it. While a long job runs
+                    # the main loop cannot call run_once, so this is the only place
+                    # that frees a crashed worker's job during that time.
+                    if renew_job(conn, job_id, worker_id):
+                        requeue_stale(conn)
             except Exception:  # pragma: no cover - a lost lease is reported by requeue_stale
                 log.debug("lease renewal failed for %s", job_id, exc_info=True)
 

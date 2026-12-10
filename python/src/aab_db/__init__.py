@@ -2058,6 +2058,20 @@ def set_connector_health(conn, adapter_id: str, status: str, error: str | None =
             updated_at=now))
 
 
+def job_is_live(job: Mapping[str, Any] | None, *, now=None) -> bool:
+    """Queued, or running with a lease that has not expired.
+
+    A crashed worker's job keeps ``state='running'`` until its lease runs out and
+    something requeues it. Treating it as live in the meantime would block every
+    new render of that chapter, so callers use this instead of the raw state.
+    """
+    if not job or job.get("state") not in {"queued", "running"}:
+        return False
+    if job["state"] == "running" and job.get("lease_expires_at"):
+        return job["lease_expires_at"] > (now or utcnow())
+    return True
+
+
 def requeue_stale(conn, lease_minutes: int = 15) -> int:
     """Requeue running jobs whose lease has actually expired.
 

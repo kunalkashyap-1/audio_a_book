@@ -171,3 +171,53 @@ def test_stale_job_is_requeued_by_requeue_stale(engine, settings, sample_path) -
 
     drain(engine, settings.worker_id, HANDLERS, settings)
     assert _tts_job(engine)["state"] == "succeeded"
+
+
+def test_job_is_live_ignores_a_running_job_with_an_expired_lease() -> None:
+    fresh = {"state": "running", "lease_expires_at": utcnow() + timedelta(minutes=5)}
+    expired = {"state": "running", "lease_expires_at": utcnow() - timedelta(seconds=1)}
+    assert db.job_is_live(fresh) is True
+    assert db.job_is_live(expired) is False
+    assert db.job_is_live({"state": "queued", "lease_expires_at": None}) is True
+    assert db.job_is_live({"state": "failed"}) is False
+    assert db.job_is_live(None) is False
+
+
+def test_heartbeat_requeues_a_crashed_workers_job(engine, settings, sample_path,
+                                                 monkeypatch) -> None:
+    """While one long job runs, the heartbeat frees an expired job from a crash."""
+    import threading
+    import time
+
+    import aab_jobs
+
+    chapter = _chapter(engine, settings, sample_path)
+    render_chapter(engine, settings, chapter)
+    crashed_id = _tts_job(engine)["id"]
+    with engine.begin() as conn:
+        conn.execute(sa.update(db.jobs).where(db.jobs.c.id == crashed_id).values(
+            state="running", lease_owner="dead-worker",
+            lease_expires_at=utcnow() - timedelta(minutes=1)))
+
+    with engine.begin() as conn:
+        mine, _ = db.enqueue(conn, kind="tts.chapter", target_type="render_set",
+                            target_id="rs_heartbeat", idempotency_key="hb-test",
+                            priority=10)
+        claimed = db.claim_job(conn, "w_alive")
+
+    monkeypatch.setattr(aab_jobs, "_LEASE_SECONDS", 0.05)
+    stop = threading.Event()
+    aab_jobs._start_heartbeat(engine, claimed["id"], "w_alive", stop)
+    deadline = utcnow() + timedelta(seconds=5)
+    while utcnow() < deadline:
+        with engine.connect() as conn:
+            state = conn.execute(sa.select(db.jobs.c.state)
+                                 .where(db.jobs.c.id == crashed_id)).scalar_one()
+        if state == "queued":
+            break
+        time.sleep(0.05)
+    stop.set()
+    assert state == "queued"
+    with engine.connect() as conn:  # the live job was renewed, not requeued
+        assert conn.execute(sa.select(db.jobs.c.state)
+                            .where(db.jobs.c.id == claimed["id"])).scalar_one() == "running"

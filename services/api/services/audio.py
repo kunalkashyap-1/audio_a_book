@@ -75,7 +75,7 @@ def request_render(engine: Engine, provider: TTSProvider, chapter_id: str, *,
                 "render_generation": render_set.get("render_generation", 1),
                 "forced": False,
             }
-        if live_job and live_job["state"] in {"queued", "running"}:
+        if db.job_is_live(live_job):
             return {
                 "job_id": live_job["id"], "status": "rendering",
                 "progress": render_set["progress"], "total": render_set["total"],
