@@ -994,7 +994,11 @@ export interface paths {
         get?: never;
         put?: never;
         post?: never;
-        delete?: never;
+        /**
+         * Delete Work
+         * @description Permanently delete a book: rows, media and source file. Irreversible.
+         */
+        delete: operations["delete_work_api_v1_admin_works__work_id__delete"];
         options?: never;
         head?: never;
         /** Update Work */
@@ -2290,6 +2294,23 @@ export interface components {
             voice_count: number;
             /** Voice Model Family */
             voice_model_family?: string | null;
+        };
+        /**
+         * AdminWorkDeletion
+         * @description Result of a permanent delete: the book is gone, files included.
+         */
+        AdminWorkDeletion: {
+            /** Deleted */
+            deleted: boolean;
+            /**
+             * Files Removed
+             * @default 0
+             */
+            files_removed: number;
+            /** Title */
+            title: string;
+            /** Work Id */
+            work_id: string;
         };
         /** AdminWorkPage */
         AdminWorkPage: {
@@ -4038,6 +4059,14 @@ export interface components {
             warning: string;
             /** Work Id */
             work_id: string;
+        };
+        /**
+         * WorkDeletePayload
+         * @description Optional body for a permanent delete: why, and nothing else.
+         */
+        WorkDeletePayload: {
+            /** Reason */
+            reason?: string | null;
         };
         /** WorkInfo */
         WorkInfo: {
@@ -6034,6 +6063,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AdminWorkPage"];
+                };
+            };
+        };
+    };
+    delete_work_api_v1_admin_works__work_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                work_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["WorkDeletePayload"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminWorkDeletion"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

@@ -16,6 +16,7 @@ from services.api.schemas.admin import (AdminAction, AdminAuditPage, AdminBudget
                                          AdminCataloguePage, AdminCharactersPage,
                                         AdminDialogueCorrectionPage, AdminDuplicatePage,
                                         AdminJob, AdminJobDetail, AdminJobPage,
+                                        AdminWorkDeletion,
                                         AdminJobId, AdminOverview, AdminSeries,
                                         AdminSeriesDetail, AdminSeriesMerge,
                                         AdminSeriesPage, AdminWork,
@@ -34,7 +35,7 @@ from services.api.schemas.admin import (AdminAction, AdminAuditPage, AdminBudget
                                         ProviderInfo, SharedModelQuotaInfo,
                                         SharedModelQuotaPage, SharedModelQuotaSet,
                                         SystemStatus,
-                                        WorkUpdate,
+                                        WorkDeletePayload, WorkUpdate,
                                         TTSConfigPage, TTSProviderCreate, TTSProviderInfo,
                                         TTSProviderUpdate, TTSRouteInfo, TTSRouteSet,
                                         VoiceRecastPayload, VoiceRecastResult)
@@ -334,6 +335,17 @@ def create_character(payload: CreateCharacterPayload,
                                    reason=payload.reason,
                                    provider=provider, settings=settings)
     return admin_service.characters(engine)
+
+
+@router.delete("/works/{work_id}", response_model=AdminWorkDeletion)
+def delete_work(work_id: str, payload: WorkDeletePayload | None = None,
+                caller: Caller = Depends(require_admin),
+                engine: Engine = Depends(get_engine),
+                settings=Depends(get_settings)) -> dict:
+    """Permanently delete a book: rows, media and source file. Irreversible."""
+    return admin_service.delete_work(
+        engine, settings, work_id, caller=caller,
+        reason=payload.reason if payload else None)
 
 
 @router.post("/works/{work_id}/voices/recast", response_model=VoiceRecastResult)

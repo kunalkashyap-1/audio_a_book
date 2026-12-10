@@ -18,6 +18,7 @@ import type {
   AdminSeriesDetail,
   AdminSeriesPage,
   AdminWork,
+  AdminWorkDeletion,
   AdminWorkPage,
   AuthStatus,
   BookDetail,
@@ -425,6 +426,12 @@ export const api = {
 
   adminCharacters: () =>
     call<{ characters: AdminCharacter[] }>("/api/v1/admin/characters"),
+
+  adminDeleteWork: (workId: string, reason?: string) =>
+    call<AdminWorkDeletion>(`/api/v1/admin/works/${encodeURIComponent(workId)}`, {
+      method: "DELETE",
+      ...jsonBody({ reason }),
+    }),
 
   adminUpdateWork: (workId: string, update: WorkUpdate) =>
     call<AdminWork>(`/api/v1/admin/works/${encodeURIComponent(workId)}`, {

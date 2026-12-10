@@ -1147,6 +1147,35 @@
         "title": "AdminWork",
         "type": "object"
       },
+      "AdminWorkDeletion": {
+        "description": "Result of a permanent delete: the book is gone, files included.",
+        "properties": {
+          "deleted": {
+            "title": "Deleted",
+            "type": "boolean"
+          },
+          "files_removed": {
+            "default": 0,
+            "title": "Files Removed",
+            "type": "integer"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "work_id": {
+            "title": "Work Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "work_id",
+          "title",
+          "deleted"
+        ],
+        "title": "AdminWorkDeletion",
+        "type": "object"
+      },
       "AdminWorkPage": {
         "properties": {
           "items": {
@@ -6021,6 +6050,25 @@
         "title": "VoiceRecastResult",
         "type": "object"
       },
+      "WorkDeletePayload": {
+        "description": "Optional body for a permanent delete: why, and nothing else.",
+        "properties": {
+          "reason": {
+            "anyOf": [
+              {
+                "maxLength": 500,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          }
+        },
+        "title": "WorkDeletePayload",
+        "type": "object"
+      },
       "WorkInfo": {
         "properties": {
           "author": {
@@ -8926,6 +8974,64 @@
       }
     },
     "/api/v1/admin/works/{work_id}": {
+      "delete": {
+        "description": "Permanently delete a book: rows, media and source file. Irreversible.",
+        "operationId": "delete_work_api_v1_admin_works__work_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "work_id",
+            "required": true,
+            "schema": {
+              "title": "Work Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/WorkDeletePayload"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminWorkDeletion"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete Work",
+        "tags": [
+          "admin"
+        ]
+      },
       "patch": {
         "operationId": "update_work_api_v1_admin_works__work_id__patch",
         "parameters": [

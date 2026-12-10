@@ -796,6 +796,7 @@ function BooksTab() {
   const [drafts, setDrafts] = useState<Record<string, { shareable: boolean; status: string }>>({});
   const [reasons, setReasons] = useState<Record<string, string>>({});
   const [confirmId, setConfirmId] = useState<string | null>(null);
+  const [deleteId, setDeleteId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
@@ -837,6 +838,21 @@ function BooksTab() {
       });
       setConfirmId(null);
       setReasons((previous) => ({ ...previous, [confirmId]: "" }));
+      await load();
+    } catch (err) {
+      setError(messageOf(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const remove = async (reason: string) => {
+    if (!deleteId) return;
+    setBusy(true);
+    setError("");
+    try {
+      await api.adminDeleteWork(deleteId, reason);
+      setDeleteId(null);
       await load();
     } catch (err) {
       setError(messageOf(err));
@@ -927,6 +943,15 @@ function BooksTab() {
                   >
                     Recast voices
                   </button>
+                  <button
+                    type="button"
+                    className="btn-ghost !py-1 !text-xs !text-rose-400"
+                    disabled={busy}
+                    onClick={() => setDeleteId(work.id)}
+                    title="Permanently delete this book and every row and file derived from it"
+                  >
+                    Delete permanently
+                  </button>
                   <SeriesEditor work={work} onSaved={load} />
                 </div>
                 <div className="mt-3 flex flex-wrap items-end gap-3">
@@ -968,6 +993,18 @@ function BooksTab() {
                     busy={busy}
                     onConfirm={(reason) => void save(reason)}
                     onCancel={() => setConfirmId(null)}
+                  />
+                )}
+                {deleteId === work.id && (
+                  <ConfirmAction
+                    title={`Delete ${work.title} permanently`}
+                    detail={
+                      "This removes the book, its chapters, audio, cast, voices, jobs and " +
+                      "every user's library entry, then deletes its files. It cannot be undone."
+                    }
+                    busy={busy}
+                    onConfirm={(reason) => void remove(reason)}
+                    onCancel={() => setDeleteId(null)}
                   />
                 )}
                 <StaleAudioControls work={work} />

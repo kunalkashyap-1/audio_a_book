@@ -1514,6 +1514,92 @@ def set_work_status(conn, work_id: str, status: str) -> None:
     conn.execute(update(works).where(works.c.id == work_id).values(status=status))
 
 
+def delete_work(conn, work_id: str) -> dict:
+    """Permanently remove a work and everything derived from it.
+
+    Deletes the rows in foreign-key order (renders, segments, chapters, revisions,
+    jobs, cast, voices, per-user library/progress state) and returns the media
+    paths the caller should delete from disk after the transaction commits. The
+    admin audit trail is deliberately kept.
+    """
+    work = conn.execute(select(works).where(works.c.id == work_id)).mappings().first()
+    if not work:
+        raise NotFound("work not found")
+
+    def ids(query) -> list[str]:
+        return list(conn.execute(query).scalars().all())
+
+    revision_ids = ids(select(revisions.c.id).where(revisions.c.work_id == work_id))
+    # Source documents (the uploaded/imported file) belong to the book too.
+    source_paths = [path for path in conn.execute(
+        select(revisions.c.source_path).where(revisions.c.work_id == work_id)).scalars()
+        if path]
+    source_paths += [path for path in conn.execute(
+        select(uploads.c.path).where(uploads.c.work_id == work_id)).scalars() if path]
+    chapter_ids = ids(select(chapters.c.id)
+                      .where(chapters.c.revision_id.in_(revision_ids)))
+    segment_ids = ids(select(narration_segments.c.id)
+                      .where(narration_segments.c.revision_id.in_(revision_ids)))
+    render_set_ids = ids(select(render_sets.c.id)
+                         .where(render_sets.c.chapter_id.in_(chapter_ids)))
+    job_ids = ids(select(jobs.c.id).where(jobs.c.target_id.in_(
+        chapter_ids + revision_ids + render_set_ids + [work_id])))
+    render_keys = ids(select(audio_renders.c.render_key).where(
+        sa.or_(audio_renders.c.render_set_id.in_(render_set_ids),
+               audio_renders.c.segment_id.in_(segment_ids))))
+    asset_ids = ids(select(audio_renders.c.asset_id).where(
+        audio_renders.c.render_key.in_(render_keys)))
+
+    def remove(table, condition) -> None:
+        conn.execute(delete(table).where(condition))
+
+    if job_ids:
+        remove(job_events, job_events.c.job_id.in_(job_ids))
+        remove(render_claims, render_claims.c.job_id.in_(job_ids))
+    if render_keys:
+        remove(render_claims, render_claims.c.render_key.in_(render_keys))
+        remove(audio_renders, audio_renders.c.render_key.in_(render_keys))
+    if render_set_ids:
+        remove(render_sets, render_sets.c.id.in_(render_set_ids))
+    if job_ids:
+        remove(jobs, jobs.c.id.in_(job_ids))
+    if segment_ids:
+        remove(performance_directives, performance_directives.c.segment_id.in_(segment_ids))
+        remove(narration_segments, narration_segments.c.id.in_(segment_ids))
+    if chapter_ids:
+        remove(chapter_attributions, chapter_attributions.c.chapter_id.in_(chapter_ids))
+        remove(chapter_narration_voices, chapter_narration_voices.c.chapter_id.in_(chapter_ids))
+        remove(chapter_summaries, chapter_summaries.c.chapter_id.in_(chapter_ids))
+        remove(scenes, scenes.c.chapter_id.in_(chapter_ids))
+        remove(blocks, blocks.c.chapter_id.in_(chapter_ids))
+        remove(bookmarks, bookmarks.c.chapter_id.in_(chapter_ids))
+        remove(playback_progress, playback_progress.c.chapter_id.in_(chapter_ids))
+        remove(chapters, chapters.c.id.in_(chapter_ids))
+    if revision_ids:
+        remove(chapter_summaries, chapter_summaries.c.revision_id.in_(revision_ids))
+        remove(scenes, scenes.c.revision_id.in_(revision_ids))
+        remove(duplicate_candidates,
+              sa.or_(duplicate_candidates.c.revision_id.in_(revision_ids),
+                     duplicate_candidates.c.candidate_id.in_(revision_ids)))
+        remove(revisions, revisions.c.id.in_(revision_ids))
+    # Only assets nothing else points at: a segment file can be shared.
+    asset_paths: list[str] = []
+    if asset_ids:
+        remaining = select(audio_renders.c.asset_id)
+        rows = conn.execute(select(assets.c.path).where(
+            assets.c.id.in_(asset_ids), assets.c.id.not_in(remaining))).scalars().all()
+        asset_paths = list(rows)
+        remove(assets, assets.c.id.in_(asset_ids) & assets.c.id.not_in(remaining))
+    for table in (voice_profiles, narration_overrides, user_narration_overrides,
+                  dialogue_corrections, characters, hidden_works, library_entries,
+                  playback_progress, bookmarks, uploads):
+        remove(table, table.c.work_id == work_id)
+    remove(editions, editions.c.work_id == work_id)
+    remove(works, works.c.id == work_id)
+    return {"work_id": work_id, "title": work["title"],
+            "file_paths": asset_paths + source_paths}
+
+
 def set_work_language(conn, work_id: str, language: str) -> None:
     """Persist the language resolved from the document itself (EPUB dc:language)."""
     conn.execute(update(works).where(works.c.id == work_id).values(language=language))

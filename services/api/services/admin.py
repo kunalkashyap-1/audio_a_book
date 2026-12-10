@@ -1000,6 +1000,44 @@ def delete_tts_provider(engine: Engine, caller: Caller, provider_id: str) -> Non
                         before=_tts_audit(before), reason="admin")
 
 
+def delete_work(engine: Engine, settings: Settings, work_id: str, *,
+                caller: Caller, reason: str | None = None) -> dict:
+    """Permanently delete one book, its files and every row derived from it.
+
+    Admin-only and irreversible (there is no trash): the work row, revisions,
+    chapters, segments, renders, jobs, cast, voices and per-user library/progress
+    state are removed, then the media directory and source files. The audit trail
+    is kept, with the deleted work's summary in ``before``.
+    """
+    with engine.begin() as conn:
+        before = _jsonable(db.get_work(conn, work_id))
+        result = db.delete_work(conn, work_id)
+        db.record_audit(conn, actor=actor_of(caller), action="work.delete",
+                        target_type="work", target_id=work_id,
+                        before=before, after=None,
+                        reason=reason or "admin permanent delete")
+
+    media_root = settings.media_dir.resolve()
+    work_dir = (settings.media_dir / "books" / work_id)
+    if work_dir.resolve().is_relative_to(media_root) and work_dir.exists():
+        shutil.rmtree(work_dir, ignore_errors=True)
+    removed_files = 0
+    for path_value in result["file_paths"]:
+        path = Path(path_value)
+        if not path.is_absolute():
+            path = settings.media_dir / path
+        path = path.resolve()
+        # Never let a stored path escape the media dir or the app home.
+        if not (path.is_relative_to(media_root)
+                or path.is_relative_to(settings.home.resolve())):
+            continue
+        if path.is_file():
+            path.unlink(missing_ok=True)
+            removed_files += 1
+    return {"work_id": work_id, "title": result["title"], "deleted": True,
+            "files_removed": removed_files}
+
+
 def recast_work_voices(engine: Engine, work_id: str, caller: Caller, *,
                        provider, settings, reason: str | None = None) -> dict:
     """Re-cast every voice profile of one book for the active TTS engine.

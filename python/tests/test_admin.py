@@ -628,3 +628,64 @@ def test_system_status_degrades_when_linux_probes_are_missing(open_settings,
     assert r.status_code == 200, r.text
     assert r.json()["memory"] is None
     assert r.json()["temperature_c"] is None
+
+
+def test_admin_permanent_delete_removes_the_book_and_its_files(auth_settings) -> None:
+    client = make_client(auth_settings)
+    user = register(client, "owner@example.com")
+    admin = register(client, "root@example.com", admin=True)
+    bid = upload(client, user["access_token"], rights="user_owned")
+    run_jobs(client)
+    owner = auth_header(user["access_token"])
+    chapter_id = client.get(f"/api/v1/books/{bid}", headers=owner).json()["chapters"][0]["id"]
+    client.post(f"/api/v1/chapters/{chapter_id}/audio", headers=owner)
+    run_jobs(client)
+
+    engine = client.app.state.engine
+    media = client.app.state.settings.media_dir
+    book_dir = media / "books" / bid
+    assert book_dir.exists()
+    with engine.connect() as conn:
+        assert conn.execute(sa.select(sa.func.count()).select_from(db.revisions)
+                            .where(db.revisions.c.work_id == bid)).scalar_one() > 0
+        assert conn.execute(sa.select(sa.func.count()).select_from(db.narration_segments)
+                            .where(db.narration_segments.c.chapter_id == chapter_id)).scalar_one() > 0
+
+    # A regular user cannot delete a book permanently.
+    assert client.delete(f"/api/v1/admin/works/{bid}",
+                         headers=auth_header(user["access_token"])).status_code == 401
+
+    r = client.request("DELETE", f"/api/v1/admin/works/{bid}",
+                       headers=auth_header(admin["access_token"]),
+                       json={"reason": "rights withdrawn"})
+    assert r.status_code == 200, r.text
+    assert r.json()["deleted"] is True
+    assert r.json()["files_removed"] >= 1
+
+    assert not book_dir.exists()
+    assert client.get(f"/api/v1/books/{bid}").status_code == 404
+    with engine.connect() as conn:
+        def count(table, condition):
+            return conn.execute(sa.select(sa.func.count()).select_from(table)
+                                .where(condition)).scalar_one()
+        assert count(db.works, db.works.c.id == bid) == 0
+        assert count(db.revisions, db.revisions.c.work_id == bid) == 0
+        assert count(db.chapters, db.chapters.c.id == chapter_id) == 0
+        assert count(db.narration_segments,
+                     db.narration_segments.c.chapter_id == chapter_id) == 0
+        assert count(db.render_sets, db.render_sets.c.chapter_id == chapter_id) == 0
+        assert count(db.voice_profiles, db.voice_profiles.c.work_id == bid) == 0
+        assert count(db.characters, db.characters.c.work_id == bid) == 0
+
+    trail = actions(engine)
+    deletes = [a for a in trail if a["action"] == "work.delete"]
+    assert len(deletes) == 1
+    assert deletes[0]["target_id"] == bid
+    assert deletes[0]["before"]["title"]
+    assert deletes[0]["reason"] == "rights withdrawn"
+
+
+def test_admin_permanent_delete_missing_is_404(settings) -> None:
+    client = make_client(settings)
+    assert client.delete("/api/v1/admin/works/bk_missing").status_code == 404
+    assert actions(client.app.state.engine) == []

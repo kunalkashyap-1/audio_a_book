@@ -187,6 +187,21 @@ class WorkUpdate(BaseModel):
     reason: str | None = Field(default=None, max_length=500)
 
 
+class WorkDeletePayload(BaseModel):
+    """Optional body for a permanent delete: why, and nothing else."""
+
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class AdminWorkDeletion(BaseModel):
+    """Result of a permanent delete: the book is gone, files included."""
+
+    work_id: str
+    title: str
+    deleted: bool
+    files_removed: int = 0
+
+
 class FeatureFlag(BaseModel):
     key: str
     value: Any
