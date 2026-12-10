@@ -57,6 +57,10 @@ def build_provider_chain(settings: Settings, selection: TTSSelection | None = No
     device = selection.device if selection and selection.device else None
     models_dir = selection.models_dir if selection and selection.models_dir else None
     total_steps = selection.total_steps if selection else 8
+    # AAB_TTS_STEPS is the operator's explicit knob (e.g. 6 on a slow CPU box) and
+    # overrides the steps stored on the admin TTS route; the provider clamps 2-12.
+    if settings.tts_steps is not None:
+        total_steps = settings.tts_steps
 
     if selection and selection.chain:
         ids = list(selection.chain)

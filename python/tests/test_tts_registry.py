@@ -115,6 +115,50 @@ def test_registry_reads_admin_configuration(engine, settings):
     assert tts_registry.selection(engine, settings).stamp != sel.stamp
 
 
+def test_env_steps_override_the_route(settings, monkeypatch):
+    """AAB_TTS_STEPS wins over the steps stored on the admin TTS route."""
+    import dataclasses
+
+    import aab_providers.router as router_mod
+    from aab_providers.router import TTSSelection, build_provider_chain
+
+    seen: list[int] = []
+
+    class Stub:
+        id = "supertonic3"
+        model_id = "stub"
+        is_fake = False
+
+        def __init__(self, _settings, *, device=None, model_dir=None, total_steps=8):
+            seen.append(total_steps)
+
+        def is_available(self):
+            return True
+
+    monkeypatch.setattr(router_mod, "Supertonic3Provider", Stub, raising=False)
+    import aab_providers.supertonic3 as super_mod
+    monkeypatch.setattr(super_mod, "Supertonic3Provider", Stub)
+
+    selection = TTSSelection(kind="supertonic3", chain=("supertonic3",), total_steps=10)
+    build_provider_chain(dataclasses.replace(settings, tts_steps=6), selection)
+    assert seen[-1] == 6
+
+    seen.clear()
+    build_provider_chain(dataclasses.replace(settings, tts_steps=None), selection)
+    assert seen[-1] == 10
+
+
+def test_settings_read_tts_steps_from_env(monkeypatch):
+    from aab_core import Settings
+
+    monkeypatch.setenv("AAB_TTS_STEPS", "6")
+    assert Settings.load().tts_steps == 6
+    monkeypatch.setenv("AAB_TTS_STEPS", "not-a-number")
+    assert Settings.load().tts_steps is None
+    monkeypatch.delenv("AAB_TTS_STEPS")
+    assert Settings.load().tts_steps is None
+
+
 def test_registry_ignores_disabled_providers(engine, settings):
     tts_registry.load(engine, settings)   # seed first
     with engine.begin() as conn:

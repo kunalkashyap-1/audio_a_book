@@ -225,6 +225,15 @@ def _choice_env(name: str, default: str, choices: tuple[str, ...]) -> str:
     return value if value in choices else default
 
 
+def _optional_int_env(name: str) -> int | None:
+    """Read an int that has no default: unset or invalid stays ``None``."""
+    raw = os.environ.get(name, "").strip()
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
 @dataclass(frozen=True)
 class Settings:
     home: Path
@@ -234,6 +243,9 @@ class Settings:
     tts_provider: str = "auto"
     # ONNX execution device for local TTS: auto (prefer GPU when usable), gpu, cpu.
     tts_device: str = "auto"                # AAB_TTS_DEVICE
+    # Diffusion steps for Supertonic 3: fewer is faster, more is higher quality.
+    # ``None`` keeps the steps stored on the admin TTS route; a value here wins.
+    tts_steps: int | None = None           # AAB_TTS_STEPS (2-12)
     # Kokoro ONNX execution device: auto (GPU when usable), gpu (require CUDA), cpu.
     kokoro_device: str = "auto"             # AAB_KOKORO_DEVICE
     admin_token: str = ""
@@ -337,6 +349,7 @@ class Settings:
                                    ("auto", "gpu", "cpu")),
             kokoro_device=_choice_env("AAB_KOKORO_DEVICE", "auto",
                                       ("auto", "gpu", "cpu")),
+            tts_steps=_optional_int_env("AAB_TTS_STEPS"),
             admin_token=os.environ.get("AAB_ADMIN_TOKEN", ""),
             public_base_url=os.environ.get("AAB_PUBLIC_BASE_URL", "http://localhost:8000"),
             jwt_secret=os.environ.get("AAB_JWT_SECRET", ""),
