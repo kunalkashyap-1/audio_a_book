@@ -275,6 +275,8 @@ class Settings:
     # The master, manifest, bookmarks and progress stay; segments are a re-renderable
     # cache. Off by default; on for storage-constrained hosts.
     prune_segments_after_master: bool = False  # AAB_PRUNE_SEGMENTS_AFTER_MASTER
+    # How long the per-revision text-hygiene diff logs are kept before deletion.
+    text_cleanup_log_days: int = 7            # AAB_TEXT_CLEANUP_LOG_DAYS
     # Shared secret for Prometheus scrapes (API and worker). Empty leaves metrics open on
     # an instance with no other credentials; production deployments should set it.
     metrics_token: str = ""                   # AAB_METRICS_TOKEN
@@ -370,6 +372,7 @@ class Settings:
             media_budget_gb=_float_env("AAB_MEDIA_BUDGET_GB", 0.0),
             prune_segments_after_master=os.environ.get(
                 "AAB_PRUNE_SEGMENTS_AFTER_MASTER", "").lower() in {"1", "true", "yes", "on"},
+            text_cleanup_log_days=_int_env("AAB_TEXT_CLEANUP_LOG_DAYS", 7),
             metrics_token=os.environ.get("AAB_METRICS_TOKEN", ""),
             min_password_length=_int_env("AAB_MIN_PASSWORD_LENGTH", 12),
             login_max_attempts=_int_env("AAB_LOGIN_MAX_ATTEMPTS", 5),

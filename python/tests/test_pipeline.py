@@ -75,7 +75,8 @@ def test_ingest_cleans_scanned_ocr_furniture_before_storing(engine, settings,
     assert not any("eGangotri" in text for text in texts)
     assert not any(text.startswith(header) for text in texts)
     assert body in texts
-    assert any(text == "" for text in texts)
+    # Furniture is dropped before segmentation, so no leftover empty lines remain.
+    assert all(text.strip() for text in texts)
 
 
 HINDI = (

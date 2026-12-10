@@ -13,9 +13,9 @@ import aab_db as db
 import aab_jobs
 from aab_core import AabError, Paused, ensure_media_bytes, sha256_hex
 from aab_core.minhash import minhash_signature
-from aab_ingest import (COVER_EXT, Chapter, ParsedBook, clean_ocr_texts,
-                        detect_document_language, detect_segment_language,
-                        language_code, parse)
+from aab_ingest import (COVER_EXT, Chapter, DiffLog, ParsedBook, clean_chapter_text,
+                        clean_ocr_texts, detect_document_language,
+                        detect_segment_language, language_code, parse)
 from aab_llm import registry as llm_registry
 from aab_llm import websearch
 from aab_llm.client import ChatClient
@@ -379,6 +379,19 @@ def _store_cast(conn, work_id: str, items: list[dict], provider, settings) -> _S
 
 def _ingest_parsed(engine: sa.Engine, settings, work: dict, revision_id: str,
                    parsed: ParsedBook, clients: _Clients, provider) -> None:
+    diff_log = DiffLog(settings.home / "logs" / "text-cleanup", revision_id,
+                       keep_days=settings.text_cleanup_log_days)
+    cleaned_chapters = []
+    for chapter in parsed.chapters:
+        result = clean_chapter_text(chapter.text)
+        diff_log.record(chapter.title, result.notes)
+        cleaned_chapters.append(
+            Chapter(title=chapter.title, text=result.text, confidence=chapter.confidence,
+                    pov_label=chapter.pov_label, part=chapter.part,
+                    structure_source=chapter.structure_source))
+    parsed = ParsedBook(title=parsed.title, language=parsed.language,
+                        chapters=cleaned_chapters, parser_version=parsed.parser_version,
+                        characters=parsed.characters, cover=parsed.cover)
     full_text = "\n\n".join(chapter.text for chapter in parsed.chapters)
     heuristic = extract_cast(full_text)
     log.info("parsed %s: %d chapters, %d words, %d heuristic cast candidates",
@@ -453,12 +466,16 @@ def _ingest_streamed(engine: sa.Engine, job: dict, settings, work: dict,
     titles = [ref.title for ref in structure.refs]
     log.info("structure %s: %d chapters, first at page %d/%d",
              revision_id, len(titles), structure.start_page, structure.total_pages)
+    diff_log = DiffLog(settings.home / "logs" / "text-cleanup", revision_id,
+                       keep_days=settings.text_cleanup_log_days)
 
-    front_cast = extract_cast(structure.front_text)
+    front_clean = clean_chapter_text(structure.front_text)
+    diff_log.record("front matter", front_clean.notes)
+    front_cast = extract_cast(front_clean.text)
     front_resolved = _resolve_cast(
         settings, clients.cast,
-        _heuristic_candidates(front_cast, structure.front_text, {}, settings),
-        structure.front_text)
+        _heuristic_candidates(front_cast, front_clean.text, {}, settings),
+        front_clean.text)
     char_items = _char_items(front_resolved)
     with engine.begin() as conn:
         db.delete_revision_content(conn, revision_id)
@@ -484,6 +501,9 @@ def _ingest_streamed(engine: sa.Engine, job: dict, settings, work: dict,
             if row is None:
                 continue
             text = chapter.text
+            cleaned = clean_chapter_text(text)
+            diff_log.record(chapter.title, cleaned.notes)
+            text = cleaned.text
             if not text.strip():
                 with engine.begin() as conn:
                     db.update_chapter_word_count(conn, row["id"], 0)

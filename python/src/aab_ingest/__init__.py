@@ -22,6 +22,8 @@ from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 from xml.etree import ElementTree as ET
 
+from .hygiene import CleanedText, DiffLog, HygieneNote, clean_chapter_text
+
 from aab_core import InvalidInput, normalise_speech_text, normalise_text
 
 if TYPE_CHECKING:
@@ -1265,3 +1267,4 @@ def _pdf_unescape(raw: bytes) -> str:
             out.append(raw[i:i + 1].decode("latin-1"))
             i += 1
     return "".join(out)
+
