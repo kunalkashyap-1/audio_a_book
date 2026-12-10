@@ -277,6 +277,8 @@ class Settings:
     prune_segments_after_master: bool = False  # AAB_PRUNE_SEGMENTS_AFTER_MASTER
     # How long the per-revision text-hygiene diff logs are kept before deletion.
     text_cleanup_log_days: int = 7            # AAB_TEXT_CLEANUP_LOG_DAYS
+    # Let the routed LLM review dictionary spelling proposals during ingest.
+    spellcheck_llm: bool = True               # AAB_SPELLCHECK_LLM
     # Shared secret for Prometheus scrapes (API and worker). Empty leaves metrics open on
     # an instance with no other credentials; production deployments should set it.
     metrics_token: str = ""                   # AAB_METRICS_TOKEN
@@ -373,6 +375,8 @@ class Settings:
             prune_segments_after_master=os.environ.get(
                 "AAB_PRUNE_SEGMENTS_AFTER_MASTER", "").lower() in {"1", "true", "yes", "on"},
             text_cleanup_log_days=_int_env("AAB_TEXT_CLEANUP_LOG_DAYS", 7),
+            spellcheck_llm=os.environ.get("AAB_SPELLCHECK_LLM", "1").lower()
+                in {"1", "true", "yes", "on"},
             metrics_token=os.environ.get("AAB_METRICS_TOKEN", ""),
             min_password_length=_int_env("AAB_MIN_PASSWORD_LENGTH", 12),
             login_max_attempts=_int_env("AAB_LOGIN_MAX_ATTEMPTS", 5),

@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import re
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -189,3 +190,110 @@ class DiffLog:
             except OSError:
                 continue
         return removed
+
+
+# ---------------------------------------------------------------- spelling
+
+_TOKEN = re.compile(r"[A-Za-z][A-Za-z'’]*")
+_MAX_SUSPECTS = 80
+
+
+def _bounded_distance(a: str, b: str, limit: int = 1) -> int:
+    """Optimal-string-alignment distance (a transposition counts as one edit).
+
+    Abandoned as soon as every cell of a row exceeds ``limit``, so it stays cheap.
+    """
+    if abs(len(a) - len(b)) > limit:
+        return limit + 1
+    before_previous: list[int] | None = None
+    previous = list(range(len(b) + 1))
+    for i, char_a in enumerate(a, 1):
+        current = [i]
+        for j, char_b in enumerate(b, 1):
+            value = min(previous[j] + 1, current[j - 1] + 1,
+                        previous[j - 1] + (char_a != char_b))
+            if (before_previous is not None and i > 1 and j > 1
+                    and char_a == b[j - 2] and a[i - 2] == char_b):
+                value = min(value, before_previous[j - 2] + 1)
+            current.append(value)
+        if min(current) > limit:
+            return limit + 1
+        before_previous, previous = previous, current
+    return previous[-1]
+
+
+def _default_dictionary():
+    """pyspellchecker when it is installed; ``None`` leaves the text untouched."""
+    try:
+        from spellchecker import SpellChecker
+    except ImportError:
+        return None
+    return SpellChecker(distance=1)
+
+
+def _context(text: str, token: str, width: int = 60) -> str:
+    match = re.search(rf"\b{re.escape(token)}\b", text)
+    if not match:
+        return ""
+    return text[max(0, match.start() - width):match.end() + width].replace("\n", " ")
+
+
+def _dictionary_suspects(text: str, dictionary) -> list[tuple[str, str]]:
+    tokens = _TOKEN.findall(text)
+    counts = Counter(token.lower() for token in tokens)
+    capitalised = {token.lower() for token in tokens if token[:1].isupper()}
+    suspects: list[tuple[str, str]] = []
+    for token, count in counts.items():
+        # Rare, fully lowercase and never capitalised in this text: names and
+        # sentence starts stay untouched, and a recurring token is trusted.
+        if len(token) < 4 or count > 2 or token in capitalised or not token.islower():
+            continue
+        if dictionary.known([token]):
+            continue
+        proposal = dictionary.correction(token)
+        if (proposal and proposal != token and proposal.isalpha()
+                and _bounded_distance(token, proposal) <= 1):
+            suspects.append((token, proposal))
+    return suspects[:_MAX_SUSPECTS]
+
+
+def correct_spellings(text: str, *, dictionary=None, verifier=None) -> CleanedText:
+    """Fix rare lowercase OCR misspellings; an optional verifier reviews proposals.
+
+    The dictionary does the work: only unknown tokens that occur at most twice, are
+    fully lowercase and are never capitalised elsewhere are proposed, and only a
+    one-edit-distance replacement is accepted. ``verifier`` (the LLM, when routed)
+    then sees just that short list - never the chapter - and may veto or replace a
+    proposal. If the verifier fails, the dictionary's proposals are kept.
+    """
+    if dictionary is None:
+        dictionary = _default_dictionary()
+    if dictionary is None:
+        return CleanedText(text)
+    suspects = _dictionary_suspects(text, dictionary)
+    if not suspects:
+        return CleanedText(text)
+
+    proposals = dict(suspects)
+    if verifier is not None:
+        try:
+            verdicts = verifier([(token, proposal, _context(text, token))
+                                 for token, proposal in suspects])
+        except Exception:
+            verdicts = {}
+        for token, verdict in (verdicts or {}).items():
+            if token not in proposals:
+                continue
+            if verdict is None:
+                proposals.pop(token)
+            elif isinstance(verdict, str) and re.fullmatch(
+                    r"[A-Za-z][A-Za-z'’-]*", verdict) and verdict != token:
+                proposals[token] = verdict
+
+    notes: list[HygieneNote] = []
+    out = text
+    for token, replacement in proposals.items():
+        out, count = re.subn(rf"\b{re.escape(token)}\b", replacement, out)
+        if count:
+            notes.append(HygieneNote("spelling", token, replacement))
+    return CleanedText(out, tuple(notes))

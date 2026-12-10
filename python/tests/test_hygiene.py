@@ -75,3 +75,76 @@ def test_nothing_is_logged_without_changes(tmp_path) -> None:
     log = DiffLog(tmp_path / "logs", "rev_2")
     log.record("Chapter I", clean_chapter_text("Just a sentence.").notes)
     assert not (tmp_path / "logs").exists()
+
+
+class _Dictionary:
+    """Stand-in for pyspellchecker: a fixed vocabulary and first-neighbour map."""
+
+    words = {"animals", "could", "door", "sheep", "gather", "the", "squealer"}
+    neighbours = {"anmials": "animals", "conld": "could", "dooor": "door",
+                  "sheeep": "sheep", "gathere": "gather"}
+
+    def known(self, words):
+        return {w for w in words if w in self.words}
+
+    def correction(self, word):
+        return self.neighbours.get(word)
+
+
+def test_spelling_fixes_rare_lowercase_ocr_errors() -> None:
+    from aab_ingest import correct_spellings
+
+    text = ("The anmials were quiet. The conld not open the dooor, but the sheeep "
+            "waited. Squealer spoke: a second dooor opened.")
+    result = correct_spellings(text, dictionary=_Dictionary())
+    assert "animals" in result.text and "could" in result.text
+    assert "door" in result.text and "sheep" in result.text
+    assert {note.rule for note in result.notes} == {"spelling"}
+
+
+def test_spelling_leaves_names_and_recurring_words_alone() -> None:
+    from aab_ingest import correct_spellings
+
+    dictionary = _Dictionary()
+    dictionary.neighbours["squealer"] = "squeal"
+    # Capitalised in the text, and a token seen three times, are both trusted.
+    text = "Squealer spoke. squealer spoke again. squealer left."
+    assert correct_spellings(text, dictionary=dictionary).text == text
+
+
+def test_spelling_verifier_can_veto_or_replace() -> None:
+    from aab_ingest import correct_spellings
+
+    text = "The anmials and the gathere crowd."
+    seen = {}
+
+    def verifier(items):
+        seen["items"] = items
+        return {"anmials": None, "gathere": "gathered"}
+
+    result = correct_spellings(text, dictionary=_Dictionary(), verifier=verifier)
+    assert result.text == "The anmials and the gathered crowd."
+    assert seen["items"] and len(seen["items"]) == 2
+
+
+def test_spelling_keeps_dictionary_fix_when_the_verifier_fails() -> None:
+    from aab_ingest import correct_spellings
+
+    def verifier(_items):
+        raise RuntimeError("provider down")
+
+    result = correct_spellings("The conld not stop.", dictionary=_Dictionary(),
+                               verifier=verifier)
+    assert result.text == "The could not stop."
+
+
+def test_spelling_without_a_dictionary_is_a_no_op() -> None:
+    import aab_ingest.hygiene as hygiene
+
+    original = hygiene._default_dictionary
+    hygiene._default_dictionary = lambda: None
+    try:
+        text = "The conld not stop."
+        assert hygiene.correct_spellings(text).text == text
+    finally:
+        hygiene._default_dictionary = original

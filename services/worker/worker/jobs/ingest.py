@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from dataclasses import dataclass, field
@@ -14,8 +15,9 @@ import aab_jobs
 from aab_core import AabError, Paused, ensure_media_bytes, sha256_hex
 from aab_core.minhash import minhash_signature
 from aab_ingest import (COVER_EXT, Chapter, DiffLog, ParsedBook, clean_chapter_text,
-                        clean_ocr_texts, detect_document_language,
-                        detect_segment_language, language_code, parse)
+                        clean_ocr_texts, correct_spellings,
+                        detect_document_language, detect_segment_language,
+                        language_code, parse)
 from aab_llm import registry as llm_registry
 from aab_llm import websearch
 from aab_llm.client import ChatClient
@@ -377,13 +379,43 @@ def _store_cast(conn, work_id: str, items: list[dict], provider, settings) -> _S
 
 # ---------------------------------------------------------------- text-layer path
 
+def _spell_verifier(client, settings):
+    """Let the LLM review dictionary spelling proposals: a short list, never the chapter.
+
+    Returns ``None`` when no client is routed or the operator turned it off. Any
+    failure inside the call is caught by ``correct_spellings``, which then keeps the
+    dictionary's proposals.
+    """
+    if client is None or not settings.spellcheck_llm:
+        return None
+
+    def verify(items):
+        listing = "\n".join(
+            json.dumps({"word": token, "proposed": proposal, "context": context},
+                       ensure_ascii=False)
+            for token, proposal, context in items)
+        messages = [
+            {"role": "system", "content": (
+                "You review OCR spelling corrections for a book. Each item has a word, "
+                "a proposed correction and a context snippet. Reply with one JSON object "
+                "mapping each word to the correct replacement, or to null when the word "
+                "is already right. Fix only that word: never rewrite the context.")},
+            {"role": "user", "content": listing},
+        ]
+        reply = client.chat_json(messages, retries=0, timeout=15)
+        return reply if isinstance(reply, dict) else {}
+    return verify
+
+
 def _ingest_parsed(engine: sa.Engine, settings, work: dict, revision_id: str,
                    parsed: ParsedBook, clients: _Clients, provider) -> None:
     diff_log = DiffLog(settings.home / "logs" / "text-cleanup", revision_id,
                        keep_days=settings.text_cleanup_log_days)
+    verifier = _spell_verifier(clients.chapters, settings)
     cleaned_chapters = []
     for chapter in parsed.chapters:
         result = clean_chapter_text(chapter.text)
+        result = correct_spellings(result.text, verifier=verifier)
         diff_log.record(chapter.title, result.notes)
         cleaned_chapters.append(
             Chapter(title=chapter.title, text=result.text, confidence=chapter.confidence,
@@ -468,6 +500,7 @@ def _ingest_streamed(engine: sa.Engine, job: dict, settings, work: dict,
              revision_id, len(titles), structure.start_page, structure.total_pages)
     diff_log = DiffLog(settings.home / "logs" / "text-cleanup", revision_id,
                        keep_days=settings.text_cleanup_log_days)
+    verifier = _spell_verifier(clients.chapters, settings)
 
     front_clean = clean_chapter_text(structure.front_text)
     diff_log.record("front matter", front_clean.notes)
@@ -502,6 +535,7 @@ def _ingest_streamed(engine: sa.Engine, job: dict, settings, work: dict,
                 continue
             text = chapter.text
             cleaned = clean_chapter_text(text)
+            cleaned = correct_spellings(cleaned.text, verifier=verifier)
             diff_log.record(chapter.title, cleaned.notes)
             text = cleaned.text
             if not text.strip():

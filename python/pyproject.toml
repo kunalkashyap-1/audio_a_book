@@ -12,6 +12,8 @@ dependencies = [
   "pyjwt>=2.8",
   # Encryption at rest for operator-supplied LLM provider keys.
   "cryptography>=42",
+  # Conservative OCR spelling correction during ingest.
+  "pyspellchecker>=0.8",
 ]
 
 [project.optional-dependencies]

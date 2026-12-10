@@ -22,7 +22,8 @@ from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 from xml.etree import ElementTree as ET
 
-from .hygiene import CleanedText, DiffLog, HygieneNote, clean_chapter_text
+from .hygiene import (CleanedText, DiffLog, HygieneNote, clean_chapter_text,
+                     correct_spellings)
 
 from aab_core import InvalidInput, normalise_speech_text, normalise_text
 
