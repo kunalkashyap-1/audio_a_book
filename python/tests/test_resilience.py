@@ -221,3 +221,33 @@ def test_heartbeat_requeues_a_crashed_workers_job(engine, settings, sample_path,
     with engine.connect() as conn:  # the live job was renewed, not requeued
         assert conn.execute(sa.select(db.jobs.c.state)
                             .where(db.jobs.c.id == claimed["id"])).scalar_one() == "running"
+
+
+def test_stop_between_batches_requeues_instead_of_failing(engine, settings, sample_path,
+                                                         monkeypatch) -> None:
+    """A shutdown request leaves the TTS job queued, not failed, and it can resume."""
+    import aab_jobs
+    from services.worker.worker.jobs import tts
+
+    chapter = _chapter(engine, settings, sample_path)
+    render_chapter(engine, settings, chapter)
+
+    calls = {"n": 0}
+
+    def fake_batch(*_args, **_kwargs):
+        calls["n"] += 1
+        aab_jobs.request_stop()   # the operator asked the worker to stop
+
+    monkeypatch.setattr(tts, "_render_batch", fake_batch)
+    try:
+        assert run_once(engine, "w_stop", HANDLERS, settings) is True
+    finally:
+        aab_jobs._STOP.clear()
+        monkeypatch.undo()   # the real renderer resumes the job below
+    assert calls["n"] == 1
+    job = _tts_job(engine)
+    assert job["state"] == "queued"
+    assert job["attempts"] == 0          # the interruption is not a failed attempt
+
+    drain(engine, settings.worker_id, HANDLERS, settings)
+    assert _tts_job(engine)["state"] == "succeeded"

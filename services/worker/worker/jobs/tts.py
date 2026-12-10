@@ -10,6 +10,7 @@ from pathlib import Path
 import sqlalchemy as sa
 
 import aab_db as db
+import aab_jobs
 from aab_audio import SAMPLE_RATE, build_master, duration_ms, silence, write_wav
 from aab_ingest import (clean_ocr_texts, detect_document_language,
                         detect_segment_language)
@@ -612,6 +613,9 @@ def handle(engine: sa.Engine, job: dict, settings) -> None:
     done = len(existing)
     for batch in _batches(to_render):
         killswitch.ensure_allowed(engine)
+        # A stop request between batches requeues the job instead of letting
+        # systemd kill the process mid-synthesis after its stop timeout.
+        aab_jobs.check_cancelled()
         _render_batch(engine, job, settings, provider, render_set, chapter, work, batch)
         done += len(batch)
         with engine.begin() as conn:

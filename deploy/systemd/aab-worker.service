@@ -28,8 +28,10 @@ CPUWeight=50
 # around 2.2 GB total system use; MemoryHigh starts reclaim before the hard cap.
 MemoryHigh=2200M
 MemoryMax=2560M
-# Ingest checkpoints between chapters; give a stop request time to requeue the job.
-TimeoutStopSec=90
+# Ingest checkpoints between chapters and TTS checks between batches; one TTS
+# batch (BATCH_LINES lines on a slow CPU) is the worst-case window, so the stop
+# timeout must cover it or the job is killed instead of requeued.
+TimeoutStopSec=300
 KillSignal=SIGTERM
 
 [Install]
