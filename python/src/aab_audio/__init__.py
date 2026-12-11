@@ -11,9 +11,23 @@ import subprocess
 import tempfile
 import wave
 from array import array
+from dataclasses import dataclass
 from pathlib import Path
 
 SAMPLE_RATE = 24000
+
+
+@dataclass(frozen=True)
+class MasterReport:
+    """What the mastering step saw and changed.
+
+    ``input_rates`` counts the segment inputs (not generated gaps) by their original
+    sample rate. ``normalized`` is how many were transcoded to the master rate.
+    """
+
+    input_rates: dict[int, int]
+    normalized: int = 0
+    mixed: bool = False
 
 
 def write_wav(path: Path, pcm: bytes, sample_rate: int = SAMPLE_RATE) -> None:
@@ -63,21 +77,68 @@ def peak_normalise(pcm: bytes, target: float = 0.72) -> bytes:
     return samples.tobytes()
 
 
+def _wav_format(path: Path) -> tuple[int, int, int] | None:
+    """(rate, channels, sample width) from a WAV header, or None for anything else."""
+    try:
+        with wave.open(str(path), "rb") as handle:
+            return (handle.getframerate(), handle.getnchannels(),
+                    handle.getsampwidth())
+    except (wave.Error, EOFError, OSError):
+        return None
+
+
+def _normalise_input(path: Path, out: Path) -> Path:
+    _run(["ffmpeg", "-y", "-i", str(path), "-vn",
+          "-ar", str(SAMPLE_RATE), "-ac", "1", "-c:a", "pcm_s16le", str(out)])
+    return out
+
+
 def build_master(segment_paths: list[Path], gaps_ms: list[int], out_base: Path) -> Path:
     """Concatenate segments with their gaps and produce an AAC chapter master.
 
     Returns the playable file (``.m4a`` when ffmpeg is available, ``.wav`` otherwise).
     """
+    return build_master_with_report(segment_paths, gaps_ms, out_base)[0]
+
+
+def build_master_with_report(segment_paths: list[Path], gaps_ms: list[int],
+                             out_base: Path) -> tuple[Path, MasterReport]:
+    """Build the master and report the input formats it had to reconcile.
+
+    ffmpeg's concat demuxer adopts the first file's format for every later file. A 24 kHz
+    silent heading followed by 44.1 kHz speech therefore plays the speech 1.8375x slower
+    and lower. Converting each segment input to the master rate before the demuxer removes
+    that whole class of failure, including future 48 kHz sources.
+    """
+    if len(segment_paths) != len(gaps_ms):
+        raise ValueError("segment and gap counts differ")
     if not segment_paths:
         raise ValueError("no segments to master")
     out_base.parent.mkdir(parents=True, exist_ok=True)
 
+    input_rates: dict[int, int] = {}
+    for path in segment_paths:
+        fmt = _wav_format(path)
+        rate = fmt[0] if fmt else 0
+        input_rates[rate] = input_rates.get(rate, 0) + 1
+    mixed = len({rate for rate in input_rates if rate > 0}) > 1
+
     if shutil.which("ffmpeg"):
         with tempfile.TemporaryDirectory(dir=out_base.parent) as tmp:
             tmpdir = Path(tmp)
+            converted: list[Path] = []
+            normalized = 0
+            for index, path in enumerate(segment_paths):
+                if _wav_format(path) == (SAMPLE_RATE, 1, 2):
+                    converted.append(path)
+                else:
+                    converted.append(_normalise_input(
+                        path, tmpdir / f"seg_{index:05d}.wav"))
+                    normalized += 1
+
             silence_cache: dict[int, Path] = {}
             lines: list[str] = []
-            for path, gap in zip(segment_paths, gaps_ms):
+            for path, gap in zip(converted, gaps_ms, strict=True):
                 lines.append(f"file '{path.resolve()}'")
                 if gap > 0:
                     if gap not in silence_cache:
@@ -102,10 +163,10 @@ def build_master(segment_paths: list[Path], gaps_ms: list[int], out_base: Path) 
             _run(["ffmpeg", "-y", "-i", str(norm), "-c:a", "aac", "-b:a", "64k",
                   "-ar", str(SAMPLE_RATE), "-ac", "1", "-movflags", "+faststart",
                   str(master)])
-            return master
+            return master, MasterReport(input_rates, normalized, mixed)
 
     frames: list[bytes] = []
-    for path, gap in zip(segment_paths, gaps_ms):
+    for path, gap in zip(segment_paths, gaps_ms, strict=True):
         pcm, rate = read_wav(path)
         if rate != SAMPLE_RATE:
             raise ValueError(f"unexpected sample rate {rate} in {path}")
@@ -114,7 +175,7 @@ def build_master(segment_paths: list[Path], gaps_ms: list[int], out_base: Path) 
             frames.append(silence(gap))
     master = out_base.with_suffix(".wav")
     write_wav(master, peak_normalise(b"".join(frames)))
-    return master
+    return master, MasterReport(input_rates, 0, mixed)
 
 
 def _run(args: list[str]) -> None:

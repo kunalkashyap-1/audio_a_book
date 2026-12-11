@@ -11,7 +11,8 @@ import sqlalchemy as sa
 
 import aab_db as db
 import aab_jobs
-from aab_audio import SAMPLE_RATE, build_master, duration_ms, silence, write_wav
+from aab_audio import (SAMPLE_RATE, build_master_with_report, duration_ms, silence,
+                       write_wav)
 from aab_ingest import (clean_ocr_texts, detect_document_language,
                         detect_segment_language)
 from aab_llm import attribution
@@ -767,7 +768,8 @@ def _finalise(engine, settings, render_set, chapter, work, plan) -> None:
         # A generation-specific master means the old URL keeps serving the old audio
         # until this render publishes a new manifest, and no client cache can confuse
         # the replacement with the file it replaced.
-        master = build_master(paths, gaps, chapter_dir / f"master-g{generation}")
+        master, master_report = build_master_with_report(
+            paths, gaps, chapter_dir / f"master-g{generation}")
         total_ms = duration_ms(master)
         master_rel = str(master.relative_to(settings.media_dir))
 
