@@ -36,6 +36,36 @@ def _part(duration_s: float = 0.5, peak: float = 0.5) -> AudioPart:
                      duration_ms=int(duration_s * 1000))
 
 
+# TTS text boundary ------------------------------------------------------
+
+def test_speakable_strips_spaced_page_markers() -> None:
+    from aab_tts import speakable
+
+    assert speakable("[3]") == ""
+    assert speakable("[ 4 ]") == ""
+    assert speakable("  [ 12 ]  ") == ""
+    assert speakable("Chapter [ 4 ]") == "Chapter"
+
+
+def test_speakable_normalises_unsupported_codepoints() -> None:
+    from aab_tts import speakable
+
+    # Escaped inputs keep the public test file free of a copy-paste trigger.
+    assert speakable("a \u201e b") == 'a " b'
+    assert speakable("a \u201a b") == "a ' b"
+    assert speakable("\u090b\u0937\u093f") == "\u0930\u093f\u0937\u093f"
+    assert speakable("Hello world.") == "Hello world."
+
+
+def test_has_speech_uses_the_tts_form() -> None:
+    from services.worker.worker.jobs.tts import _has_speech
+
+    assert not _has_speech("[3]")
+    assert not _has_speech("[ 4 ]")
+    assert not _has_speech("\u2014 \u2019")
+    assert _has_speech("Hello.")
+
+
 # QC ---------------------------------------------------------------------
 
 def test_qc_passes_clean_tone() -> None:

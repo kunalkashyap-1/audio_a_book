@@ -128,6 +128,18 @@ _ABBREV = {
     "etc.": "et cetera", "no.": "number", "col.": "colonel", "capt.": "captain",
 }
 
+# OCR furniture such as "[3]" and "[ 4 ]" is a page marker, not speech.
+_BRACKET_NOISE = re.compile(r"\[\s*\d+\s*\]")
+
+# The model's unicode index rejects a few typographic and Indic codepoints. Map them to
+# the closest pronounceable form at the TTS boundary; the stored/display text is left
+# untouched, and the phon hash invalidates only the affected cached renders.
+_TTS_CHAR_MAP = str.maketrans({
+    "\u201e": '"',   # double low-9 quotation mark
+    "\u201a": "'",   # single low-9 quotation mark
+    "\u090b": "\u0930\u093f",  # Devanagari vocalic R -> "ri"
+})
+
 
 def speakable(text: str) -> str:
     """The form sent to the model. Hashing this (not the raw text) is what makes
@@ -141,7 +153,8 @@ def speakable(text: str) -> str:
     for short in _ABBREV:
         out = re.sub(rf"\b{re.escape(short)}", _long, out, flags=re.IGNORECASE)
     out = out.replace("—", ", ").replace("–", ", ")
-    out = re.sub(r"\[\d+\]", "", out)
+    out = _BRACKET_NOISE.sub("", out)
+    out = out.translate(_TTS_CHAR_MAP)
     return re.sub(r"\s+", " ", out).strip()
 
 _SENTENCE = re.compile(r"(?<=[.!?])[\"”’)]?\s+")

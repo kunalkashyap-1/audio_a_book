@@ -443,8 +443,13 @@ def _attribute_chapter(engine: sa.Engine, settings, chapter: dict, work: dict) -
 
 
 def _has_speech(text: str) -> bool:
-    """Letters or digits; a segment that is only OCR punctuation has nothing to say."""
-    return any(char.isalnum() for char in text)
+    """Whether the TTS form has anything to say.
+
+    Check the form actually sent to the provider, not the raw markdown: a heading that is
+    only a page marker becomes empty after ``speakable()`` and must stay silent instead of
+    poisoning a whole batch with an empty line. Punctuation alone is still silence.
+    """
+    return any(char.isalnum() for char in speakable(text))
 
 
 def _heal_chapter_text(engine: sa.Engine, chapter: dict, segments: list[dict],
