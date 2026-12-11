@@ -367,10 +367,13 @@ export const api = {
   progress: (chapterId: string) =>
     call<ProgressState | null>(`/api/v1/library/progress/${encodeURIComponent(chapterId)}`),
 
-  saveProgress: (chapterId: string, update: ProgressUpdate) =>
+  saveProgress: (chapterId: string, update: ProgressUpdate,
+                 options?: { keepalive?: boolean }) =>
     call<ProgressState>(`/api/v1/library/progress/${encodeURIComponent(chapterId)}`, {
       method: "PUT",
       ...jsonBody(update),
+      // A pagehide flush must outlive the document.
+      keepalive: options?.keepalive,
     }),
 
   bookProgress: (workId: string) =>

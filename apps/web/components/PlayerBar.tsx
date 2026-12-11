@@ -24,6 +24,8 @@ type Props = {
   audioRef: React.RefObject<HTMLAudioElement | null>;
   onTimeUpdate: () => void;
   onEnded: () => void;
+  onSeeked?: () => void;
+  onPause?: () => void;
   onNext?: () => void;
   onPrev?: () => void;
   rate: number;
@@ -54,6 +56,8 @@ export function PlayerBar({
   audioRef,
   onTimeUpdate,
   onEnded,
+  onSeeked,
+  onPause,
   onNext,
   onPrev,
   rate,
@@ -163,6 +167,8 @@ export function PlayerBar({
         aria-label="Chapter audio"
         onTimeUpdate={onTimeUpdate}
         onEnded={onEnded}
+        onSeeked={onSeeked}
+        onPause={onPause}
       />
 
       <footer className="safe-bottom fixed inset-x-0 bottom-0 z-40 border-t border-ink-800 bg-ink-900/95 px-3 pb-2 pt-2 backdrop-blur sm:flex sm:h-20 sm:items-center sm:gap-4 sm:px-4 sm:pb-0 sm:pt-0">

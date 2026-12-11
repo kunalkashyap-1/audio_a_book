@@ -141,7 +141,11 @@ export function BookDetail({
     ? chapters.find((chapter) => chapter.id === progress.last?.chapter_id)
     : undefined;
   const resumeId = resumeChapter?.id ?? firstPlayable;
-  const resumable = (progress?.last?.position_ms ?? 0) > 2000;
+  const lastPosition = progress?.last?.position_ms ?? 0;
+  const lastDuration = progress?.last?.duration_ms ?? null;
+  // A position at the end is a finished chapter, not a resume point.
+  const resumable =
+    lastPosition > 2000 && (!lastDuration || lastPosition < lastDuration - 2000);
   const resumeLabel = resumeChapter
     ? resumeChapter.title || `Chapter ${resumeChapter.ordinal + 1}`
     : "";

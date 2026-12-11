@@ -290,13 +290,24 @@ export function PlayerApp() {
       if (!savedMs && typeof window !== "undefined") {
         savedMs = Number(localStorage.getItem(`pos:${chapterId}`) || 0);
       }
+      // The saved position may belong to an older, longer master: a re-render can
+      // shorten the chapter. Seeking past the end clamps to the end and fires
+      // `ended`, which would immediately advance to the next chapter. A position at
+      // (or near) the new end means the chapter is finished: restart it instead.
+      const totalMs = finished.duration_ms ?? 0;
+      if (totalMs > 0) {
+        savedMs = savedMs >= totalMs - 2000 ? 0 : Math.min(savedMs, totalMs - 2000);
+      }
 
       if (savedMs > 2000) {
         audio.addEventListener(
           "loadedmetadata",
           () => {
             try {
-              audio.currentTime = savedMs / 1000;
+              // The decoded media duration is the final authority; the manifest is
+              // exact but a container may round slightly differently.
+              const cap = Math.max(0, (audio.duration || totalMs / 1000) - 2);
+              audio.currentTime = Math.min(savedMs / 1000, cap);
             } catch {
               /* metadata may not be seekable yet */
             }
@@ -617,7 +628,9 @@ export function PlayerApp() {
     } catch {
       // Storage may be unavailable in private mode.
     }
-    if (getAccessToken() && positionMs - lastSavedRef.current > 5000) {
+    // Either direction: a backward seek must replace the stored position, not only
+    // advance past the previous high-water mark.
+    if (getAccessToken() && Math.abs(positionMs - lastSavedRef.current) > 5000) {
       lastSavedRef.current = positionMs;
       void api
         .saveProgress(playingId, {
@@ -628,6 +641,51 @@ export function PlayerApp() {
     }
     if (shouldPrefetch(audio)) void prefetchNext(playingId);
   }, [playingId, shouldPrefetch, prefetchNext]);
+
+  // Persist the position now (local always, server when signed in). Used by pause,
+  // the debounced seek handler and the pagehide flush.
+  const savePosition = useCallback((options?: { keepalive?: boolean }) => {
+    const audio = audioRef.current;
+    if (!audio || !playingId || !audio.duration) return;
+    const positionMs = Math.round(audio.currentTime * 1000);
+    try {
+      localStorage.setItem(`pos:${playingId}`, String(positionMs));
+    } catch {
+      // Storage may be unavailable in private mode.
+    }
+    if (!getAccessToken()) return;
+    lastSavedRef.current = positionMs;
+    void api
+      .saveProgress(
+        playingId,
+        { position_ms: positionMs, duration_ms: Math.round(audio.duration * 1000) },
+        options,
+      )
+      .catch(() => {});
+  }, [playingId]);
+
+  const seekSaveRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const onSeeked = useCallback(() => {
+    // A slider drag emits many seeks; save once it settles.
+    if (seekSaveRef.current) clearTimeout(seekSaveRef.current);
+    seekSaveRef.current = setTimeout(() => savePosition(), 500);
+  }, [savePosition]);
+
+  const onEnded = useCallback(() => {
+    // Record completion before advancing so the row matches the current master
+    // instead of keeping a stale near-end position from an older, longer one.
+    savePosition();
+    nextChapter();
+  }, [savePosition, nextChapter]);
+
+  useEffect(() => {
+    const flush = () => savePosition({ keepalive: true });
+    window.addEventListener("pagehide", flush);
+    return () => {
+      window.removeEventListener("pagehide", flush);
+      if (seekSaveRef.current) clearTimeout(seekSaveRef.current);
+    };
+  }, [savePosition]);
 
   const generateAll = useCallback(async () => {
     if (!book) return;
@@ -944,7 +1002,9 @@ export function PlayerApp() {
         progressPct={progressPct}
         audioRef={audioRef}
         onTimeUpdate={onTimeUpdate}
-        onEnded={nextChapter}
+        onEnded={onEnded}
+        onSeeked={onSeeked}
+        onPause={() => savePosition()}
         onNext={nextChapter}
         onPrev={prevChapter}
         rate={rate}
