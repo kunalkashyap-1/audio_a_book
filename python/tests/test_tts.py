@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import array
+import json
 import math
 import shutil
 from pathlib import Path
@@ -66,6 +67,48 @@ def test_has_speech_uses_the_tts_form() -> None:
     assert not _has_speech("[ 4 ]")
     assert not _has_speech("\u2014 \u2019")
     assert _has_speech("Hello.")
+
+
+def test_new_master_refits_saved_listening_positions(engine, settings, tmp_path) -> None:
+    """A shorter re-render must not leave a saved position past the new end."""
+    from aab_jobs import drain
+    from services.worker.worker.main import HANDLERS
+    from test_pipeline import render_chapter
+
+    chapter = _prepare_chapter(
+        engine, settings, tmp_path, "Chapter One\n\nHello world.\n\nAnother line.\n")
+    render_set_id = render_chapter(engine, settings, chapter)
+    drain(engine, settings.worker_id, HANDLERS, settings)
+
+    with engine.connect() as conn:
+        render_set = db.get_render_set(conn, render_set_id)
+        manifest = json.loads(
+            (settings.media_dir / render_set["manifest_path"]).read_text())
+        work_id = db.work_for_chapter(conn, chapter["id"])["id"]
+        total = int(manifest["duration_ms"])
+    assert total > 0
+
+    with engine.begin() as conn:
+        beyond = db.create_user(conn, email="beyond@example.com", password_hash="x")
+        inside = db.create_user(conn, email="inside@example.com", password_hash="x")
+        db.upsert_progress(conn, user_id=beyond["id"], work_id=work_id,
+                           chapter_id=chapter["id"], position_ms=total + 60_000,
+                           duration_ms=total)
+        db.upsert_progress(conn, user_id=inside["id"], work_id=work_id,
+                           chapter_id=chapter["id"], position_ms=total // 2,
+                           duration_ms=total)
+
+    # A second render republishes the master and reconciles saved positions.
+    render_chapter(engine, settings, chapter, key_suffix="-again")
+    drain(engine, settings.worker_id, HANDLERS, settings)
+
+    with engine.connect() as conn:
+        reset = db.get_progress(conn, user_id=beyond["id"], chapter_id=chapter["id"])
+        kept = db.get_progress(conn, user_id=inside["id"], chapter_id=chapter["id"])
+    assert reset["position_ms"] == 0
+    assert reset["duration_ms"] == total
+    assert kept["position_ms"] == total // 2
+    assert kept["duration_ms"] == total
 
 
 # QC ---------------------------------------------------------------------

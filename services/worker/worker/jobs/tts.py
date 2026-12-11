@@ -892,6 +892,10 @@ def _finalise(engine, settings, render_set, chapter, work, plan, *,
             progress=len(available), total=len(plan),
             voice_hash=voice_digest,
         )
+        # A new master can be shorter than the one a listener saved against; re-fit
+        # their position now so no client resumes past the end and skips the chapter.
+        db.reconcile_progress_duration(conn, chapter_id=chapter["id"],
+                                       duration_ms=total_ms)
         summary = {key: value for key, value in stats.items()
                    if key != "sample_rates"}
         summary["sample_rates"] = sorted(stats["sample_rates"])

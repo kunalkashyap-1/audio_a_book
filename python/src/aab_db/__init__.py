@@ -2519,6 +2519,30 @@ def get_progress(conn, *, user_id: str, chapter_id: str) -> dict | None:
     return dict(row) if row else None
 
 
+def reconcile_progress_duration(conn, *, chapter_id: str, duration_ms: int) -> int:
+    """Re-fit saved positions to the chapter's current master duration.
+
+    A re-render can shorten a chapter. A position from the older, longer master is
+    then past the end: resuming it clamps to the end and the player treats it as
+    finished, skipping to the next chapter. Reset those rows to the start and record
+    the true duration for every row of the chapter. Returns rows touched.
+    """
+    if duration_ms <= 0:
+        return 0
+    result = conn.execute(
+        update(playback_progress)
+        .where(playback_progress.c.chapter_id == chapter_id)
+        .values(
+            duration_ms=duration_ms,
+            position_ms=sa.case(
+                (playback_progress.c.position_ms > duration_ms, 0),
+                else_=playback_progress.c.position_ms,
+            ),
+        )
+    )
+    return int(result.rowcount or 0)
+
+
 def list_work_progress(conn, *, user_id: str, work_id: str) -> list[dict]:
     """Progress rows for a book, most recently played first."""
     rows = conn.execute(
