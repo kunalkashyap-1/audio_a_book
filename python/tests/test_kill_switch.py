@@ -114,6 +114,33 @@ def test_hard_stop_also_blocks_provider_calls(engine, settings) -> None:
     killswitch.reset()
 
 
+def test_guarded_provider_checks_kill_switch_on_meta_path(engine) -> None:
+    """The provenance-reporting path is a synthesis call and must stay guarded."""
+    from aab_providers import TTSLine, Voice
+    from aab_providers.fake import FakeProvider
+    from aab_providers.router import ProviderRouter
+    from services.worker.worker.jobs.common import _GuardedProvider
+
+    guarded = _GuardedProvider(ProviderRouter([FakeProvider()]), engine)
+    lines = [TTSLine(line_id="l1", text="Hello.")]
+    voice = Voice(preset_id="base_warm")
+    assert guarded.synthesize_with_meta(lines, voice).parts
+    # A provider without the optional method still reports absence, not AttributeError.
+    assert getattr(_GuardedProvider(FakeProvider(), engine),
+                   "synthesize_with_meta", None) is None
+
+    with engine.begin() as conn:
+        db.set_kill_switch(conn, "cache_only")
+    killswitch.reset()
+    try:
+        with pytest.raises(Paused):
+            guarded.synthesize_with_meta(lines, voice)
+    finally:
+        with engine.begin() as conn:
+            db.set_kill_switch(conn, "normal")
+        killswitch.reset()
+
+
 def test_llm_client_guard_blocks_chat(engine) -> None:
     fake = _CountingProvider()
     client = ChatClient(fake, guard=killswitch.guard(engine))

@@ -25,7 +25,15 @@ class _GuardedProvider:
         self._engine = engine
 
     def __getattr__(self, name):
-        return getattr(self._provider, name)
+        value = getattr(self._provider, name)
+        if name == "synthesize_with_meta":
+            # The router path reports provenance; it must keep the same kill-switch
+            # guarantee as the plain synthesize path (this wrapper is the only guard).
+            def guarded(*args, **kwargs):
+                killswitch.ensure_allowed(self._engine)
+                return value(*args, **kwargs)
+            return guarded
+        return value
 
     def synthesize(self, lines, voice):
         killswitch.ensure_allowed(self._engine)
