@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import array
 import math
+import shutil
 from pathlib import Path
 
 import pytest
@@ -696,6 +697,8 @@ def test_worker_records_the_engine_that_actually_spoke(engine, settings, tmp_pat
     assert "kokoro-82m" in models
 
 
+@pytest.mark.skipif(shutil.which("ffmpeg") is None,
+                    reason="mixed-rate mastering needs ffmpeg")
 def test_worker_reports_mixed_master_rates(engine, settings, tmp_path,
                                            monkeypatch) -> None:
     from aab_jobs import drain
