@@ -17,7 +17,8 @@ from aab_providers import (AudioPart, ProviderError, ProviderUnavailable, TTSLin
                            supported_languages, unsupported_languages)
 from aab_providers.fake import FakeProvider
 from aab_providers.kokoro import KokoroProvider
-from aab_providers.router import ProviderRouter, build_provider_chain
+from aab_providers.router import (FakeFallbackBlocked, ProviderRouter,
+                                  build_provider_chain)
 from aab_tts.qc import qc_part, qc_roundtrip
 from aab_tts.voices import (persona_candidates, pick_voice, presets_for_language,
                             voice_for)
@@ -444,6 +445,98 @@ def test_provider_router_synthesize_and_health() -> None:
         Voice(preset_id="base_warm", revision=1))
     assert len(parts) == 1
     assert provider.health()[0]["model_id"] == "fake-formant"
+
+
+class _FailingReal(FakeProvider):
+    """A real engine that fails, forcing the router to consider the rest of the chain."""
+
+    is_fake = False
+    id = "supertonic3"
+    model_id = "supertonic-3"
+    model_version = "3"
+
+    def synthesize(self, lines, voice):
+        raise ProviderError("synthetic failure")
+
+
+class _WorkingReal(FakeProvider):
+    """A second real engine that succeeds, for fallback-provenance tests."""
+
+    is_fake = False
+    id = "kokoro"
+    model_id = "kokoro-82m"
+    model_version = "1"
+
+
+class _BoomProvider:
+    def __init__(self, *args, **kwargs):
+        raise ProviderUnavailable("model is not installed")
+
+
+def _line(text: str = "Hello world.") -> TTSLine:
+    return TTSLine(line_id="s1", text=text, seed=1)
+
+
+def _voice() -> Voice:
+    return Voice(preset_id="base_warm", revision=1)
+
+
+def test_fake_fallback_is_blocked_after_a_real_failure() -> None:
+    router = ProviderRouter([_FailingReal(), FakeProvider()])
+    with pytest.raises(FakeFallbackBlocked) as info:
+        router.synthesize([_line()], _voice())
+    assert info.value.detail["to"]["fake"] is True
+    assert info.value.detail["reason"]["code"] == "unknown"
+
+
+def test_fake_fallback_can_be_enabled_explicitly() -> None:
+    router = ProviderRouter([_FailingReal(), FakeProvider()],
+                            allow_fake_fallback=True)
+    outcome = router.synthesize_with_meta([_line()], _voice())
+    assert outcome.fake and outcome.fallback_used
+    assert outcome.model_id == "fake-formant"
+    assert outcome.attempts[0].error_code == "unknown"
+
+
+def test_real_fallback_records_the_actual_provider() -> None:
+    router = ProviderRouter([_FailingReal(), _WorkingReal()])
+    outcome = router.synthesize_with_meta([_line()], _voice())
+    assert not outcome.fake and outcome.fallback_used
+    assert outcome.model_id == "kokoro-82m"
+    assert len(outcome.attempts) == 1
+
+
+def test_blocked_fake_still_tries_a_later_real_engine() -> None:
+    router = ProviderRouter([_FailingReal(), FakeProvider(), _WorkingReal()])
+    outcome = router.synthesize_with_meta([_line()], _voice())
+    assert outcome.model_id == "kokoro-82m"
+    assert not outcome.fake
+
+
+def test_configured_real_provider_fails_closed(monkeypatch, settings) -> None:
+    monkeypatch.setenv("AAB_PROVIDER_CHAIN", "supertonic3")
+    monkeypatch.setattr("aab_providers.supertonic3.Supertonic3Provider",
+                        _BoomProvider)
+    with pytest.raises(ProviderUnavailable, match="fake fallback is disabled"):
+        build_provider_chain(settings)
+
+
+def test_auto_provider_still_degrades_to_fake(monkeypatch, settings) -> None:
+    monkeypatch.setenv("AAB_PROVIDER_CHAIN", "auto")
+    monkeypatch.setattr("aab_providers.supertonic3.Supertonic3Provider",
+                        _BoomProvider)
+    monkeypatch.setattr("aab_providers.kokoro.KokoroProvider", _BoomProvider)
+    chain = build_provider_chain(settings)
+    assert chain and chain[0].is_fake
+
+
+def test_fake_fallback_override_restores_degradation(monkeypatch, settings) -> None:
+    monkeypatch.setenv("AAB_PROVIDER_CHAIN", "supertonic3")
+    monkeypatch.setenv("AAB_ALLOW_FAKE_FALLBACK", "1")
+    monkeypatch.setattr("aab_providers.supertonic3.Supertonic3Provider",
+                        _BoomProvider)
+    chain = build_provider_chain(Settings.load())
+    assert chain and chain[0].is_fake
 
 
 class _EnglishOnlyProvider(FakeProvider):

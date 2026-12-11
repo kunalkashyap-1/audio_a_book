@@ -665,8 +665,23 @@ def _render_batch(engine, job, settings, provider, render_set, chapter, work, ba
     ]
     voice = Voice(preset_id=first["voice"]["preset_id"], revision=first["voice"]["rev"],
                   speed=first["speed"])
-    parts = provider.synthesize(lines, voice) if lines else []
+    outcome = None
+    if lines:
+        synthesize_with_meta = getattr(provider, "synthesize_with_meta", None)
+        if synthesize_with_meta is not None:
+            outcome = synthesize_with_meta(
+                lines, voice,
+                context={"job_id": job["id"], "render_set_id": render_set["id"]})
+            parts = outcome.parts
+        else:
+            parts = provider.synthesize(lines, voice)
+    else:
+        parts = []
     by_line = {part.line_id: part for part in parts}
+    # Provenance is the engine that actually spoke, not the chain's first entry. This
+    # keeps the cache truthful after a real fallback and makes fake audio identifiable.
+    actual_model_id = outcome.model_id if outcome else provider.model_id
+    actual_model_version = outcome.model_version if outcome else provider.model_version
     silent_pcm = silence(60)
     silent_part = AudioPart(line_id="", pcm=silent_pcm, sample_rate=SAMPLE_RATE,
                             duration_ms=60)
@@ -707,8 +722,8 @@ def _render_batch(engine, job, settings, provider, render_set, chapter, work, ba
                 asset_id=asset_id,
                 voice_profile_id=item["profile"]["id"],
                 voice_profile_rev=int(item["profile"]["revision"]),
-                model_id=provider.model_id,
-                model_version=provider.model_version,
+                model_id=actual_model_id,
+                model_version=actual_model_version,
                 render_set_id=render_set["id"],
                 duration_ms=part.duration_ms,
                 shareable=bool(work["shareable"]),

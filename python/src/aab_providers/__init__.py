@@ -16,6 +16,11 @@ class ProviderError(Exception):
     code = "unknown"
     retryable = False
 
+    def __init__(self, message: str = "", *, detail: dict | None = None) -> None:
+        super().__init__(message)
+        # Durable, redacted context for the job timeline (never raw source text).
+        self.detail = detail
+
 
 class ProviderUnavailable(ProviderError):
     code = "unavailable"
@@ -26,6 +31,13 @@ class UnsupportedLanguage(ProviderError):
     """No configured engine has a phonemizer/voice for the requested language."""
 
     code = "unsupported_language"
+    retryable = False
+
+
+class InvalidText(ProviderError):
+    """The provider's text index cannot read a line; retrying the same text is futile."""
+
+    code = "invalid_text"
     retryable = False
 
 
@@ -115,7 +127,7 @@ def build_provider(settings: Settings, selection=None) -> TTSProvider:
         raise ProviderError("no usable TTS provider")
     if len(chain) == 1:
         return chain[0]
-    return ProviderRouter(chain)
+    return ProviderRouter(chain, allow_fake_fallback=settings.allow_fake_fallback)
 
 
 def language_key(value: str | None) -> str:

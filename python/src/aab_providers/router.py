@@ -22,8 +22,54 @@ log = logging.getLogger("aab.tts")
 
 from aab_core import AabError, Settings
 
-from . import (ProviderError, ProviderUnavailable, TTSProvider, UnsupportedLanguage,
-               unsupported_languages)
+from . import (AudioPart, ProviderError, ProviderUnavailable, TTSProvider,
+               UnsupportedLanguage, unsupported_languages)
+
+
+@dataclass(frozen=True)
+class ProviderAttempt:
+    """One failed engine in a fallback walk. ``message`` is redacted for job events."""
+
+    provider_id: str
+    model_id: str
+    fake: bool
+    error_code: str
+    message: str
+
+
+@dataclass(frozen=True)
+class SynthesisOutcome:
+    """What the chain actually produced, including provenance for durable logging."""
+
+    parts: list[AudioPart]
+    provider_id: str
+    model_id: str
+    model_version: str
+    attempts: tuple[ProviderAttempt, ...] = ()
+    fallback_used: bool = False
+    fake: bool = False
+
+
+class FakeFallbackBlocked(ProviderUnavailable):
+    """A real engine failed and the only remaining engine is the deterministic fake."""
+
+    code = "fake_fallback_blocked"
+    retryable = False
+
+
+# Never put a provider exception's raw text (which can quote the offending character)
+# into a job event. System logs keep the full exception for diagnosis.
+_SAFE_MESSAGES = {
+    "invalid_text": "provider rejected the text as unreadable",
+    "unavailable": "provider unavailable",
+    "unsupported_language": "provider does not support the line language",
+    "fake_fallback_blocked": "fake fallback blocked",
+    "unknown": "provider failed",
+}
+
+
+def _safe_message(code: str) -> str:
+    return _SAFE_MESSAGES.get(code, "provider failed")
 
 
 @dataclass(frozen=True)
@@ -109,6 +155,21 @@ def build_provider_chain(settings: Settings, selection: TTSSelection | None = No
             providers.append(FakeProvider(settings))
         else:
             raise ProviderError(f"unknown provider id: {id_}")
+    # A configured real engine that cannot start must fail closed. The fake voice is a
+    # development aid, not a production narrator; silently publishing it is the defect
+    # this policy exists to prevent. `auto` keeps its documented offline degradation.
+    real_ids = [id_ for id_ in ids if id_ in engines]
+    explicit_real = bool(real_ids) and not (ids and ids[0] == "fake")
+    if explicit_real and not any(not getattr(p, "is_fake", False) for p in providers):
+        if not settings.allow_fake_fallback:
+            raise ProviderUnavailable(
+                "configured TTS provider "
+                + ", ".join(repr(id_) for id_ in real_ids)
+                + " is unavailable and fake fallback is disabled "
+                "(set AAB_ALLOW_FAKE_FALLBACK=1 to override)")
+        log.warning("provider.chain.degraded configured provider %s unavailable; "
+                    "using the fake voice because AAB_ALLOW_FAKE_FALLBACK is set",
+                    ", ".join(real_ids))
     # A missing/unavailable engine degrades to the rest of the chain, then `fake`.
     providers.append(FakeProvider(settings))
     # Dedupe by (id, model); kokoro/fake share id="local" but are distinct engines.
@@ -143,8 +204,10 @@ def _instantiate(cls, settings: Settings, label: str | None = None) -> TTSProvid
 class ProviderRouter:
     """The provider chain as one object: synthesize falls through on provider errors."""
 
-    def __init__(self, chain: list[TTSProvider]) -> None:
+    def __init__(self, chain: list[TTSProvider], *,
+                 allow_fake_fallback: bool = False) -> None:
         self._chain = chain
+        self._allow_fake_fallback = allow_fake_fallback
 
     def __len__(self) -> int:
         return len(self._chain)
@@ -166,23 +229,78 @@ class ProviderRouter:
         return self._chain[0] if self._chain else None
 
     def synthesize(self, lines, voice):
-        # A language no real engine speaks must not be delegated to the deterministic
-        # fake at the end of the chain: that publishes beeps (or the engine's wrong
-        # phonemizer) and looks like success. Real engines are still tried, so a chain
-        # with a language-specific engine keeps its fallback; only the fake is skipped.
+        return self.synthesize_with_meta(lines, voice).parts
+
+    def synthesize_with_meta(self, lines, voice, *, context: dict | None = None,
+                             ) -> SynthesisOutcome:
+        """Synthesize and report which engine actually spoke.
+
+        A language no real engine speaks must not be delegated to the deterministic fake
+        at the end of the chain: that publishes beeps (or the engine's wrong phonemizer)
+        and looks like success. Real engines are still tried, so a chain with a
+        language-specific engine keeps its fallback; only the fake is skipped.
+
+        The fake is also skipped after a real engine failed, unless the operator enabled
+        ``AAB_ALLOW_FAKE_FALLBACK``. A later real engine in the chain is still tried.
+        """
+        context = context or {}
         missing = unsupported_languages(self, {line.lang for line in lines})
-        last: Exception | None = None
+        attempts: list[ProviderAttempt] = []
+        last: ProviderError | None = None
+        last_real: ProviderAttempt | None = None
+        blocked_fake: TTSProvider | None = None
         for provider in self._chain:
-            if missing and getattr(provider, "is_fake", False):
+            fake = bool(getattr(provider, "is_fake", False))
+            if missing and fake:
+                continue
+            if fake and last_real is not None and not self._allow_fake_fallback:
+                blocked_fake = provider
+                log.error(
+                    "provider.fallback.blocked job=%s from=%s to=%s code=%s",
+                    context.get("job_id"), last_real.provider_id, provider.model_id,
+                    last_real.error_code)
                 continue
             try:
-                return provider.synthesize(lines, voice)
+                parts = provider.synthesize(lines, voice)
             except ProviderError as exc:
+                code = getattr(exc, "code", "unknown")
+                attempt = ProviderAttempt(
+                    provider_id=provider.id, model_id=provider.model_id,
+                    fake=fake, error_code=code, message=_safe_message(code))
+                attempts.append(attempt)
                 last = exc
+                log.warning("provider.error job=%s provider=%s model=%s code=%s: %s",
+                            context.get("job_id"), provider.id, provider.model_id,
+                            code, str(exc)[:300])
+                if not fake:
+                    last_real = attempt
+                continue
+            if attempts:
+                log.warning("provider.fallback job=%s from=%s to=%s fake=%s",
+                            context.get("job_id"), attempts[0].provider_id,
+                            provider.id, fake)
+            return SynthesisOutcome(
+                parts=parts, provider_id=provider.id, model_id=provider.model_id,
+                model_version=provider.model_version, attempts=tuple(attempts),
+                fallback_used=bool(attempts), fake=fake)
         if missing:
             raise UnsupportedLanguage(
                 "No configured speech engine can narrate "
                 + ", ".join(repr(code) for code in missing) + ".")
+        if blocked_fake is not None:
+            source = last_real or ProviderAttempt("", "", False, "unknown",
+                                                  _safe_message("unknown"))
+            detail = {
+                "from": {"id": source.provider_id, "model_id": source.model_id},
+                "to": {"id": blocked_fake.id, "model_id": blocked_fake.model_id,
+                       "fake": True},
+                "reason": {"code": source.error_code,
+                           "message": _safe_message(source.error_code)},
+            }
+            raise FakeFallbackBlocked(
+                "fake fallback blocked after " + source.provider_id + " failed; "
+                "set AAB_ALLOW_FAKE_FALLBACK=1 only for development",
+                detail=detail)
         raise last or ProviderError("no usable providers in the chain")
 
     def health(self) -> list[dict]:

@@ -241,6 +241,10 @@ class Settings:
     media_dir: Path
     models_dir: Path
     tts_provider: str = "auto"
+    # A real engine failing must not silently publish the deterministic fake voice.
+    # Explicit fake-only chains still work; this flag only governs fallback after a real
+    # provider was attempted.
+    allow_fake_fallback: bool = False      # AAB_ALLOW_FAKE_FALLBACK
     # ONNX execution device for local TTS: auto (prefer GPU when usable), gpu, cpu.
     tts_device: str = "auto"                # AAB_TTS_DEVICE
     # Diffusion steps for Supertonic 3: fewer is faster, more is higher quality.
@@ -346,6 +350,8 @@ class Settings:
             media_dir=media,
             models_dir=models,
             tts_provider=os.environ.get("AAB_TTS_PROVIDER", "auto"),
+            allow_fake_fallback=os.environ.get(
+                "AAB_ALLOW_FAKE_FALLBACK", "").lower() in {"1", "true", "yes", "on"},
             # AAB_TTS_DEVICE is the generic name; AAB_KOKORO_DEVICE remains an alias.
             tts_device=_choice_env("AAB_TTS_DEVICE",
                                    _choice_env("AAB_KOKORO_DEVICE", "auto",
