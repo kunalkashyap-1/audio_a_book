@@ -170,6 +170,33 @@ def test_admin_job_list_filters_and_detail(settings) -> None:
     assert {e["event"] for e in detail["events"]} >= {"queued"}
 
 
+def test_admin_job_event_counts_and_failure_detail(settings) -> None:
+    client = make_client(settings)
+    engine = client.app.state.engine
+    jid = make_job(engine, state="queued")
+    with engine.begin() as conn:
+        db.record_job_event(conn, jid, "provider_fallback",
+                            {"to": {"fake": True}})
+        db.record_job_event(conn, jid, "provider_fallback",
+                            {"to": {"fake": True}})
+        db.fail_job(conn, jid, code="invalid_text", message="unreadable text",
+                    retryable=False,
+                    detail={"segment_id": "seg_1", "ordinal": 4})
+
+    page = client.get("/api/v1/admin/jobs").json()
+    job = next(item for item in page["items"] if item["id"] == jid)
+    assert job["event_counts"]["provider_fallback"] == 2
+
+    detail = client.get(f"/api/v1/admin/jobs/{jid}").json()
+    assert detail["job"]["event_counts"]["provider_fallback"] == 2
+    failed = next(e for e in detail["events"] if e["event"] == "failed")
+    assert failed["detail"]["code"] == "invalid_text"
+    assert failed["detail"]["retryable"] is False
+    assert failed["detail"]["attempt"] == 0
+    assert failed["detail"]["max_attempts"] >= 1
+    assert failed["detail"]["segment_id"] == "seg_1"
+
+
 def test_admin_retry_resets_job_and_appends_audit(settings) -> None:
     client = make_client(settings)
     engine = client.app.state.engine

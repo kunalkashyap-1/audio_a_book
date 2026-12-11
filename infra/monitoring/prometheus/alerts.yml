@@ -60,6 +60,15 @@ groups:
           summary: "Queued jobs have not drained for 30 minutes; check the worker"
           runbook_url: "docs/runbooks/monitoring-alerts.md#aabqueuestuck"
 
+      - alert: AabTtsProviderFallback
+        expr: rate(aab_job_events_total{event="provider_fallback"}[15m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "A TTS batch used a fallback engine; review job events"
+          runbook_url: "docs/runbooks/monitoring-alerts.md#aabttsproviderfallback"
+
   - name: aab-worker
     rules:
       - alert: AabWorkerLoopErrors

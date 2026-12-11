@@ -441,6 +441,13 @@
             ],
             "title": "Error"
           },
+          "event_counts": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Event Counts",
+            "type": "object"
+          },
           "id": {
             "title": "Id",
             "type": "string"

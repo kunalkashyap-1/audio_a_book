@@ -29,7 +29,7 @@ def actor_of(caller: Caller) -> str:
     return f"user:{caller.user_id}" if caller.user_id else "operator"
 
 
-def _job(row: dict) -> dict:
+def _job(row: dict, event_counts: dict[str, int] | None = None) -> dict:
     return {
         "id": row["id"], "kind": row["kind"], "state": row["state"],
         "target_type": row["target_type"], "target_id": row["target_id"],
@@ -37,6 +37,9 @@ def _job(row: dict) -> dict:
         "max_attempts": row["max_attempts"], "progress": row["progress"],
         "total": row["total"], "error": row["error"],
         "lease_owner": row["lease_owner"],
+        # Counts for the list badge (provider fallbacks are otherwise only visible in
+        # the per-job timeline).
+        "event_counts": event_counts or {},
         # Who asked for the job and where the request came from (audit trail).
         "requested_by": row.get("requested_by"),
         "request_ip": row.get("request_ip"),
@@ -138,8 +141,9 @@ def list_jobs(engine: Engine, *, state: str | None, kind: str | None,
               limit: int, offset: int) -> dict:
     with engine.connect() as conn:
         page = db.list_jobs(conn, state=state, kind=kind, limit=limit, offset=offset)
+        counts = db.job_event_counts(conn, [row["id"] for row in page["items"]])
     return {
-        "items": [_job(row) for row in page["items"]],
+        "items": [_job(row, counts.get(row["id"])) for row in page["items"]],
         "total": page["total"], "limit": limit, "offset": offset,
     }
 
@@ -148,7 +152,8 @@ def job_detail(engine: Engine, job_id: str) -> dict:
     with engine.connect() as conn:
         job = db.get_job(conn, job_id)
         events = db.job_timeline(conn, job_id)
-    return {"job": _job(job), "events": events}
+        counts = db.job_event_counts(conn, [job_id])
+    return {"job": _job(job, counts.get(job_id)), "events": events}
 
 
 def retry_job(engine: Engine, job_id: str, caller: Caller,

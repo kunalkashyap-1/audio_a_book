@@ -268,6 +268,21 @@ class Supertonic3Provider(TTSProvider):
         self._styles[key] = style
         return style
 
+    def validate_text(self, text: str) -> list[str]:
+        """Characters the SDK's text index cannot read. Empty means valid.
+
+        The SDK checks the whole line before synthesis; using the same index here lets
+        the worker fail one job with the offending segment instead of letting an
+        unreadable line poison a sixteen-line batch.
+        """
+        try:
+            ok, unsupported = self._tts.model.text_processor.validate_text(text)
+        except Exception:
+            return []
+        if ok:
+            return []
+        return [str(item) for item in (unsupported or ["invalid"])]
+
     def synthesize(self, lines: list[TTSLine], voice: Voice) -> list[AudioPart]:
         import numpy as np
 

@@ -21,6 +21,8 @@ class AdminJob(BaseModel):
     total: int
     error: dict | None
     lease_owner: str | None
+    # Timeline counts (e.g. provider_fallback) for the list badge.
+    event_counts: dict[str, int] = Field(default_factory=dict)
     # Identifiable requester data: the account, its address and client.
     requested_by: str | None = None
     request_ip: str | None = None

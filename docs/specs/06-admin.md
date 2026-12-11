@@ -222,6 +222,23 @@ Dead-letter view: jobs with `state = dead`, grouped by error code, with a "retry
 group" action. This is the page used during the first incident, so it must be one click from
 the overview.
 
+### 8.1 Durable TTS events
+
+Every job transition is appended to `job_events`, and the job list exposes count by event
+(`AdminJob.event_counts`) so a fallback is visible without opening the timeline:
+
+| Event | Meaning |
+|---|---|
+| `tts.text_invalid` | the engine rejected one line before batching; the job fails as `invalid_text` instead of publishing bad audio |
+| `provider_fallback` | a batch was spoken by a later engine than the first choice; the detail names both engines and never stores source text |
+| `failed` | terminal or requeued failure, including retryability and safe exception detail |
+| `tts.render_summary` | successful render counts: segments, cached, synthesized, silent, fallbacks, fake segments, sample rates |
+| `audio.master` | the master had mixed input rates and how many inputs were normalised |
+
+The list shows an amber `fallback ×N` badge when `provider_fallback` is present. Fake
+fallback after a real engine failed is blocked by default; `AAB_ALLOW_FAKE_FALLBACK=1` is
+the development escape hatch.
+
 ## 9. Catalogue curation
 
 ### 9.1 Import
@@ -344,7 +361,7 @@ Rollback = publish the previous version. There is no "undo" that mutates history
 | Flag | Default | Purpose |
 |---|---|---|
 | `tts.enabled` | true | global synthesis on/off (same as `cache_only`) |
-| `tts.provider_fallback` | true | allow chain fallback within a job |
+| `tts.provider_fallback` | true | allow fallback to another *real* engine within a job; fake fallback is governed by `AAB_ALLOW_FAKE_FALLBACK` (default off) |
 | `voice.cloning` | **false** | user voice cloning (needs consent flow) |
 | `story.corrections_public` | false | whether corrections affect shared renders |
 | `curation.enabled` | true | scheduled pre-generation |

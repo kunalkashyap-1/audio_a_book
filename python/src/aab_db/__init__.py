@@ -1935,14 +1935,20 @@ def finish_job(conn, job_id: str) -> None:
         job_id=job_id, event="succeeded", created_at=utcnow()))
 
 
-def fail_job(conn, job_id: str, *, code: str, message: str, retryable: bool) -> str:
+def fail_job(conn, job_id: str, *, code: str, message: str, retryable: bool,
+             detail: dict | None = None) -> str:
     row = conn.execute(select(jobs).where(jobs.c.id == job_id)).mappings().one()
     state = "queued" if retryable and row["attempts"] < row["max_attempts"] else "failed"
+    event_detail = {
+        **(detail or {}),
+        "code": code, "message": message, "retryable": bool(retryable),
+        "attempt": int(row["attempts"]), "max_attempts": int(row["max_attempts"]),
+    }
     conn.execute(update(jobs).where(jobs.c.id == job_id).values(
         state=state, error={"code": code, "message": message},
         lease_owner=None, lease_expires_at=None, updated_at=utcnow()))
     conn.execute(insert(job_events).values(
-        job_id=job_id, event=state, detail={"code": code, "message": message},
+        job_id=job_id, event=state, detail=event_detail,
         created_at=utcnow()))
     return state
 
@@ -2609,6 +2615,29 @@ def job_timeline(conn, job_id: str) -> list[dict]:
         .order_by(job_events.c.created_at, job_events.c.id)
     ).mappings().all()
     return [dict(r) for r in rows]
+
+
+def record_job_event(conn, job_id: str, event: str,
+                     detail: dict | None = None) -> None:
+    """Append one durable timeline row. Callers keep ``detail`` small and redacted."""
+    conn.execute(insert(job_events).values(
+        job_id=job_id, event=event, detail=detail, created_at=utcnow()))
+
+
+def job_event_counts(conn, job_ids: Sequence[str]) -> dict[str, dict[str, int]]:
+    """Event counts for a page of jobs, in one grouped query (no N+1)."""
+    ids = list(dict.fromkeys(job_ids))
+    if not ids:
+        return {}
+    rows = conn.execute(
+        select(job_events.c.job_id, job_events.c.event, func.count())
+        .where(job_events.c.job_id.in_(ids))
+        .group_by(job_events.c.job_id, job_events.c.event)
+    ).all()
+    counts: dict[str, dict[str, int]] = {}
+    for job_id, event, count in rows:
+        counts.setdefault(job_id, {})[event] = int(count)
+    return counts
 
 
 def admin_retry_job(conn, job_id: str) -> dict:

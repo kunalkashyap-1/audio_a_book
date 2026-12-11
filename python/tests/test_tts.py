@@ -513,6 +513,20 @@ def test_blocked_fake_still_tries_a_later_real_engine() -> None:
     assert not outcome.fake
 
 
+class _PickyReal(_WorkingReal):
+    def validate_text(self, text: str) -> list[str]:
+        return ["marker"] if "?" in text else []
+
+
+def test_router_validates_with_the_first_engine_that_can() -> None:
+    # FakeProvider has no validator, so the check reaches the real engine.
+    router = ProviderRouter([FakeProvider(), _PickyReal()])
+    assert router.validate_text("Hello.") == []
+    assert router.validate_text("Bad ? line.") == ["marker"]
+    # A chain with no validator at all accepts the line.
+    assert ProviderRouter([FakeProvider()]).validate_text("Hello.") == []
+
+
 def test_configured_real_provider_fails_closed(monkeypatch, settings) -> None:
     monkeypatch.setenv("AAB_PROVIDER_CHAIN", "supertonic3")
     monkeypatch.setattr("aab_providers.supertonic3.Supertonic3Provider",
@@ -578,7 +592,149 @@ def test_fake_fallback_never_claims_language_support() -> None:
         Voice(preset_id="base_warm", revision=1))
 
 
-# Worker QC integration ---------------------------------------------------
+# Worker observability integration ---------------------------------------
+
+def _prepare_chapter(engine, settings, tmp_path, text: str) -> dict:
+    from aab_jobs import drain
+    from services.worker.worker.main import HANDLERS
+    from test_pipeline import seed_book
+
+    source = tmp_path / "tts-observability.txt"
+    source.write_text(text)
+    seeded = seed_book(engine, settings, source)
+    drain(engine, settings.worker_id, HANDLERS, settings)
+    with engine.connect() as conn:
+        return db.list_chapters(conn, seeded["work"]["id"])[0]
+
+
+def test_invalid_text_fails_job_without_cached_audio(engine, settings, tmp_path,
+                                                     monkeypatch) -> None:
+    from aab_jobs import drain
+    from services.worker.worker.jobs import tts as tts_job
+    from services.worker.worker.main import HANDLERS
+    from test_pipeline import render_chapter
+
+    class Picky(FakeProvider):
+        is_fake = False
+        id = "supertonic3"
+        model_id = "supertonic-3"
+        model_version = "3"
+
+        def validate_text(self, text: str) -> list[str]:
+            return ["marker"] if "?" in text else []
+
+    chapter = _prepare_chapter(
+        engine, settings, tmp_path, "Chapter One\n\nHello world.\n\nBad ? line.\n")
+    monkeypatch.setattr(tts_job, "get_provider",
+                        lambda *_args, **_kwargs: Picky())
+    render_chapter(engine, settings, chapter)
+    drain(engine, settings.worker_id, HANDLERS, settings)
+
+    with engine.connect() as conn:
+        job = conn.execute(
+            sa.select(db.jobs).where(db.jobs.c.kind == "tts.chapter")
+        ).mappings().one()
+        events = db.job_timeline(conn, job["id"])
+        renders = conn.execute(
+            sa.select(sa.func.count()).select_from(db.audio_renders)).scalar_one()
+    assert job["state"] == "failed"
+    assert job["error"]["code"] == "invalid_text"
+    assert any(event["event"] == "tts.text_invalid" for event in events)
+    failed = next(event for event in events if event["event"] == "failed")
+    assert failed["detail"]["code"] == "invalid_text"
+    assert "segment_id" in failed["detail"]
+    assert int(renders) == 0
+
+
+def test_worker_records_the_engine_that_actually_spoke(engine, settings, tmp_path,
+                                                       monkeypatch) -> None:
+    from aab_jobs import drain
+    from services.worker.worker.jobs import tts as tts_job
+    from services.worker.worker.main import HANDLERS
+    from test_pipeline import render_chapter
+
+    class Failing(FakeProvider):
+        is_fake = False
+        id = "supertonic3"
+        model_id = "supertonic-3"
+        model_version = "3"
+
+        def synthesize(self, lines, voice):
+            raise ProviderError("synthetic failure")
+
+    class Working(FakeProvider):
+        is_fake = False
+        id = "kokoro"
+        model_id = "kokoro-82m"
+        model_version = "1"
+
+    chapter = _prepare_chapter(
+        engine, settings, tmp_path, "Chapter One\n\nHello world.\n\nAnother line.\n")
+    router = ProviderRouter([Failing(), Working()])
+    monkeypatch.setattr(tts_job, "get_provider",
+                        lambda *_args, **_kwargs: router)
+    render_chapter(engine, settings, chapter)
+    drain(engine, settings.worker_id, HANDLERS, settings)
+
+    with engine.connect() as conn:
+        job = conn.execute(
+            sa.select(db.jobs).where(db.jobs.c.kind == "tts.chapter")
+        ).mappings().one()
+        events = db.job_timeline(conn, job["id"])
+        models = {row["model_id"] for row in conn.execute(
+            sa.select(db.audio_renders.c.model_id)).mappings()}
+    assert job["state"] == "succeeded", job["error"]
+    fallback = next(event for event in events
+                    if event["event"] == "provider_fallback")
+    assert fallback["detail"]["from"]["model_id"] == "supertonic-3"
+    assert fallback["detail"]["to"]["model_id"] == "kokoro-82m"
+    assert fallback["detail"]["to"]["fake"] is False
+    summary = next(event for event in events
+                   if event["event"] == "tts.render_summary")
+    assert summary["detail"]["fallbacks"] == 1
+    assert summary["detail"]["fake_segments"] == 0
+    assert "kokoro-82m" in models
+
+
+def test_worker_reports_mixed_master_rates(engine, settings, tmp_path,
+                                           monkeypatch) -> None:
+    from aab_jobs import drain
+    from services.worker.worker.jobs import tts as tts_job
+    from services.worker.worker.main import HANDLERS
+    from test_pipeline import render_chapter
+
+    class HighRate(FakeProvider):
+        """A real engine whose output rate differs from the silent heading."""
+
+        is_fake = False
+        id = "supertonic3"
+        model_id = "supertonic-3"
+        model_version = "3"
+        sample_rate = 44100
+
+    # A silent heading is written at 24 kHz; the real engine below emits 44.1 kHz.
+    chapter = _prepare_chapter(
+        engine, settings, tmp_path,
+        "# [ 1 ]\n\nHello world.\n\nAnother line.\n")
+    monkeypatch.setattr(tts_job, "get_provider",
+                        lambda *_args, **_kwargs: HighRate())
+    render_chapter(engine, settings, chapter)
+    drain(engine, settings.worker_id, HANDLERS, settings)
+
+    with engine.connect() as conn:
+        job = conn.execute(
+            sa.select(db.jobs).where(db.jobs.c.kind == "tts.chapter")
+        ).mappings().one()
+        events = db.job_timeline(conn, job["id"])
+    assert job["state"] == "succeeded", job["error"]
+    master = next(event for event in events if event["event"] == "audio.master")
+    assert master["detail"]["mixed"] is True
+    assert master["detail"]["rates"]["24000"] >= 1
+    assert master["detail"]["rates"]["44100"] >= 1
+    assert master["detail"]["normalized"] == master["detail"]["rates"]["44100"]
+
+
+
 
 def test_tts_preflight_stops_before_synthesis(engine, settings, tmp_path,
                                               monkeypatch) -> None:

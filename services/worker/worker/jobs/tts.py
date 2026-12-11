@@ -616,13 +616,27 @@ def handle(engine: sa.Engine, job: dict, settings) -> None:
     log.info("plan  %s: %d segments, %d unique, %d cached, %d to render",
              chapter["id"], len(plan), len(unique_keys), len(existing), len(to_render))
 
+    stats = {
+        "segments": len(plan), "unique_keys": len(unique_keys),
+        "cached": len(existing),
+        "synthesized": 0,
+        "silent": sum(1 for item in plan if item.get("silent")),
+        "fallbacks": 0,
+        "fake_segments": 0,
+        "sample_rates": set(),
+    }
     done = len(existing)
     for batch in _batches(to_render):
         killswitch.ensure_allowed(engine)
         # A stop request between batches requeues the job instead of letting
         # systemd kill the process mid-synthesis after its stop timeout.
         aab_jobs.check_cancelled()
-        _render_batch(engine, job, settings, provider, render_set, chapter, work, batch)
+        batch_stats = _render_batch(engine, job, settings, provider, render_set,
+                                    chapter, work, batch)
+        stats["synthesized"] += batch_stats["synthesized"]
+        stats["fallbacks"] += batch_stats["fallbacks"]
+        stats["fake_segments"] += batch_stats["fake_segments"]
+        stats["sample_rates"].update(batch_stats["sample_rates"])
         done += len(batch)
         with engine.begin() as conn:
             db.update_progress(conn, job["id"], done, len(unique_keys))
@@ -631,7 +645,8 @@ def handle(engine: sa.Engine, job: dict, settings) -> None:
     with engine.begin() as conn:
         db.release_claims(conn, list(claimed))
 
-    _finalise(engine, settings, render_set, chapter, work, plan)
+    _finalise(engine, settings, render_set, chapter, work, plan,
+              job=job, stats=stats)
 
 
 def _batches(items: list[dict]) -> list[list[dict]]:
@@ -646,8 +661,9 @@ def _batches(items: list[dict]) -> list[list[dict]]:
     return batches
 
 
-def _render_batch(engine, job, settings, provider, render_set, chapter, work, batch) -> None:
-    from aab_providers import AudioPart, TTSLine, Voice
+def _render_batch(engine, job, settings, provider, render_set, chapter, work,
+                  batch) -> dict:
+    from aab_providers import AudioPart, InvalidText, TTSLine, Voice
 
     first = batch[0]
     voiced = [item for item in batch if not item.get("silent")]
@@ -664,6 +680,30 @@ def _render_batch(engine, job, settings, provider, render_set, chapter, work, ba
         )
         for item in voiced
     ]
+    validator = getattr(provider, "validate_text", None)
+    if validator is not None:
+        for item, line in zip(voiced, lines, strict=True):
+            bad = validator(line.text)
+            if not bad:
+                continue
+            detail = {
+                "segment_id": item["segment"]["id"],
+                "ordinal": item["segment"]["ordinal"],
+                "provider": {"id": provider.id, "model_id": provider.model_id},
+                "unsupported_count": len(bad),
+                "reason": "invalid_text",
+            }
+            with engine.begin() as conn:
+                db.record_job_event(conn, job["id"], "tts.text_invalid", detail)
+            log.error("tts.text_invalid job=%s segment=%s ordinal=%s provider=%s "
+                      "unsupported=%d", job["id"], item["segment"]["id"],
+                      item["segment"]["ordinal"], provider.id, len(bad))
+            raise InvalidText(
+                f"segment {item['segment']['ordinal']} cannot be read by "
+                f"{provider.id} ({len(bad)} unsupported character(s)); refusing to "
+                "publish bad audio",
+                detail=detail)
+
     voice = Voice(preset_id=first["voice"]["preset_id"], revision=first["voice"]["rev"],
                   speed=first["speed"])
     outcome = None
@@ -687,8 +727,31 @@ def _render_batch(engine, job, settings, provider, render_set, chapter, work, ba
     silent_part = AudioPart(line_id="", pcm=silent_pcm, sample_rate=SAMPLE_RATE,
                             duration_ms=60)
 
+    fallback_detail = None
+    if outcome is not None and outcome.fallback_used and voiced:
+        first_failed = outcome.attempts[0]
+        last_failed = outcome.attempts[-1]
+        fallback_detail = {
+            "from": {"id": first_failed.provider_id,
+                     "model_id": first_failed.model_id},
+            "to": {"id": outcome.provider_id, "model_id": outcome.model_id,
+                   "fake": outcome.fake},
+            "reason": {"code": last_failed.error_code,
+                       "message": last_failed.message},
+            "batch": {"count": len(voiced),
+                      "first_ordinal": voiced[0]["segment"]["ordinal"],
+                      "last_ordinal": voiced[-1]["segment"]["ordinal"]},
+            "segment_ids": [item["segment"]["id"] for item in voiced],
+            "attempts": [{"provider_id": attempt.provider_id,
+                          "code": attempt.error_code}
+                         for attempt in outcome.attempts],
+        }
+
     qc_failures: list[str] = []
     with engine.begin() as conn:
+        if fallback_detail is not None:
+            db.record_job_event(conn, job["id"], "provider_fallback",
+                                fallback_detail)
         for item in batch:
             if item.get("silent"):
                 part = silent_part
@@ -740,8 +803,17 @@ def _render_batch(engine, job, settings, provider, render_set, chapter, work, ba
         log.warning("qc.fail %d/%d segments in batch: %s",
                     len(qc_failures), len(batch), preview)
 
+    fake = bool(outcome.fake) if outcome else bool(getattr(provider, "is_fake", False))
+    return {
+        "synthesized": len(parts),
+        "fallbacks": 1 if fallback_detail is not None else 0,
+        "fake_segments": len(parts) if fake else 0,
+        "sample_rates": {part.sample_rate for part in parts},
+    }
 
-def _finalise(engine, settings, render_set, chapter, work, plan) -> None:
+
+def _finalise(engine, settings, render_set, chapter, work, plan, *,
+              job, stats) -> None:
     keys = [item["key"] for item in plan]
     with engine.connect() as conn:
         renders = db.renders_for_keys(conn, keys)
@@ -762,6 +834,7 @@ def _finalise(engine, settings, render_set, chapter, work, plan) -> None:
 
     master_rel = None
     total_ms = 0
+    master_report = None
     if available:
         paths = [settings.media_dir / row["path"] for _, row in available]
         gaps = [int(item["segment"]["gap_after_ms"]) for item, _ in available]
@@ -819,6 +892,26 @@ def _finalise(engine, settings, render_set, chapter, work, plan) -> None:
             progress=len(available), total=len(plan),
             voice_hash=voice_digest,
         )
+        summary = {key: value for key, value in stats.items()
+                   if key != "sample_rates"}
+        summary["sample_rates"] = sorted(stats["sample_rates"])
+        summary["duration_ms"] = total_ms
+        db.record_job_event(conn, job["id"], "tts.render_summary", summary)
+        if master_report is not None and master_report.mixed:
+            db.record_job_event(conn, job["id"], "audio.master", {
+                "rates": {str(rate): count for rate, count
+                          in sorted(master_report.input_rates.items())},
+                "normalized": master_report.normalized,
+                "mixed": master_report.mixed,
+            })
+    log.info("tts.render_summary job=%s segments=%d cached=%d synthesized=%d "
+             "silent=%d fallbacks=%d fake=%d rates=%s", job["id"],
+             stats["segments"], stats["cached"], stats["synthesized"],
+             stats["silent"], stats["fallbacks"], stats["fake_segments"],
+             summary["sample_rates"])
+    if master_report is not None and master_report.mixed:
+        log.info("audio.master job=%s rates=%s normalized=%d", job["id"],
+                 master_report.input_rates, master_report.normalized)
     log.info("ready %s: %d/%d segments, master %s", render_set["id"],
              len(available), len(plan), master_rel)
     if settings.prune_segments_after_master:

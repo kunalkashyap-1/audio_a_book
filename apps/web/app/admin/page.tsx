@@ -53,6 +53,57 @@ function fmtValue(value: unknown): string {
   return JSON.stringify(value);
 }
 
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" ? (value as Record<string, unknown>) : {};
+}
+
+function asText(value: unknown): string {
+  return typeof value === "string" || typeof value === "number" ? String(value) : "—";
+}
+
+const EVENT_TONE: Record<string, string> = {
+  failed: "text-rose-300",
+  "tts.text_invalid": "text-rose-300",
+  provider_fallback: "text-amber-300",
+  "audio.master": "text-sky-300",
+};
+
+/**
+ * Durable events carry small, redacted detail objects. Show the operationally useful
+ * parts as a sentence instead of a raw JSON wall, and keep unknown events printable.
+ */
+function describeEvent(event: JobEvent): string {
+  const detail = asRecord(event.detail);
+  switch (event.event) {
+    case "provider_fallback": {
+      const from = asRecord(detail.from);
+      const to = asRecord(detail.to);
+      const reason = asRecord(detail.reason);
+      const batch = asRecord(detail.batch);
+      const fake = to.fake === true ? " (fake)" : "";
+      return `${asText(from.id)} → ${asText(to.id)}${fake} · ${asText(reason.message)} · lines ${asText(batch.first_ordinal)}–${asText(batch.last_ordinal)}`;
+    }
+    case "tts.text_invalid": {
+      const provider = asRecord(detail.provider);
+      return `segment ${asText(detail.ordinal)} unreadable by ${asText(provider.id)} (${asText(detail.unsupported_count)} unsupported)`;
+    }
+    case "failed": {
+      const retry = detail.retryable === true ? " · will retry" : "";
+      return `${asText(detail.code)}: ${asText(detail.message)}${retry}`;
+    }
+    case "tts.render_summary":
+      return `${asText(detail.segments)} segments · ${asText(detail.cached)} cached · ${asText(detail.synthesized)} synthesized · ${asText(detail.fallbacks)} fallback(s) · ${asText(detail.fake_segments)} fake`;
+    case "audio.master": {
+      const rates = Object.entries(asRecord(detail.rates))
+        .map(([rate, count]) => `${asText(count)}×${rate} Hz`)
+        .join(", ");
+      return `normalised ${asText(detail.normalized)} input(s) · ${rates || "no rates"}`;
+    }
+    default:
+      return fmtValue(event.detail);
+  }
+}
+
 function isUnauthorized(error: unknown): boolean {
   return Boolean(
     error && typeof error === "object" && "status" in error &&
@@ -444,6 +495,14 @@ function JobsTab() {
                 <span className="ml-2 text-xs text-mist-400">{job.target_id}</span>
               </button>
               <StatusChip value={job.state} />
+              {(job.event_counts?.provider_fallback ?? 0) > 0 && (
+                <span
+                  className="rounded-full border border-amber-400/40 bg-amber-400/10 px-2 py-0.5 text-[11px] text-amber-300"
+                  title="Events in this job's timeline"
+                >
+                  fallback ×{job.event_counts?.provider_fallback ?? 0}
+                </span>
+              )}
               <span className="text-xs text-mist-400">
                 {job.progress}/{job.total} · {job.attempts}/{job.max_attempts}
               </span>
@@ -505,8 +564,10 @@ function JobsTab() {
             <ul className="mt-3 space-y-2 text-xs">
               {events.map((event, index) => (
                 <li key={`${event.created_at}-${index}`} className="flex gap-3">
-                  <span className="w-24 shrink-0 font-mono text-mint-400">{event.event}</span>
-                  <span className="text-mist-400">{fmtValue(event.detail)}</span>
+                  <span className={`w-28 shrink-0 font-mono ${EVENT_TONE[event.event] ?? "text-mint-400"}`}>
+                    {event.event}
+                  </span>
+                  <span className="text-mist-400">{describeEvent(event)}</span>
                   <span className="ml-auto shrink-0 text-mist-400">{shortDate(event.created_at)}</span>
                 </li>
               ))}

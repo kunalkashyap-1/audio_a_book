@@ -237,6 +237,8 @@ def test_stop_between_batches_requeues_instead_of_failing(engine, settings, samp
     def fake_batch(*_args, **_kwargs):
         calls["n"] += 1
         aab_jobs.request_stop()   # the operator asked the worker to stop
+        return {"synthesized": 0, "fallbacks": 0, "fake_segments": 0,
+                "sample_rates": set()}
 
     monkeypatch.setattr(tts, "_render_batch", fake_batch)
     try:

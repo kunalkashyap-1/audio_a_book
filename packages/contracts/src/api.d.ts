@@ -2056,6 +2056,10 @@ export interface components {
             error: {
                 [key: string]: unknown;
             } | null;
+            /** Event Counts */
+            event_counts?: {
+                [key: string]: number;
+            };
             /** Id */
             id: string;
             /** Kind */

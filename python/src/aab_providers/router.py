@@ -228,6 +228,19 @@ class ProviderRouter:
     def active(self) -> TTSProvider | None:
         return self._chain[0] if self._chain else None
 
+    def validate_text(self, text: str) -> list[str]:
+        """Pre-flight the line against the first engine that can check it.
+
+        Validation is about the engine that will speak first: when it cannot read the
+        line, the batch must fail visibly instead of falling through to a different
+        engine (or the deterministic fake).
+        """
+        for provider in self._chain:
+            validator = getattr(provider, "validate_text", None)
+            if validator is not None:
+                return validator(text)
+        return []
+
     def synthesize(self, lines, voice):
         return self.synthesize_with_meta(lines, voice).parts
 

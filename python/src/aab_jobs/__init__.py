@@ -107,7 +107,8 @@ def run_once(engine: sa.Engine, worker_id: str, handlers: dict[str, Handler],
         retryable = getattr(exc, "retryable", False)
         with engine.begin() as conn:
             state = fail_job(conn, job["id"], code=code, message=str(exc),
-                             retryable=retryable)
+                             retryable=retryable,
+                             detail=getattr(exc, "detail", None))
         log.warning("fail   %s %s [%s] -> %s: %s", job["kind"], job["id"], code, state, exc)
     except Exception as exc:  # pragma: no cover - defensive
         log.exception("crash  %s %s", job["kind"], job["id"])
