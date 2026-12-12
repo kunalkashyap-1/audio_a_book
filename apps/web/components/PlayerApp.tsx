@@ -464,8 +464,12 @@ export function PlayerApp() {
     if (index >= 0 && index + 1 < chapters.length) {
       const nextId = chapters[index + 1].id;
       if (prefetched?.chapterId === nextId) {
-        // The manifest was already fetched; skip the render wait entirely.
+        // The manifest was already fetched; skip the render wait entirely. Still move
+        // the selection: the footer and the book page read `playingId`, not `start`'s
+        // local state, so leaving it behind shows the previous chapter while the next
+        // one plays.
         setPrefetched(null);
+        setPlayingId(nextId);
         void start(nextId, prefetched.manifest);
         return;
       }
