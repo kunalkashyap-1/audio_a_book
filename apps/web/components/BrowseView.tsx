@@ -1,6 +1,6 @@
 "use client";
 
-import { useDeferredValue, useEffect, useMemo, useState } from "react";
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { BookOpen, Headphones, Loader2, Search, SearchX, Upload } from "lucide-react";
 import type { BookSummary, CatalogueHighlights, CatalogueResult } from "@aab/contracts";
 import { api, messageOf } from "@/lib/api";
@@ -64,6 +64,9 @@ export function BrowseView({
   const [failedImports, setFailedImports] = useState<Set<string>>(() => new Set());
   const [highlights, setHighlights] = useState<CatalogueHighlights | null>(null);
   const [uploadOpen, setUploadOpen] = useState(false);
+  // Monotonic id so a slow internet response for an older term cannot overwrite the
+  // results of the term currently typed.
+  const searchSeq = useRef(0);
   const deferredQuery = useDeferredValue(query.trim().toLowerCase());
 
   useEffect(() => {
@@ -81,36 +84,42 @@ export function BrowseView({
     };
   }, []);
 
-  // One search for both catalogues: the local library filters live, and the same term
-  // is sent to the internet sources on submit. Results are shown library-first.
-  const searchSources = async (event: React.FormEvent) => {
-    event.preventDefault();
-    const term = query.trim();
-    if (!term) {
-      setSourceResults([]);
-      setSourceTerm("");
-      setSourceError("");
-      return;
-    }
+  // One search for both catalogues: the local library filters on every keystroke and
+  // the same term goes to the internet sources after a short pause. Results are shown
+  // library-first.
+  const runSourceSearch = useCallback(async (term: string) => {
+    const seq = ++searchSeq.current;
     setSourceTerm(term.toLowerCase());
     setSourceBusy(true);
     setSourceError("");
     try {
       const page = await api.catalogueSearch(term);
+      if (seq !== searchSeq.current) return;
       setSourceResults(page.results);
     } catch (err) {
+      if (seq !== searchSeq.current) return;
       setSourceError(messageOf(err));
       setSourceResults([]);
     } finally {
-      setSourceBusy(false);
+      if (seq === searchSeq.current) setSourceBusy(false);
     }
-  };
+  }, []);
+
+  // Debounce the internet lookup: typing must not fire one external request per key.
+  useEffect(() => {
+    const term = query.trim();
+    if (!term || term.toLowerCase() === sourceTerm) return;
+    const timer = window.setTimeout(() => void runSourceSearch(term), 450);
+    return () => window.clearTimeout(timer);
+  }, [query, sourceTerm, runSourceSearch]);
 
   const resetSearch = () => {
+    searchSeq.current += 1;
     setQuery("");
     setFilter("all");
     setSourceResults([]);
     setSourceTerm("");
+    setSourceBusy(false);
     setSourceError("");
   };
 
@@ -206,38 +215,29 @@ export function BrowseView({
               full-cast audiobook you can play here.
             </p>
           </div>
-          <form
-            onSubmit={(event) => void searchSources(event)}
-            className="flex w-full items-center gap-2 sm:w-auto"
-          >
-            <label className="relative min-w-0 flex-1 sm:w-72 sm:flex-none">
+          <div className="flex w-full items-center gap-2 sm:w-auto">
+            <label className="relative min-w-0 flex-1 sm:w-80 sm:flex-none">
               <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-mist-500" aria-hidden />
               <input
-                className="field !rounded-full !border-transparent !bg-ink-850 !py-2.5 !pl-9"
-                placeholder="Search title, author…"
+                className="field !rounded-full !border-transparent !bg-ink-850 !py-2.5 !pl-9 !pr-9"
+                placeholder="Search your library and the internet…"
                 aria-label="Search your library and public book sources"
                 value={query}
                 onChange={(event) => {
                   setQuery(event.target.value);
                   if (!event.target.value.trim()) {
+                    searchSeq.current += 1;
                     setSourceResults([]);
                     setSourceTerm("");
+                    setSourceBusy(false);
                     setSourceError("");
                   }
                 }}
               />
+              {sourceBusy && (
+                <Loader2 className="absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 animate-spin text-mist-400" aria-hidden />
+              )}
             </label>
-            <button
-              type="submit"
-              className="btn shrink-0 !px-3 sm:!px-4"
-              disabled={sourceBusy || !query.trim()}
-              aria-label="Search"
-            >
-              {sourceBusy
-                ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
-                : <Search className="h-4 w-4" aria-hidden />}
-              <span className="hidden sm:inline">Search</span>
-            </button>
             <button
               type="button"
               className="btn-ghost shrink-0 !px-3 sm:!px-4"
@@ -248,7 +248,7 @@ export function BrowseView({
               <Upload className="h-4 w-4" aria-hidden />
               <span className="hidden sm:inline">{uploadOpen ? "Close" : "Add a book"}</span>
             </button>
-          </form>
+          </div>
         </div>
 
         <div className="flex flex-wrap gap-2">
@@ -380,12 +380,12 @@ export function BrowseView({
             />
           ) : (
             <p className="rounded-2xl border border-dashed border-ink-700 px-6 py-10 text-center text-sm text-mist-400">
-              No books in your library match “{query.trim()}”. Press Search to look in the
-              public sources.
+              No books in your library match “{query.trim()}”. Searching the public
+              sources…
             </p>
           )}
 
-          {sourcesForQuery && (sourceBusy || sourceError || sourceResults.length > 0) && (
+          {sourcesForQuery && (
             <div className="mt-6">
               <div className="mb-2 flex items-center gap-2 text-xs font-semibold uppercase tracking-[0.16em] text-mist-400">
                 From the internet
