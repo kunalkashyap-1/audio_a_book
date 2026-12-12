@@ -53,13 +53,13 @@ class Gutendex(CatalogueAdapter):
     id = "gutendex"
     name = "Project Gutenberg (Gutendex)"
 
-    def search(self, query: str, timeout: float = 20.0) -> list[SearchResult]:
-        data = fetch_json(f"{BASE_URL}/books?search={quote(query)}&per_page=50",
+    def search(self, query: str, timeout: float = 30.0) -> list[SearchResult]:
+        data = fetch_json(f"{BASE_URL}/books/?search={quote(query)}&per_page=50",
                           timeout=timeout)
         return [_result(book) for book in data.get("results", []) if _has_text(book)]
 
     def _browse(self, sort: str, limit: int, timeout: float) -> list[SearchResult]:
-        data = fetch_json(f"{BASE_URL}/books?sort={quote(sort)}", timeout=timeout)
+        data = fetch_json(f"{BASE_URL}/books/?sort={quote(sort)}", timeout=timeout)
         return [_result(book) for book in data.get("results", [])
                 if _has_text(book)][:limit]
 
@@ -68,11 +68,15 @@ class Gutendex(CatalogueAdapter):
         return self._browse("popular", limit, timeout)
 
     def fetch_item(self, identifier: str) -> EditionRecord | None:
-        data = fetch_json(f"{BASE_URL}/books?id={quote(identifier)}")
+        # Gutendex filters by ``ids``; ``id`` is not a supported parameter and answers
+        # 503 or hangs. The trailing slash is canonical (no 301 round trip). The API
+        # is occasionally slow, so a background import gets a longer timeout.
+        data = fetch_json(f"{BASE_URL}/books/?ids={quote(identifier)}", timeout=30.0)
         results = data.get("results", [])
         if not results:
             return None
-        book = results[0]
+        book = next((entry for entry in results
+                     if str(entry.get("id", "")) == identifier), results[0])
         authors = _authors(book)
         languages = _languages(book)
         source_url = None

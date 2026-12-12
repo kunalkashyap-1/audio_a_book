@@ -5,6 +5,7 @@ from __future__ import annotations
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+import pytest
 import sqlalchemy as sa
 
 import aab_catalogue
@@ -42,18 +43,30 @@ def _gutendex_payload() -> dict:
 
 
 def test_gutendex_search_mapping(monkeypatch) -> None:
-    monkeypatch.setattr(aab_catalogue.gutendex, "fetch_json",
-                        lambda url, timeout=20.0: _gutendex_payload())
+    urls: list[str] = []
+
+    def fake_json(url, timeout=30.0):
+        urls.append(url)
+        return _gutendex_payload()
+
+    monkeypatch.setattr(aab_catalogue.gutendex, "fetch_json", fake_json)
     results = ADAPTERS["gutendex"].search("tale")
     assert results == [SearchResult(source="gutendex", identifier="123", title="A Tale",
                                     author="A. Author", language="en",
                                     rights_basis="public_domain_us",
                                     territories=("US",))]
+    # The canonical path avoids a 301 on every search.
+    assert urls == ["https://gutendex.com/books/?search=tale&per_page=50"]
 
 
 def test_gutendex_fetch_item(monkeypatch) -> None:
-    monkeypatch.setattr(aab_catalogue.gutendex, "fetch_json",
-                        lambda url: _gutendex_payload())
+    urls: list[str] = []
+
+    def fake_json(url, timeout=30.0):
+        urls.append(url)
+        return _gutendex_payload()
+
+    monkeypatch.setattr(aab_catalogue.gutendex, "fetch_json", fake_json)
     record = ADAPTERS["gutendex"].fetch_item("123")
     assert record is not None
     assert record.title == "A Tale"
@@ -61,6 +74,65 @@ def test_gutendex_fetch_item(monkeypatch) -> None:
     assert record.rights_basis == "public_domain_us"
     assert record.source_url == "https://gutendex.example/tp/123.txt"
     assert record.source_extension == ".txt"
+    # Gutendex filters by ``ids``; ``?id=`` answers 503 or hangs.
+    assert urls == ["https://gutendex.com/books/?ids=123"]
+
+
+def test_gutendex_fetch_item_prefers_the_requested_id(monkeypatch) -> None:
+    payload = {"results": [
+        {"id": 999, "title": "Other", "formats": {"text/plain": "https://x/999.txt"}},
+        {"id": 123, "title": "Wanted", "formats": {"text/plain": "https://x/123.txt"}},
+    ]}
+    monkeypatch.setattr(aab_catalogue.gutendex, "fetch_json",
+                        lambda url, timeout=30.0: payload)
+    record = ADAPTERS["gutendex"].fetch_item("123")
+    assert record is not None
+    assert record.title == "Wanted"
+    assert record.source_url == "https://x/123.txt"
+
+
+def test_catalogue_http_error_retryability(monkeypatch) -> None:
+    import urllib.error
+
+    def failing(code: int):
+        def _open(*_args, **_kwargs):
+            raise urllib.error.HTTPError("https://example.test/x", code, "boom", None, None)
+        return _open
+
+    for code, expected in ((429, True), (408, True), (503, True), (404, False)):
+        monkeypatch.setattr(aab_catalogue.urllib.request, "urlopen", failing(code))
+        with pytest.raises(aab_catalogue.CatalogueError) as info:
+            aab_catalogue.fetch_bytes("https://example.test/x")
+        assert info.value.retryable is expected, code
+
+
+# ---------------------------------------------------------------- Open Library adapter
+
+def test_openlibrary_falls_back_to_archive_items(monkeypatch) -> None:
+    """Editions with no usable scan must not hide a public archive copy."""
+    def fake_json(url, timeout=20.0):
+        if "advancedsearch" in url:
+            return {"response": {"docs": [{"identifier": "restricted"},
+                                          {"identifier": "public"}]}}
+        if "editions.json" in url:
+            return {"entries": []}
+        if "/works/OL999W.json" in url:
+            return {"title": "A Work"}
+        raise AssertionError(url)
+
+    def fake_archive(identifier):
+        if identifier != "public":
+            return None
+        return EditionRecord(identifier=identifier, title=identifier, author=None,
+                             language="en", rights_basis="public_domain_us",
+                             source_url="https://archive.example/public.txt")
+
+    monkeypatch.setattr(aab_catalogue.openlibrary, "fetch_json", fake_json)
+    monkeypatch.setattr(aab_catalogue.openlibrary, "archive_edition", fake_archive)
+    record = ADAPTERS["openlibrary"].fetch_item("OL999W")
+    assert record is not None
+    assert record.identifier == "public"
+    assert record.title == "A Work"
 
 
 # ---------------------------------------------------------------- Standard Ebooks adapter

@@ -76,7 +76,9 @@ def fetch_bytes(url: str, timeout: float = 60.0) -> bytes:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = resp.read()
     except urllib.error.HTTPError as exc:
-        raise CatalogueError(f"{url}: HTTP {exc.code}", retryable=exc.code >= 500) from None
+        # 429 (rate limit) and 408 (request timeout) are as transient as a 5xx.
+        retryable = exc.code >= 500 or exc.code in (408, 429)
+        raise CatalogueError(f"{url}: HTTP {exc.code}", retryable=retryable) from None
     except urllib.error.URLError as exc:
         # Connection refused / DNS failure / connect timeout.
         raise CatalogueError(f"{url}: {exc.reason}") from None

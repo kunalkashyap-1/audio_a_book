@@ -17,6 +17,7 @@ TRENDING_URL = "https://openlibrary.org/trending/daily.json"
 EDITIONS_URL = "https://openlibrary.org/works/{key}/editions.json"
 WORK_URL = "https://openlibrary.org/works/{key}.json"
 AUTHOR_URL = "https://openlibrary.org{key}.json"
+ARCHIVE_SEARCH_URL = "https://archive.org/advancedsearch.php"
 FIELDS = ("key,title,author_name,language,first_publish_year,cover_i,first_sentence,"
           "public_scan_b,ebook_access,ia")
 
@@ -52,6 +53,39 @@ def _work_metadata(
             except Exception:  # noqa: BLE001 - best effort
                 author = None
     return title, author, description, (covers[0] if covers else None)
+
+
+def _archive_identifiers(key: str, limit: int = 10) -> list[str]:
+    """Archive.org text items linked to an Open Library work, most downloaded first.
+
+    The editions endpoint often lists only restricted scans while archive.org holds a
+    public copy linked to the work, so this is the second chance before giving up.
+    """
+    params = [("q", f"openlibrary_work:{key} AND mediatype:texts"),
+              ("fl[]", "identifier"), ("rows", str(limit)),
+              ("sort[]", "downloads desc"), ("output", "json")]
+    try:
+        data = fetch_json(f"{ARCHIVE_SEARCH_URL}?{urlencode(params)}")
+    except Exception:  # noqa: BLE001 - best effort after the editions path failed
+        return []
+    docs = ((data or {}).get("response") or {}).get("docs") or []
+    return [str(doc["identifier"]) for doc in docs if doc.get("identifier")]
+
+
+def _with_metadata(record, *, title: str | None, author: str | None,
+                   description: str | None, cover_id: int | None):
+    """Fill an archive record from the richer Open Library work/edition metadata."""
+    if title and record.title == record.identifier:
+        record = dataclasses.replace(record, title=title)
+    if not record.author and author:
+        record = dataclasses.replace(record, author=author)
+    if not record.description and description:
+        record = dataclasses.replace(record, description=description)
+    if cover_id:
+        # A real Open Library cover beats the tiny archive thumbnail.
+        record = dataclasses.replace(
+            record, cover_url=f"https://covers.openlibrary.org/b/id/{cover_id}-M.jpg")
+    return record
 
 
 class OpenLibrary(CatalogueAdapter):
@@ -97,31 +131,35 @@ class OpenLibrary(CatalogueAdapter):
             f"{EDITIONS_URL.format(key=quote(key))}?limit=100")
         entries = [entry for entry in (editions or {}).get("entries", [])
                    if entry.get("ocaid")]
-        if not entries:
-            return None
-        work_title, work_author, work_description, work_cover = _work_metadata(key)
+        work = _work_metadata(key) if entries else (None, None, None, None)
+        work_title, work_author, work_description, work_cover = work
         for entry in entries:
             record = archive_edition(entry["ocaid"])
             if record is None:
                 continue
             # The scanned item's own metadata is often empty; fill it from the
             # edition/work record rather than showing an archive identifier.
-            title = entry.get("title") or work_title
-            if title and record.title == record.identifier:
-                record = dataclasses.replace(record, title=title)
-            if not record.author and work_author:
-                record = dataclasses.replace(record, author=work_author)
-            if not record.description and work_description:
-                record = dataclasses.replace(record, description=work_description)
             covers = [cover for cover in (entry.get("covers") or [])
                       if cover and cover > 0]
-            cover_id = covers[0] if covers else work_cover
-            if cover_id:
-                # A real Open Library cover beats the tiny archive thumbnail.
-                record = dataclasses.replace(
-                    record,
-                    cover_url=f"https://covers.openlibrary.org/b/id/{cover_id}-M.jpg")
-            return record
+            return _with_metadata(
+                record, title=entry.get("title") or work_title,
+                author=work_author, description=work_description,
+                cover_id=covers[0] if covers else work_cover)
+
+        # No importable edition record: archive.org may still hold a public scan
+        # linked to the work (the editions endpoint hides some of them).
+        archive_ids = _archive_identifiers(key)
+        if not archive_ids:
+            return None
+        work_title, work_author, work_description, work_cover = (
+            work if entries else _work_metadata(key))
+        for archive_id in archive_ids:
+            record = archive_edition(archive_id)
+            if record is not None:
+                return _with_metadata(record, title=work_title or record.title,
+                                      author=work_author,
+                                      description=work_description,
+                                      cover_id=work_cover)
         return None
 
     def discover_trending(self, limit: int = 12,

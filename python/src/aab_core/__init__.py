@@ -111,11 +111,16 @@ def directory_size(path: Path) -> int:
 class AabError(Exception):
     code = "internal_error"
     status = 500
+    # Whether the job that raised this may be retried. Subclasses and callers can set
+    # it per instance (e.g. a transient network failure).
+    retryable = False
 
     def __init__(self, message: str, **detail):
         super().__init__(message)
         self.message = message
         self.detail = detail
+        if "retryable" in detail:
+            self.retryable = bool(detail["retryable"])
 
 
 class NotFound(AabError):
