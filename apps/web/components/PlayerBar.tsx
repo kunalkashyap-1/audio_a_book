@@ -19,6 +19,8 @@ const SLEEP_PRESETS_MIN = [30, 45, 60, 90, 120];
 
 type Props = {
   playing: ChapterState | null;
+  /** The footer is the playback surface: hide it until something is loaded. */
+  visible?: boolean;
   nowState: string;
   progressPct: number;
   audioRef: React.RefObject<HTMLAudioElement | null>;
@@ -51,6 +53,7 @@ function fmt(seconds: number): string {
 
 export function PlayerBar({
   playing,
+  visible = true,
   nowState,
   progressPct,
   audioRef,
@@ -171,6 +174,7 @@ export function PlayerBar({
         onPause={onPause}
       />
 
+      {visible && (
       <footer className="safe-bottom fixed inset-x-0 bottom-0 z-40 border-t border-ink-800 bg-ink-900/95 px-3 pb-2 pt-2 backdrop-blur sm:flex sm:h-20 sm:items-center sm:gap-4 sm:px-4 sm:pb-0 sm:pt-0">
         {/* left: now playing */}
         <div className="order-1 flex min-w-0 flex-1 basis-44 items-center gap-3">
@@ -198,7 +202,7 @@ export function PlayerBar({
         <div className="order-2 ml-auto flex items-center gap-1 text-xs text-mist-400 sm:order-none sm:flex-1 sm:justify-end sm:gap-3">
           {/* A <select> wrapped in a <label> focuses but does not open its popup
               on a mouse click in some browsers; keep the text in a plain span. */}
-          <span className="hidden items-center gap-1 md:flex" title="Playback speed">
+          <span className="flex items-center gap-1" title="Playback speed">
             <span className="hidden lg:inline">Speed</span>
             <select
               className="rounded-md border border-ink-700 bg-ink-800 px-2 py-1 text-xs text-mist-200"
@@ -209,7 +213,7 @@ export function PlayerBar({
               {RATES.map((r) => <option key={r} value={r}>{r}×</option>)}
             </select>
           </span>
-          <span className="hidden items-center gap-1 md:flex" title="Sleep timer">
+          <span className="flex items-center gap-1" title="Sleep timer">
             <span className="hidden lg:inline">Sleep</span>
             <select
               className="rounded-md border border-ink-700 bg-ink-800 px-2 py-1 text-xs text-mist-200"
@@ -235,7 +239,7 @@ export function PlayerBar({
           </button>
           <input
             type="range"
-            className="seek hidden w-20 sm:block"
+            className="seek w-14 sm:w-20"
             min={0}
             max={1}
             step={0.01}
@@ -296,6 +300,7 @@ export function PlayerBar({
           <div className="sr-only" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(pct)} />
         </div>
       </footer>
+      )}
     </>
   );
 }

@@ -1,7 +1,7 @@
 "use client";
 
 import { useDeferredValue, useEffect, useMemo, useState } from "react";
-import { BookOpen, ChevronDown, Headphones, Loader2, Search, SearchX, Sparkles, Upload } from "lucide-react";
+import { BookOpen, Headphones, Loader2, Search, SearchX, Upload } from "lucide-react";
 import type { BookSummary, CatalogueHighlights, CatalogueResult } from "@aab/contracts";
 import { api, messageOf } from "@/lib/api";
 import { BookCard } from "./BookCard";
@@ -56,13 +56,14 @@ export function BrowseView({
 }: Props) {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
-  const [sourceQuery, setSourceQuery] = useState("");
   const [sourceResults, setSourceResults] = useState<CatalogueResult[]>([]);
+  const [sourceTerm, setSourceTerm] = useState("");
   const [sourceBusy, setSourceBusy] = useState(false);
   const [sourceError, setSourceError] = useState("");
   const [importing, setImporting] = useState<Set<string>>(() => new Set());
   const [failedImports, setFailedImports] = useState<Set<string>>(() => new Set());
   const [highlights, setHighlights] = useState<CatalogueHighlights | null>(null);
+  const [uploadOpen, setUploadOpen] = useState(false);
   const deferredQuery = useDeferredValue(query.trim().toLowerCase());
 
   useEffect(() => {
@@ -80,10 +81,18 @@ export function BrowseView({
     };
   }, []);
 
+  // One search for both catalogues: the local library filters live, and the same term
+  // is sent to the internet sources on submit. Results are shown library-first.
   const searchSources = async (event: React.FormEvent) => {
     event.preventDefault();
-    const term = sourceQuery.trim();
-    if (!term) return;
+    const term = query.trim();
+    if (!term) {
+      setSourceResults([]);
+      setSourceTerm("");
+      setSourceError("");
+      return;
+    }
+    setSourceTerm(term.toLowerCase());
     setSourceBusy(true);
     setSourceError("");
     try {
@@ -95,6 +104,14 @@ export function BrowseView({
     } finally {
       setSourceBusy(false);
     }
+  };
+
+  const resetSearch = () => {
+    setQuery("");
+    setFilter("all");
+    setSourceResults([]);
+    setSourceTerm("");
+    setSourceError("");
   };
 
   // The import endpoint only queues work; the worker creates the book a few
@@ -153,17 +170,16 @@ export function BrowseView({
       books.filter((book) => {
         if (!matchesFilter(book, filter, libraryIds)) return false;
         if (!deferredQuery) return true;
-        const haystack =
-          `${book.title} ${book.author ?? ""} ${book.description ?? ""}`.toLowerCase();
+        // Match what a listener searches for: the book's title or author.
+        const haystack = `${book.title} ${book.author ?? ""}`.toLowerCase();
         return haystack.includes(deferredQuery);
       }),
     [books, deferredQuery, filter, libraryIds],
   );
 
-  const shelf = useMemo(
-    () => books.filter((book) => libraryIds.has(book.id)).slice(0, 8),
-    [books, libraryIds],
-  );
+  // Only show internet results for the term they were fetched for: typing a new term
+  // must not leave the old list under the new heading.
+  const sourcesForQuery = deferredQuery.length > 0 && sourceTerm === deferredQuery;
 
   const uploads = useMemo(() => books.filter((book) => book.mine).slice(0, 8), [books]);
 
@@ -190,16 +206,49 @@ export function BrowseView({
               full-cast audiobook you can play here.
             </p>
           </div>
-          <label className="relative w-full sm:w-72">
-            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-mist-500" aria-hidden />
-            <input
-              className="field !rounded-full !border-transparent !bg-ink-850 !py-2.5 !pl-9"
-              placeholder="Search title, author…"
-              aria-label="Search the catalogue"
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-            />
-          </label>
+          <form
+            onSubmit={(event) => void searchSources(event)}
+            className="flex w-full items-center gap-2 sm:w-auto"
+          >
+            <label className="relative min-w-0 flex-1 sm:w-72 sm:flex-none">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-mist-500" aria-hidden />
+              <input
+                className="field !rounded-full !border-transparent !bg-ink-850 !py-2.5 !pl-9"
+                placeholder="Search title, author…"
+                aria-label="Search your library and public book sources"
+                value={query}
+                onChange={(event) => {
+                  setQuery(event.target.value);
+                  if (!event.target.value.trim()) {
+                    setSourceResults([]);
+                    setSourceTerm("");
+                    setSourceError("");
+                  }
+                }}
+              />
+            </label>
+            <button
+              type="submit"
+              className="btn shrink-0 !px-3 sm:!px-4"
+              disabled={sourceBusy || !query.trim()}
+              aria-label="Search"
+            >
+              {sourceBusy
+                ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
+                : <Search className="h-4 w-4" aria-hidden />}
+              <span className="hidden sm:inline">Search</span>
+            </button>
+            <button
+              type="button"
+              className="btn-ghost shrink-0 !px-3 sm:!px-4"
+              onClick={() => setUploadOpen((open) => !open)}
+              aria-expanded={uploadOpen}
+              aria-label={uploadOpen ? "Hide the upload form" : "Add a book"}
+            >
+              <Upload className="h-4 w-4" aria-hidden />
+              <span className="hidden sm:inline">{uploadOpen ? "Close" : "Add a book"}</span>
+            </button>
+          </form>
         </div>
 
         <div className="flex flex-wrap gap-2">
@@ -224,10 +273,7 @@ export function BrowseView({
           {(query || filter !== "all") && (
             <button
               type="button"
-              onClick={() => {
-                setQuery("");
-                setFilter("all");
-              }}
+              onClick={resetSearch}
               className="rounded-full px-3 py-1.5 text-xs font-semibold text-mist-400 hover:text-mist-100"
             >
               Reset
@@ -236,41 +282,17 @@ export function BrowseView({
         </div>
       </header>
 
-      <details className="group rounded-2xl bg-ink-900/60 p-4 sm:p-5" open={books.length === 0}>
-        <summary className="flex cursor-pointer list-none items-center gap-2 text-sm font-bold text-mist-200">
-          <Upload className="h-4 w-4 text-mint-400" aria-hidden />
-          Add a book
-          <span className="ml-1 hidden text-xs font-normal text-mist-500 sm:inline">
-            TXT, Markdown, HTML, EPUB, DOCX or text-based PDF
-          </span>
-          <ChevronDown className="ml-auto h-4 w-4 text-mist-500 transition-transform group-open:rotate-180" aria-hidden />
-        </summary>
-        <div className="mt-4 max-w-md">
-          <UploadForm onUploaded={onUploaded} />
-        </div>
-      </details>
-
-      {shelf.length > 0 && filter === "all" && !deferredQuery && (
-        <section aria-labelledby="jump-back-heading">
-          <div className="mb-3 flex items-center gap-2">
-            <Sparkles className="h-5 w-5 text-mint-400" aria-hidden />
-            <h2 id="jump-back-heading" className="text-xl font-bold">
-              Jump back in
-            </h2>
+      {uploadOpen && (
+        <section className="rounded-2xl bg-ink-900/60 p-4 sm:p-5">
+          <div className="mb-4 flex items-center gap-2 text-sm font-bold text-mist-200">
+            <Upload className="h-4 w-4 text-mint-400" aria-hidden />
+            Add a book
+            <span className="ml-1 hidden text-xs font-normal text-mist-500 sm:inline">
+              TXT, Markdown, HTML, EPUB, DOCX or text-based PDF
+            </span>
           </div>
-          <div className="rail -mx-1 gap-3 px-1 pb-1">
-            {shelf.map((book) => (
-              <div key={book.id} className="w-40 shrink-0 sm:w-44">
-                <BookCard
-                  book={book}
-                  playing={playingBookId === book.id}
-                  inLibrary
-                  onOpen={() => onOpen(book.id)}
-                  onPlay={() => onPlay(book.id)}
-                  onHide={() => onHide(book.id)}
-                />
-              </div>
-            ))}
+          <div className="max-w-md">
+            <UploadForm onUploaded={onUploaded} />
           </div>
         </section>
       )}
@@ -301,31 +323,6 @@ export function BrowseView({
         </section>
       )}
 
-      {books.length > 0 && filter === "all" && !deferredQuery && (
-        <section aria-labelledby="newest-heading">
-          <div className="mb-3 flex items-center gap-2">
-            <Sparkles className="h-5 w-5 text-mint-400" aria-hidden />
-            <h2 id="newest-heading" className="text-xl font-bold">
-              Latest additions
-            </h2>
-          </div>
-          <div className="rail -mx-1 gap-3 px-1 pb-1">
-            {books.slice(0, 8).map((book) => (
-              <div key={book.id} className="w-40 shrink-0 sm:w-44">
-                <BookCard
-                  book={book}
-                  playing={playingBookId === book.id}
-                  inLibrary={libraryIds.has(book.id)}
-                  onOpen={() => onOpen(book.id)}
-                  onPlay={() => onPlay(book.id)}
-                  onHide={() => onHide(book.id)}
-                />
-              </div>
-            ))}
-          </div>
-        </section>
-      )}
-
       {books.length === 0 && !loading ? (
         <section className="grid gap-6 rounded-2xl bg-gradient-to-br from-ink-850 to-ink-900 p-6 sm:p-10">
           <div>
@@ -336,26 +333,22 @@ export function BrowseView({
             <p className="mt-2 max-w-md text-sm leading-relaxed text-mist-400">
               Upload an EPUB, DOCX, HTML, Markdown, TXT or text-based PDF with the
               <span className="font-semibold text-mist-200"> Add a book </span>
-              panel above. We’ll find the chapters, choose voices and prepare audio you
-              can play here.
+              button above, or search the public sources below. We’ll find the chapters,
+              choose voices and prepare audio you can play here.
             </p>
           </div>
         </section>
-      ) : filtered.length === 0 ? (
+      ) : filtered.length === 0 && !deferredQuery ? (
         <div className="flex flex-col items-center rounded-2xl border border-dashed border-ink-700 px-6 py-16 text-center">
           <SearchX className="h-8 w-8 text-mist-500" aria-hidden />
           <h2 className="mt-3 text-lg font-bold">No matches</h2>
           <p className="mt-1 max-w-sm text-sm text-mist-400">
-            Nothing in the catalogue matches that search. Try a different title, author or
-            filter.
+            Nothing in the catalogue matches those filters. Try a different filter.
           </p>
           <button
             type="button"
             className="btn-ghost mt-4"
-            onClick={() => {
-              setQuery("");
-              setFilter("all");
-            }}
+            onClick={resetSearch}
           >
             Clear filters
           </button>
@@ -364,21 +357,59 @@ export function BrowseView({
         <section aria-labelledby="catalogue-heading">
           <div className="mb-3 flex items-baseline justify-between gap-4">
             <h2 id="catalogue-heading" className="text-xl font-bold">
-              {filter === "shelf" ? "On your shelf" : filter === "processing" ? "Preparing" : "All books"}
+              {deferredQuery
+                ? "Search results"
+                : filter === "shelf" ? "On your shelf" : filter === "processing" ? "Preparing" : "All books"}
             </h2>
             <span className="text-xs text-mist-500">
-              {filtered.length} {filtered.length === 1 ? "title" : "titles"}
+              {filtered.length} in your library
+              {sourcesForQuery && sourceResults.length > 0
+                ? ` · ${sourceResults.length} from the internet`
+                : ""}
             </span>
           </div>
-          <BookGrid
-            books={filtered}
-            loading={loading}
-            playingBookId={playingBookId}
-            libraryIds={libraryIds}
-            onOpen={onOpen}
-            onPlay={onPlay}
-            onHide={onHide}
-          />
+          {filtered.length > 0 ? (
+            <BookGrid
+              books={filtered}
+              loading={loading}
+              playingBookId={playingBookId}
+              libraryIds={libraryIds}
+              onOpen={onOpen}
+              onPlay={onPlay}
+              onHide={onHide}
+            />
+          ) : (
+            <p className="rounded-2xl border border-dashed border-ink-700 px-6 py-10 text-center text-sm text-mist-400">
+              No books in your library match “{query.trim()}”. Press Search to look in the
+              public sources.
+            </p>
+          )}
+
+          {sourcesForQuery && (sourceBusy || sourceError || sourceResults.length > 0) && (
+            <div className="mt-6">
+              <div className="mb-2 flex items-center gap-2 text-xs font-semibold uppercase tracking-[0.16em] text-mist-400">
+                From the internet
+                {sourceBusy && <Loader2 className="h-3 w-3 animate-spin" aria-hidden />}
+              </div>
+              {sourceError && <p className="mb-2 text-xs text-rose-400">{sourceError}</p>}
+              {sourceResults.length > 0 && (
+                <ul className="space-y-2">
+                  {sourceResults.map((result) => (
+                    <SourceResultRow
+                      key={`${result.source}:${result.identifier}`}
+                      result={result}
+                      busy={importing.has(`${result.source}:${result.identifier}`)}
+                      failed={failedImports.has(`${result.source}:${result.identifier}`)}
+                      onImport={() => void importSource(result)}
+                    />
+                  ))}
+                </ul>
+              )}
+              {!sourceBusy && !sourceError && sourceResults.length === 0 && (
+                <p className="text-xs text-mist-500">No internet matches.</p>
+              )}
+            </div>
+          )}
         </section>
       )}
 
@@ -390,7 +421,8 @@ export function BrowseView({
             </h2>
             <p className="mt-1 text-sm text-mist-400">
               Public-domain books from Project Gutenberg, Open Library and the Internet
-              Archive. Import one and it joins the catalogue above.
+              Archive. Search above finds them together with your library; import one and
+              it joins the catalogue.
             </p>
           </div>
         </div>
@@ -401,40 +433,6 @@ export function BrowseView({
                     importing={importing} failed={failedImports} onImport={importSource} />
         <SourceRail title="Latest public releases" results={highlights?.latest ?? []}
                     importing={importing} failed={failedImports} onImport={importSource} />
-
-        <div className="rounded-2xl bg-ink-900/60 p-4 sm:p-5">
-          <form onSubmit={(event) => void searchSources(event)} className="flex flex-wrap gap-2">
-            <input
-              className="field min-w-0 flex-1"
-              placeholder="Search Project Gutenberg, Open Library or Internet Archive…"
-              aria-label="Search public book sources"
-              value={sourceQuery}
-              onChange={(event) => setSourceQuery(event.target.value)}
-            />
-            <button className="btn" type="submit" disabled={sourceBusy || !sourceQuery.trim()}>
-              {sourceBusy ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> : <Search className="h-4 w-4" aria-hidden />}
-              Search sources
-            </button>
-          </form>
-          <p className="mt-2 text-xs text-mist-500">
-            Internet results come from external public catalogues. Importing downloads the
-            edition and prepares it here; local books above are already prepared.
-          </p>
-          {sourceError && <p className="mt-3 text-xs text-rose-400">{sourceError}</p>}
-          {sourceResults.length > 0 && (
-            <ul className="mt-4 space-y-2">
-              {sourceResults.map((result) => (
-                <SourceResultRow
-                  key={`${result.source}:${result.identifier}`}
-                  result={result}
-                  busy={importing.has(`${result.source}:${result.identifier}`)}
-                  failed={failedImports.has(`${result.source}:${result.identifier}`)}
-                  onImport={() => void importSource(result)}
-                />
-              ))}
-            </ul>
-          )}
-        </div>
       </section>
     </div>
   );

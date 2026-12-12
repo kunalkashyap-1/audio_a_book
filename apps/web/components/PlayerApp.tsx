@@ -915,7 +915,7 @@ export function PlayerApp() {
           className="hero-tint min-h-0 flex-1 overflow-y-auto transition-[background] duration-700"
           style={{ "--hero-hue": heroHue } as React.CSSProperties}
         >
-          <div className="mx-auto w-full max-w-[1400px] px-4 pb-40 pt-2 sm:px-6 lg:px-8">
+          <div className={`mx-auto w-full max-w-[1400px] px-4 pt-2 sm:px-6 lg:px-8 ${playingId ? "pb-40" : "pb-10"}`}>
             {error && (
               <div className="sticky top-0 z-20 mb-4 flex items-center justify-between gap-3 rounded-lg border border-rose-400/40 bg-rose-950/90 px-4 py-2 text-sm text-rose-300 backdrop-blur">
                 <span>{error}</span>
@@ -997,6 +997,7 @@ export function PlayerApp() {
 
       <PlayerBar
         playing={playing}
+        visible={playingId !== null}
         coverUrl={coverUrl}
         nowState={nowState}
         progressPct={progressPct}
