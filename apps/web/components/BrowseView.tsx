@@ -128,21 +128,33 @@ export function BrowseView({
   // even when the live event stream is unavailable.
   const followImport = async (jobId: string, key: string) => {
     let state = "queued";
+    let jobError = "";
     for (let attempt = 0; attempt < 30; attempt += 1) {
       await new Promise((resolve) => window.setTimeout(resolve, 2000));
       try {
-        state = (await api.job(jobId)).state;
+        const job = await api.job(jobId);
+        state = job.state;
+        const message = job.error?.message;
+        jobError = typeof message === "string" ? message : "";
       } catch {
         continue; // transient failure: keep waiting until the cap
       }
       if (state !== "queued" && state !== "running") break;
     }
-    if (state === "succeeded" || state === "queued" || state === "running") {
+    if (state === "succeeded") {
       onImported();
       return;
     }
+    if (state === "queued" || state === "running") {
+      // Still working after the cap: refresh what exists, but say so instead of
+      // pretending the book is ready (or that it failed).
+      onImported();
+      setSourceError(
+        "Still preparing this book. It will appear in your library when ready.");
+      return;
+    }
     setFailedImports((current) => new Set(current).add(key));
-    setSourceError("This edition could not be imported. Try another source.");
+    setSourceError(jobError || "This edition could not be imported. Try another source.");
   };
 
   const importSource = async (result: CatalogueResult) => {
