@@ -630,7 +630,13 @@ def test_book_budget_stops_render(settings, engine) -> None:
     assert job["error"]["code"] == "budget_exceeded"
 
 
-def test_system_status_reports_host_storage_and_worker(open_settings) -> None:
+def test_system_status_reports_host_storage_and_worker(open_settings, monkeypatch) -> None:
+    import services.api.services.admin as admin_service
+
+    # Deterministic: a real worker may be listening on the metrics port on this host.
+    monkeypatch.setattr(admin_service, "_worker_status",
+                        lambda _settings: {"online": False, "state": None,
+                                           "model_loaded": None, "rss_bytes": None})
     client = make_client(open_settings)
     r = client.get("/api/v1/admin/system")
     assert r.status_code == 200, r.text

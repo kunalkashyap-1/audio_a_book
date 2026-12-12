@@ -473,11 +473,22 @@ def test_provider_chain_default_is_fake(settings) -> None:
     assert chain[0].model_id == "fake-formant"
 
 
-def test_provider_chain_auto_prefers_kokoro_but_falls_back(monkeypatch, settings) -> None:
+def test_provider_chain_auto_prefers_a_real_engine_but_falls_back(
+        monkeypatch, settings) -> None:
+    """`auto` takes the first engine that starts, and still builds without one."""
     monkeypatch.setenv("AAB_PROVIDER_CHAIN", "auto")
+    # No real engine can start here: the chain must still end in the fake instead of
+    # failing (and must not reach for a model download).
+    monkeypatch.setattr("aab_providers.supertonic3.Supertonic3Provider", _BoomProvider)
+    monkeypatch.setattr("aab_providers.kokoro.KokoroProvider", _BoomProvider)
     chain = build_provider_chain(settings)
     assert chain
-    assert chain[0].model_id in {"kokoro-82m", "fake-formant"}
+    assert chain[0].is_fake
+
+    # A real engine that can start is preferred over the fake.
+    monkeypatch.setattr("aab_providers.supertonic3.Supertonic3Provider", _WorkingReal)
+    chain = build_provider_chain(settings)
+    assert chain and not chain[0].is_fake
 
 
 def test_provider_router_synthesize_and_health() -> None:
@@ -510,6 +521,10 @@ class _WorkingReal(FakeProvider):
     id = "kokoro"
     model_id = "kokoro-82m"
     model_version = "1"
+
+    def __init__(self, settings=None, **_options) -> None:
+        # The chain builder passes device/model_dir/steps to real engines.
+        super().__init__(settings)
 
 
 class _BoomProvider:
