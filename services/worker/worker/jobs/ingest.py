@@ -26,6 +26,7 @@ from aab_llm.characters import (CastCandidate, LLMCharacter, ResolvedCast,
 from aab_llm.ocr import OcrError, ocr_provider_from_settings
 from aab_llm.parse_scanned import (ScannedStructure, detect_structure, iter_chapters,
                                    parse_scanned_pdf)
+from aab_llm.titles import apply_chapter_titles, clean_chapter_titles
 from aab_providers import UnsupportedLanguage, require_supported_languages
 from aab_story import (Unit, analyse_chapter, collect_cast_context, dialogue_certainty,
                        extract_cast, extract_scenes, extract_summary, infer_genders,
@@ -431,6 +432,12 @@ def _ingest_parsed(engine: sa.Engine, settings, work: dict, revision_id: str,
             Chapter(title=chapter.title, text=spelled.text, confidence=chapter.confidence,
                     pov_label=chapter.pov_label, part=chapter.part,
                     structure_source=chapter.structure_source))
+    if getattr(settings, "llm_chapter_titles", "auto") != "off":
+        names = clean_chapter_titles(cleaned_chapters, clients.chapters,
+                                     language=work["language"])
+        if names:
+            cleaned_chapters = apply_chapter_titles(cleaned_chapters, names)
+            log.info("chapter titles %s: %d renamed", revision_id, len(names))
     parsed = ParsedBook(title=parsed.title, language=parsed.language,
                         chapters=cleaned_chapters, parser_version=parsed.parser_version,
                         characters=parsed.characters, cover=parsed.cover)

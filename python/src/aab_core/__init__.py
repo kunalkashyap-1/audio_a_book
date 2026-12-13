@@ -320,6 +320,9 @@ class Settings:
     # real characters and supplies voice persona hints. auto skips it with no provider,
     # required fails ingest instead, off keeps the legacy heuristic cast.
     llm_verify_cast: str = "auto"             # AAB_LLM_VERIFY_CAST: auto | required | off
+    # Printed chapter names completed/cleaned by the `chapters` route after parsing.
+    # auto = one compact call per text-layer book when a route exists; off = parser titles.
+    llm_chapter_titles: str = "auto"          # AAB_LLM_CHAPTER_TITLES: auto | off
     cast_verify_limit: int = 24               # AAB_CAST_VERIFY_LIMIT
     cast_context_snippets: int = 2            # AAB_CAST_CONTEXT_SNIPPETS
     persona_voices: bool = True               # AAB_PERSONA_VOICES (disable → rotation)
@@ -413,6 +416,8 @@ class Settings:
             character_search_limit=_int_env("AAB_CHARACTER_SEARCH_LIMIT", 10),
             llm_verify_cast=_choice_env("AAB_LLM_VERIFY_CAST", "auto",
                                         ("auto", "required", "off")),
+            llm_chapter_titles=_choice_env("AAB_LLM_CHAPTER_TITLES", "auto",
+                                           ("auto", "off")),
             cast_verify_limit=_int_env("AAB_CAST_VERIFY_LIMIT", 24),
             cast_context_snippets=_int_env("AAB_CAST_CONTEXT_SNIPPETS", 2),
             persona_voices=os.environ.get("AAB_PERSONA_VOICES", "on").lower()

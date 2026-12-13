@@ -252,7 +252,56 @@ God knows why she smiled. Elizabeth laughed and Darcy looked away.
         "Base voice", "Elizabeth Harding", "Darcy"}
     assert "Elizabeth Harding" in speaker_names
     assert client.calls, "the final cast went through the LLM verifier"
-    assert "even god would say" in client.calls[0].lower()
+    assert any("even god would say" in str(call).lower() for call in client.calls)
+
+
+def test_llm_chapter_titles_are_stored(engine, settings, tmp_path, monkeypatch) -> None:
+    text = """CHAPTER I
+
+Down the Rabbit-Hole
+
+Alice was beginning to get very tired of sitting by her sister on the bank
+and of having nothing to do.
+
+CHAPTER II
+
+The Pool of Tears
+
+"Curiouser and curiouser!" cried Alice, and she was so much surprised that
+she forgot how to speak good English.
+"""
+    source = tmp_path / "titles.txt"
+    source.write_text(text)
+
+    class TitlingClient:
+        available = True
+
+        def __init__(self):
+            self.calls = []
+
+        def chat_json(self, messages, **kwargs):
+            self.calls.append(messages)
+            return {
+                "chapters": [{"index": 0, "name": "Down the Rabbit-Hole"},
+                             {"index": 1, "name": "The Pool of Tears"}],
+                "decisions": [],
+                "additional_characters": [],
+            }
+
+    client = TitlingClient()
+    from services.worker.worker.jobs import ingest as ingest_job
+    monkeypatch.setattr(
+        ingest_job, "_resolve_clients",
+        lambda engine, loaded: ingest_job._Clients(
+            vision=client, chapters=client, cast=client, stamp="test"))
+    seeded = seed_book(engine, settings, source)
+    drain(engine, settings.worker_id, HANDLERS, settings)
+
+    with engine.connect() as conn:
+        titles = [row["title"] for row in db.list_chapters(
+            conn, seeded["work"]["id"])]
+    assert titles == ["Chapter I: Down the Rabbit-Hole",
+                      "Chapter II: The Pool of Tears"]
 
 
 def test_render_produces_a_playable_manifest(engine, settings, sample_path) -> None:
