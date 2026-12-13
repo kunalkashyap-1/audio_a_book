@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
-import { BookOpen, Headphones, Loader2, Search, SearchX, Upload } from "lucide-react";
+import { BookOpen, Check, Headphones, Loader2, Search, SearchX, Upload, X } from "lucide-react";
 import type { BookSummary, CatalogueHighlights, CatalogueResult } from "@aab/contracts";
 import { api, messageOf } from "@/lib/api";
 import { BookCard } from "./BookCard";
@@ -9,6 +9,9 @@ import { BookGrid } from "./BookGrid";
 import { UploadForm } from "./UploadForm";
 
 type Filter = "all" | "public" | "shelf" | "processing";
+
+/** Per-source import lifecycle: in flight, done, failed, or still preparing. */
+type ImportState = "busy" | "added" | "failed" | "pending";
 
 type Props = {
   books: BookSummary[];
@@ -60,8 +63,9 @@ export function BrowseView({
   const [sourceTerm, setSourceTerm] = useState("");
   const [sourceBusy, setSourceBusy] = useState(false);
   const [sourceError, setSourceError] = useState("");
-  const [importing, setImporting] = useState<Set<string>>(() => new Set());
-  const [failedImports, setFailedImports] = useState<Set<string>>(() => new Set());
+  const [importStates, setImportStates] = useState<Record<string, ImportState>>({});
+  const [importProgress, setImportProgress] = useState<Record<string, string>>({});
+  const [notice, setNotice] = useState("");
   const [highlights, setHighlights] = useState<CatalogueHighlights | null>(null);
   const [uploadOpen, setUploadOpen] = useState(false);
   // Monotonic id so a slow internet response for an older term cannot overwrite the
@@ -113,20 +117,36 @@ export function BrowseView({
     return () => window.clearTimeout(timer);
   }, [query, sourceTerm, runSourceSearch]);
 
-  const resetSearch = () => {
+  const clearQuery = () => {
     searchSeq.current += 1;
     setQuery("");
-    setFilter("all");
     setSourceResults([]);
     setSourceTerm("");
     setSourceBusy(false);
     setSourceError("");
   };
 
+  const resetSearch = () => {
+    clearQuery();
+    setFilter("all");
+    setNotice("");
+  };
+
+  const markImport = (key: string, state: ImportState) => {
+    setImportStates((current) => ({ ...current, [key]: state }));
+  };
+
+  const clearImportProgress = (key: string) => {
+    setImportProgress((current) => {
+      const next = { ...current };
+      delete next[key];
+      return next;
+    });
+  };
+
   // The import endpoint only queues work; the worker creates the book a few
-  // seconds later. Follow the job so the new title appears as soon as it exists,
-  // even when the live event stream is unavailable.
-  const followImport = async (jobId: string, key: string) => {
+  // seconds later. Follow the job so the row shows progress and the outcome.
+  const followImport = async (jobId: string, key: string, title: string) => {
     let state = "queued";
     let jobError = "";
     for (let attempt = 0; attempt < 30; attempt += 1) {
@@ -136,30 +156,40 @@ export function BrowseView({
         state = job.state;
         const message = job.error?.message;
         jobError = typeof message === "string" ? message : "";
+        if (job.total > 0) {
+          setImportProgress((current) => ({
+            ...current,
+            [key]: `${job.progress}/${job.total}`,
+          }));
+        }
       } catch {
         continue; // transient failure: keep waiting until the cap
       }
       if (state !== "queued" && state !== "running") break;
     }
+    clearImportProgress(key);
     if (state === "succeeded") {
+      markImport(key, "added");
+      setNotice(`“${title}” is in your library.`);
       onImported();
       return;
     }
     if (state === "queued" || state === "running") {
-      // Still working after the cap: refresh what exists, but say so instead of
+      // Still working after the cap: keep the row disabled and say so instead of
       // pretending the book is ready (or that it failed).
+      markImport(key, "pending");
       onImported();
       setSourceError(
         "Still preparing this book. It will appear in your library when ready.");
       return;
     }
-    setFailedImports((current) => new Set(current).add(key));
+    markImport(key, "failed");
     setSourceError(jobError || "This edition could not be imported. Try another source.");
   };
 
   const importSource = async (result: CatalogueResult) => {
     const key = `${result.source}:${result.identifier}`;
-    setImporting((current) => new Set(current).add(key));
+    markImport(key, "busy");
     setSourceError("");
     try {
       const queued = await api.importCatalogue(result.source, result.identifier, {
@@ -169,20 +199,16 @@ export function BrowseView({
       });
       if (queued.restored || !queued.job_id) {
         // The existing copy is back on the shelf; there is no job to wait for.
+        markImport(key, "added");
+        setNotice(`“${result.title}” is in your library.`);
         onImported();
       } else {
-        void followImport(queued.job_id, key);
+        void followImport(queued.job_id, key, result.title);
       }
     } catch (err) {
       // Do not leave an Import button that can only fail again this session.
-      setFailedImports((current) => new Set(current).add(key));
+      markImport(key, "failed");
       setSourceError(messageOf(err));
-    } finally {
-      setImporting((current) => {
-        const next = new Set(current);
-        next.delete(key);
-        return next;
-      });
     }
   };
 
@@ -228,28 +254,39 @@ export function BrowseView({
             </p>
           </div>
           <div className="flex w-full items-center gap-2 sm:w-auto">
-            <label className="relative min-w-0 flex-1 sm:w-80 sm:flex-none">
+            <div className="relative min-w-0 flex-1 sm:w-80 sm:flex-none">
               <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-mist-500" aria-hidden />
               <input
-                className="field !rounded-full !border-transparent !bg-ink-850 !py-2.5 !pl-9 !pr-9"
+                className={`field !rounded-full !border-transparent !bg-ink-850 !py-2.5 !pl-9 ${
+                  query ? "!pr-16" : "!pr-9"
+                }`}
                 placeholder="Search your library and the internet…"
                 aria-label="Search your library and public book sources"
                 value={query}
                 onChange={(event) => {
                   setQuery(event.target.value);
-                  if (!event.target.value.trim()) {
-                    searchSeq.current += 1;
-                    setSourceResults([]);
-                    setSourceTerm("");
-                    setSourceBusy(false);
-                    setSourceError("");
-                  }
+                  if (!event.target.value.trim()) clearQuery();
                 }}
               />
               {sourceBusy && (
-                <Loader2 className="absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 animate-spin text-mist-400" aria-hidden />
+                <Loader2
+                  className={`absolute top-1/2 h-4 w-4 -translate-y-1/2 animate-spin text-mist-400 ${
+                    query ? "right-9" : "right-3"
+                  }`}
+                  aria-hidden
+                />
               )}
-            </label>
+              {query && (
+                <button
+                  type="button"
+                  onClick={clearQuery}
+                  aria-label="Clear search"
+                  className="absolute right-2 top-1/2 grid h-7 w-7 -translate-y-1/2 place-items-center rounded-full text-mist-400 transition-colors hover:bg-ink-800 hover:text-mist-100"
+                >
+                  <X className="h-4 w-4" aria-hidden />
+                </button>
+              )}
+            </div>
             <button
               type="button"
               className="btn-ghost shrink-0 !px-3 sm:!px-4"
@@ -293,6 +330,32 @@ export function BrowseView({
           )}
         </div>
       </header>
+
+      {notice && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex flex-wrap items-center gap-2 rounded-xl border border-mint-400/30 bg-mint-400/10 px-4 py-2.5 text-sm text-mist-200"
+        >
+          <Check className="h-4 w-4 shrink-0 text-mint-400" aria-hidden />
+          <span className="min-w-0 flex-1">{notice}</span>
+          <button
+            type="button"
+            onClick={resetSearch}
+            className="text-xs font-semibold text-mint-300 hover:text-mint-200"
+          >
+            Clear search
+          </button>
+          <button
+            type="button"
+            onClick={() => setNotice("")}
+            aria-label="Dismiss"
+            className="rounded-full p-1 text-mist-400 transition-colors hover:text-mist-100"
+          >
+            <X className="h-4 w-4" aria-hidden />
+          </button>
+        </div>
+      )}
 
       {uploadOpen && (
         <section className="rounded-2xl bg-ink-900/60 p-4 sm:p-5">
@@ -410,8 +473,8 @@ export function BrowseView({
                     <SourceResultRow
                       key={`${result.source}:${result.identifier}`}
                       result={result}
-                      busy={importing.has(`${result.source}:${result.identifier}`)}
-                      failed={failedImports.has(`${result.source}:${result.identifier}`)}
+                      state={importStates[`${result.source}:${result.identifier}`]}
+                      progress={importProgress[`${result.source}:${result.identifier}`]}
                       onImport={() => void importSource(result)}
                     />
                   ))}
@@ -440,11 +503,11 @@ export function BrowseView({
         </div>
 
         <SourceRail title="Hot right now" results={highlights?.hot ?? []}
-                    importing={importing} failed={failedImports} onImport={importSource} />
+                    states={importStates} progress={importProgress} onImport={importSource} />
         <SourceRail title="Trending now" results={highlights?.trending ?? []}
-                    importing={importing} failed={failedImports} onImport={importSource} />
+                    states={importStates} progress={importProgress} onImport={importSource} />
         <SourceRail title="Latest public releases" results={highlights?.latest ?? []}
-                    importing={importing} failed={failedImports} onImport={importSource} />
+                    states={importStates} progress={importProgress} onImport={importSource} />
       </section>
     </div>
   );
@@ -455,14 +518,14 @@ export function BrowseView({
 function SourceRail({
   title,
   results,
-  importing,
-  failed,
+  states,
+  progress,
   onImport,
 }: {
   title: string;
   results: CatalogueResult[];
-  importing: Set<string>;
-  failed: Set<string>;
+  states: Record<string, ImportState>;
+  progress: Record<string, string>;
   onImport: (result: CatalogueResult) => void;
 }) {
   if (results.length === 0) return null;
@@ -477,8 +540,8 @@ function SourceRail({
           <SourceResultRow
             key={`${result.source}:${result.identifier}`}
             result={result}
-            busy={importing.has(`${result.source}:${result.identifier}`)}
-            failed={failed.has(`${result.source}:${result.identifier}`)}
+            state={states[`${result.source}:${result.identifier}`]}
+            progress={progress[`${result.source}:${result.identifier}`]}
             onImport={() => onImport(result)}
           />
         ))}
@@ -490,16 +553,19 @@ function SourceRail({
 /** Compact source card: cover, provider badge, title, author and a one-line teaser. */
 function SourceResultRow({
   result,
-  busy,
-  failed,
+  state,
+  progress,
   onImport,
 }: {
   result: CatalogueResult;
-  busy: boolean;
-  failed: boolean;
+  state?: ImportState;
+  progress?: string;
   onImport: () => void;
 }) {
   const [coverBroken, setCoverBroken] = useState(false);
+  const busy = state === "busy" || state === "pending";
+  const added = state === "added";
+  const failed = state === "failed";
   return (
     <li className="flex items-center gap-3 rounded-lg bg-ink-950/50 p-3">
       {result.cover_url && !coverBroken ? (
@@ -537,12 +603,34 @@ function SourceResultRow({
       </div>
       <button
         type="button"
-        className="btn-ghost !px-3 !py-1.5 !text-xs"
-        disabled={busy || failed}
+        className="btn-ghost inline-flex min-w-28 items-center justify-center gap-1.5 whitespace-nowrap !px-3 !py-1.5 !text-xs"
+        disabled={busy || added || failed}
         onClick={onImport}
-        title={failed ? "This edition could not be imported" : undefined}
+        title={
+          failed
+            ? "This edition could not be imported"
+            : added
+              ? "Already in your library"
+              : state === "pending"
+                ? "Still preparing - it will appear in your library"
+                : undefined
+        }
       >
-        {failed ? "Unavailable" : busy ? "Importing…" : "Import"}
+        {added ? (
+          <>
+            <Check className="h-3.5 w-3.5" aria-hidden />
+            In library
+          </>
+        ) : failed ? (
+          "Unavailable"
+        ) : busy ? (
+          <>
+            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
+            {progress ? `Preparing ${progress}` : "Preparing…"}
+          </>
+        ) : (
+          "Import"
+        )}
       </button>
     </li>
   );
