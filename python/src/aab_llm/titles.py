@@ -57,6 +57,23 @@ _TITLE_WORD = re.compile(r"[A-Za-z][A-Za-z'’\-]+")
 _STOPWORDS = frozenset(
     "the a an and or of to in on for with by from at as is are was were be been it "
     "its this that these those his her their your our my not no".split())
+# Printed under a title, these are genre labels rather than part of the name.
+_GENERIC_SUFFIXES = frozenset(
+    {"a story", "a novel", "a tale", "a play", "an episode", "a romance", "a novella"})
+
+
+def _ocr_suspect(text: str) -> bool:
+    """A mostly-uppercase heading with a lowercase run or digits is OCR-damaged.
+
+    The model is allowed to repair those (TfflRD -> Third, fflSTORY -> Story); the
+    word-traceability guard would otherwise reject the repair it asked for.
+    """
+    letters = [char for char in text if char.isalpha()]
+    if not letters:
+        return False
+    upper = sum(char.isupper() for char in letters) / len(letters)
+    return upper >= 0.6 and (any(char.islower() for char in letters)
+                            or any(char.isdigit() for char in text))
 
 
 def _norm(value: str) -> str:
@@ -151,6 +168,10 @@ def _traceable(name: str, item: dict) -> bool:
     worse than keeping the model's answer.
     """
     text = _norm(_supplied(item))
+    # Only a damaged *heading* licenses free OCR repair; an all-caps subtitle is not
+    # proof that the model may add words the book never printed.
+    if _ocr_suspect(str(item.get("heading") or "")):
+        return True
     tokens = text.split()
     compact = text.replace(" ", "")
     for word in _TITLE_WORD.findall(name):
@@ -251,8 +272,13 @@ def _join_title(heading: str, name: str) -> str:
         return name
     if printed in head:
         return heading
-    if printed.startswith(head) or head.startswith(printed):
-        return name if len(printed) >= len(head) else heading
+    if printed.startswith(head):
+        suffix = printed[len(head):].strip()
+        if suffix in _GENERIC_SUFFIXES:
+            return heading
+        return name
+    if head.startswith(printed):
+        return heading
     if _GENERIC_HEADING.match((heading or "").strip()):
         label = re.sub(r"^([A-Za-z]+)", lambda match: match.group(1).capitalize(), heading)
         return f"{label.rstrip('.: ')}: {name}"

@@ -26,6 +26,7 @@ from aab_llm.characters import (CastCandidate, LLMCharacter, ResolvedCast,
 from aab_llm.ocr import OcrError, ocr_provider_from_settings
 from aab_llm.parse_scanned import (ScannedStructure, detect_structure, iter_chapters,
                                    parse_scanned_pdf)
+from aab_llm.structure import resolve_book_structure
 from aab_llm.titles import apply_chapter_titles, clean_chapter_titles
 from aab_providers import UnsupportedLanguage, require_supported_languages
 from aab_story import (Unit, analyse_chapter, collect_cast_context, dialogue_certainty,
@@ -107,6 +108,23 @@ class _GuardedOcr:
         return self._provider.ocr_page(pdf_path, page_number)
 
 
+def _structure_resolver(client: ChatClient | None, settings, language: str):
+    """Optional outline planner handed to the pure splitter.
+
+    The splitter calls it only when the rule split looks suspicious, and keeps its own
+    result when the planner returns None or fails.
+    """
+    if client is None or not getattr(client, "available", True):
+        return None
+    if getattr(settings, "llm_structure", "auto") == "off":
+        return None
+
+    def resolve(text: str):
+        return resolve_book_structure(text, client, language=language)
+
+    return resolve
+
+
 def handle(engine: sa.Engine, job: dict, settings) -> None:
     killswitch.ensure_allowed(engine)
     ensure_media_bytes(settings)
@@ -127,7 +145,9 @@ def handle(engine: sa.Engine, job: dict, settings) -> None:
 
     parsed = None
     try:
-        parsed = parse(source.name, source.read_bytes(), work["language"])
+        parsed = parse(source.name, source.read_bytes(), work["language"],
+                       structure_resolver=_structure_resolver(
+                           clients.chapters, settings, work["language"]))
     except AabError as exc:
         # No text layer (a scan): read the front matter first, insert the chapter list,
         # then stream chapter bodies in. Fall back to the legacy full-book OCR path

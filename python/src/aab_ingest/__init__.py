@@ -27,8 +27,9 @@ from .frontmatter import front_matter_end, strip_known_boilerplate
 from .headings import HEADING_WORDS as _HEADING_WORDS
 from .hygiene import (CleanedText, DiffLog, HygieneNote, clean_chapter_text,
                      correct_spellings, page_furniture_lines)
+from .structure import needs_structure_review
 
-from aab_core import InvalidInput, normalise_speech_text, normalise_text
+from aab_core import InvalidInput, Paused, normalise_speech_text, normalise_text
 
 if TYPE_CHECKING:
     from aab_llm.characters import LLMCharacter
@@ -327,21 +328,23 @@ def detect_format(filename: str, content: bytes) -> str:
     raise InvalidInput(f"unsupported format: {suffix or 'unknown'}")
 
 
-def parse(filename: str, content: bytes, language: str = "en") -> ParsedBook:
+def parse(filename: str, content: bytes, language: str = "en",
+          structure_resolver=None) -> ParsedBook:
     fmt = detect_format(filename, content)
     if fmt == "epub":
         return parse_epub(content, language)
     if fmt == "docx":
-        return parse_docx(content, language)
+        return parse_docx(content, language, structure_resolver=structure_resolver)
     if fmt == "pdf":
-        return parse_pdf(content, language)
+        return parse_pdf(content, language, structure_resolver=structure_resolver)
     text = content.decode("utf-8", errors="replace")
     if fmt == "html":
         text = html_to_text(text)
     elif PurePosixPath(filename.lower()).suffix in {".md", ".markdown"}:
         text = markdown_to_text(text)
     return ParsedBook(title=None, language=language,
-                      chapters=split_chapters(normalise_text(text)))
+                      chapters=split_chapters(normalise_text(text),
+                                              structure_resolver=structure_resolver))
 
 
 # ---------------------------------------------------------------- metadata preview
@@ -636,11 +639,32 @@ def display_title(raw: str) -> str:
     return _ROMAN_TOKEN.sub(_numeral, title)
 
 
-def split_chapters(text: str) -> list[Chapter]:
+def split_chapters(text: str, structure_resolver=None) -> list[Chapter]:
+    """Split a document into chapters.
+
+    ``structure_resolver`` is an optional callable ``(text) -> list[Chapter] | None``
+    supplied by the caller (the worker wires it to the LLM outline planner). It runs
+    only when the rule split looks suspicious, and its answer is validated by the
+    caller-side planner; any failure keeps the deterministic result.
+    """
     text = strip_known_boilerplate(strip_gutenberg(normalise(text)))
     if not text:
         raise InvalidInput("document is empty")
+    chapters = _split_normalized(text)
+    if structure_resolver is not None:
+        try:
+            if needs_structure_review(chapters, text):
+                planned = structure_resolver(text)
+                if planned:
+                    return planned
+        except Paused:
+            raise
+        except Exception:
+            log.info("structure planner failed; keeping the rule split", exc_info=True)
+    return chapters
 
+
+def _split_normalized(text: str) -> list[Chapter]:
     lines = text.split("\n")
     front = front_matter_end(lines, is_heading=is_heading,
                              is_canonical=_canonical_heading)
@@ -1048,7 +1072,7 @@ def _first_heading(markup: str) -> str | None:
 
 # ---------------------------------------------------------------- docx
 
-def parse_docx(content: bytes, language: str = "en") -> ParsedBook:
+def parse_docx(content: bytes, language: str = "en", structure_resolver=None) -> ParsedBook:
     """Minimal DOCX reader (stdlib): paragraphs from ``word/document.xml``.
 
     Style-based headings are emitted as uppercased lines so ``split_chapters`` can see
@@ -1092,7 +1116,8 @@ def parse_docx(content: bytes, language: str = "en") -> ParsedBook:
         else:
             lines.append(text)
     return ParsedBook(title=None, language=language,
-                      chapters=split_chapters("\n\n".join(lines)),
+                      chapters=split_chapters("\n\n".join(lines),
+                                              structure_resolver=structure_resolver),
                       cover=_docx_cover(archive))
 
 
@@ -1124,7 +1149,7 @@ _SENTENCE_END = (".", ",", ";", ":", "!", "?")
 _DROP_CAP_LINE = re.compile(r"^[A-Za-z]$")
 
 
-def parse_pdf(content: bytes, language: str = "en") -> ParsedBook:
+def parse_pdf(content: bytes, language: str = "en", structure_resolver=None) -> ParsedBook:
     """Extract PDF text, preferring poppler (CID/hex fonts) over the stdlib reader.
 
     ``pdftotext`` reads the embedded text layer of a real digital PDF in ~1 s for a
@@ -1140,14 +1165,16 @@ def parse_pdf(content: bytes, language: str = "en") -> ParsedBook:
         if text_pages < max(1, int(0.3 * len(pages))):
             raise InvalidInput(_NO_PDF_TEXT)
         return ParsedBook(title=None, language=language,
-                          chapters=split_chapters("\n\n".join(pages)),
+                          chapters=split_chapters("\n\n".join(pages),
+                                                  structure_resolver=structure_resolver),
                           cover=_pdf_cover(content))
 
     pages = _pdf_page_texts(content)
     if not pages:
         raise InvalidInput(_NO_PDF_TEXT)
     return ParsedBook(title=None, language=language,
-                      chapters=split_chapters("\n\n".join(pages)),
+                      chapters=split_chapters("\n\n".join(pages),
+                                              structure_resolver=structure_resolver),
                       cover=_pdf_cover(content))
 
 

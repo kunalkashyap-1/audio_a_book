@@ -731,6 +731,7 @@ Validated against the real book: OCR of pages 1–5 returns the full chapter lis
 | `AAB_LLM_VERIFY_CAST` | `auto` | Final cast verification and the narration fallback: `auto` uses the LLM when configured and falls back conservatively, `required` fails on an unverified cast or an unresolved first-person speaker, `off` restores heuristic-only casting and the base voice |
 | `AAB_CAST_VERIFY_LIMIT` / `AAB_CAST_CONTEXT_SNIPPETS` | `24` / `2` | Max candidates per verification call; context windows per candidate |
 | `AAB_LLM_CHAPTER_TITLES` | `auto` | Complete and clean printed chapter names on the `chapters` route after parsing (one compact call per text-layer book; never blocks an import): `auto` or `off` |
+| `AAB_LLM_STRUCTURE` | `auto` | Outline-guided chapter planning when a rule split looks suspicious (Contents page, one giant chapter, fallback chunks): `auto` or `off`. The model reads the front matter; boundaries are still assigned deterministically |
 | `AAB_LLM_ATTRIBUTION` | `auto` | Chapter attribution: `auto` uses the `attribution` route and falls back to the deterministic rules, `required` fails the render instead, `off` skips the LLM pass entirely |
 | `AAB_ATTRIBUTION_CONTEXT_TOKENS` | `4096` | Last-resort input context when the provider exposes no window and the model registry has no hint |
 | `AAB_ATTRIBUTION_MAX_WINDOWS` | `40` | Hard cap on model calls/windows per chapter, so a bad chapter cannot loop |
