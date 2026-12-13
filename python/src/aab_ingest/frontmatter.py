@@ -47,6 +47,9 @@ MIN_BODY_WORDS = 40
 MIN_PROSE_WORDS = 25
 MIN_REMAINING_WORDS = 200
 MAX_DROP_FRACTION = 0.40
+# How far past a front-matter section to look for the heading that ends it. Keeps a
+# missing marker from skipping into the middle of the body (fail-open instead).
+FRONT_MATTER_WORDS = 2000
 
 
 @dataclass(frozen=True)
@@ -165,6 +168,28 @@ def _previous_content_line(lines: list[str], index: int,
     return None
 
 
+def _section_end(lines: list[str], start: int, skip: set[int],
+                 is_heading: _Heading) -> int | None:
+    """The first non-front heading after a front-matter section, if nearby.
+
+    ``PREFACE`` followed by prose and then ``FIRST NIGHT`` needs the heading to know
+    where the preface ends. Without one within the budget, keeping the text is safer
+    than guessing that the next paragraph is the body.
+    """
+    budget = FRONT_MATTER_WORDS
+    for i in range(start, len(lines)):
+        line = lines[i].strip()
+        if not line or i in skip:
+            continue
+        budget -= len(line.split())
+        if budget < 0:
+            return None
+        if (is_heading(line) and not _is_front_label(line)
+                and _at_boundary(lines, i, skip)):
+            return i
+    return None
+
+
 def _safe(start: int, reason: str, lines: list[str],
           furniture: set[int], total: int) -> FrontMatter:
     """Apply the fail-open guards: never lose most of the book to a bad guess."""
@@ -209,6 +234,13 @@ def front_matter_end(lines: list[str], *, is_heading: _Heading,
             continue
         start = first
         previous = _previous_content_line(lines, first, furniture)
+        if previous is not None and _is_front_label(lines[previous].strip()):
+            marker = _section_end(lines, first, furniture | toc, is_heading)
+            if marker is not None:
+                return _safe(marker, "section after front matter",
+                             lines, furniture, total)
+            # No marker: keep this paragraph instead of guessing that the next one
+            # is the body. A book with no headings at all cannot prove otherwise.
         if (previous is not None and is_heading(lines[previous].strip())
                 and not _is_front_label(lines[previous].strip())):
             # A title page is a block of heading-like lines ("THE BOOK" / "JANE DOE").

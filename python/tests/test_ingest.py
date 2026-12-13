@@ -394,6 +394,22 @@ def test_front_matter_trim_fails_open_for_a_huge_preface() -> None:
     assert "This preface explains" in chapters[0].text
 
 
+def test_no_heading_book_skips_a_preface_when_a_section_follows() -> None:
+    preface = " ".join(["This edition follows the first printing."] * 8)
+    body = " ".join(["The first night was cold and the river was still."] * 30)
+    chapters = split_chapters(f"PREFACE\n\n{preface}\n\nFIRST NIGHT\n\n{body}")
+    assert chapters[0].title == "First Night"
+    assert "This edition follows" not in chapters[0].text
+    assert chapters[0].text.startswith("The first night was cold")
+
+
+def test_no_heading_preface_without_a_marker_is_kept() -> None:
+    preface = " ".join(["The preface runs long."] * 300)
+    body = " ".join(["The story begins here."] * 300)
+    chapters = split_chapters(f"PREFACE\n\n{preface}\n\n{body}")
+    assert chapters[0].text.startswith("The preface runs long.")
+
+
 def test_parse_pdf_rejects_missing_text_layer() -> None:
     # A PDF with no text-layer strings looks scanned. `parse_pdf` itself rejects with a
     # clear message; the worker then OCRs the pages instead of failing the book.
