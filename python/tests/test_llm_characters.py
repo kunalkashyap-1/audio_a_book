@@ -4,9 +4,7 @@ from __future__ import annotations
 
 from aab_llm.characters import (CastCandidate, LLMCharacter, extract_characters,
                                 find_base_characters, merge_characters, resolve_cast)
-import pytest
-
-from aab_llm.provider import LLMAuthError, LLMTruncated
+from aab_llm.provider import LLMTruncated
 from aab_llm.websearch import SearchResult
 
 
@@ -266,50 +264,18 @@ def test_resolve_cast_single_truncated_name_falls_back_only_for_that_name() -> N
     assert result.characters[0].verified_by == "fallback"
 
 
-def test_gender_pass_fills_unknown_gender_and_aliases() -> None:
-    candidates = _named_candidates(["Addie", "Zade"])
-    client = FakeClient([
-        {"decisions": [_accepted("Addie", "unknown"), _accepted("Zade", "unknown")]},
-        {"characters": [
-            {"name": "Addie", "gender": "female", "gender_confidence": 0.82,
-             "aliases": ["Adeline"]},
-            {"name": "Zade", "gender": "m", "gender_confidence": 0.75},
-        ]},
-    ])
-    result = resolve_cast(candidates, client, sample_text="Addie and Zade spoke.")
-    by_name = {char.name: char for char in result.characters}
-    assert by_name["Addie"].persona["gender_presentation"] == "f"
-    assert by_name["Addie"].persona["gender_source"] == "llm"
-    assert by_name["Addie"].persona["gender_confidence"] == 0.82
-    assert "Adeline" in by_name["Addie"].aliases
-    assert by_name["Zade"].persona["gender_presentation"] == "m"
-    assert by_name["Zade"].persona["gender_source"] == "llm"
-    assert all(char.verified_by == "llm" for char in result.characters)
-    assert len(client.calls) == 2
 
 
-def test_gender_pass_splits_a_truncated_batch() -> None:
-    candidates = _named_candidates(["Addie", "Zade"])
-    client = FakeClient([
-        {"decisions": [_accepted("Addie", "unknown"), _accepted("Zade", "unknown")]},
-        LLMTruncated("budget"),
-        {"characters": [{"name": "Addie", "gender": "f", "gender_confidence": 0.8}]},
-        {"characters": [{"name": "Zade", "gender": "m", "gender_confidence": 0.8}]},
-    ])
-    result = resolve_cast(candidates, client, sample_text="Addie and Zade spoke.")
-    assert [char.name for char in result.characters] == ["Addie", "Zade"]
-    by_name = {char.name: char for char in result.characters}
-    assert by_name["Addie"].persona["gender_presentation"] == "f"
-    assert by_name["Zade"].persona["gender_presentation"] == "m"
 
 
-def test_gender_pass_auth_failure_is_not_a_fallback() -> None:
-    client = FakeClient([
-        {"decisions": [_accepted("Addie", "unknown")]},
-        LLMAuthError("HTTP 401 from router"),
-    ])
-    with pytest.raises(LLMAuthError):
-        resolve_cast(_named_candidates(["Addie"]), client, sample_text="Addie spoke.")
+
+
+def test_resolve_cast_leaves_unknown_gender_without_a_second_call() -> None:
+    client = FakeClient([{"decisions": [_accepted("Addie", "unknown")]}])
+    result = resolve_cast(_named_candidates(["Addie"]), client, sample_text="Addie spoke.")
+    assert [char.name for char in result.characters] == ["Addie"]
+    assert result.characters[0].persona["gender_presentation"] == "unknown"
+    assert len(client.calls) == 1
 
 
 def test_resolve_cast_retries_a_missing_decision_and_accepts_it() -> None:
@@ -365,15 +331,3 @@ def test_second_chance_recovers_a_high_score_rejection() -> None:
     assert len(client.calls) == 2
 
 
-def test_gender_pass_retries_an_omitted_name() -> None:
-    candidates = _named_candidates(["Addie", "Zade"])
-    client = FakeClient([
-        {"decisions": [_accepted("Addie", "unknown"), _accepted("Zade", "unknown")]},
-        {"characters": [{"name": "Addie", "gender": "f", "gender_confidence": 0.8}]},
-        {"characters": [{"name": "Zade", "gender": "m", "gender_confidence": 0.8}]},
-    ])
-    result = resolve_cast(candidates, client, sample_text="Addie and Zade spoke.")
-    by_name = {char.name: char for char in result.characters}
-    assert by_name["Addie"].persona["gender_presentation"] == "f"
-    assert by_name["Zade"].persona["gender_presentation"] == "m"
-    assert len(client.calls) == 3

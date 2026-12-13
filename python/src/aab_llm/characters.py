@@ -100,14 +100,19 @@ Return ONLY a JSON object with this shape:
       "reason": "<short reason>"
     }
   ],
-  "additional_characters": []
+  "additional_characters": [
+    {"canonical_name": "<name>", "role": "<short role>", "aliases": [],
+     "evidence": ["<verbatim quote from the text sample>"],
+     "voice": {"gender_presentation": "<f, m, or unknown>",
+               "gender_confidence": <number from 0 to 1>}}
+  ]
 }
 
 Rules:
 - Copy input_name verbatim from one of the candidates. Never copy a name from these instructions.
 - Include exactly one decision for EVERY candidate. Rejections still need a decision with "accept": false.
 - Use canonical_name only to fix a partial name; leave it empty to accept input_name as-is.
-- gender_presentation is a VOICE CASTING cue inferred from the text, not a claim about identity. Use unknown unless the text is clear.
+- gender_presentation is a VOICE CASTING cue inferred from the text, not a claim about identity. Every accepted decision and additional character must include it (f, m or unknown) with gender_confidence. Use unknown unless the text is clear, and never infer it from the spelling of a name.
 - You may add up to five missed characters in additional_characters, but only with verbatim quoted evidence from the text sample.
 - Never invent a character without quoted support. Return no commentary outside JSON.
 """
@@ -147,14 +152,19 @@ Return ONLY a JSON object with this shape:
       "reason": "<short reason>"
     }
   ],
-  "additional_characters": []
+  "additional_characters": [
+    {"canonical_name": "<name>", "role": "<short role>", "aliases": [],
+     "evidence": ["<verbatim quote from the text sample>"],
+     "voice": {"gender_presentation": "<f, m, or unknown>",
+               "gender_confidence": <number from 0 to 1>}}
+  ]
 }
 
 Rules:
 - Copy input_name verbatim from one of the candidates. Never copy a name from these instructions.
 - Include exactly one decision for EVERY candidate. Rejections still need a decision with "accept": false.
 - Use canonical_name only to fix a partial name; leave it empty to accept input_name as-is.
-- gender_presentation is a VOICE CASTING cue inferred from the text, not a claim about identity. Use unknown unless the text is clear.
+- gender_presentation is a VOICE CASTING cue inferred from the text, not a claim about identity. Every accepted decision and additional character must include it (f, m or unknown) with gender_confidence. Use unknown unless the text is clear, and never infer it from the spelling of a name.
 - Return no commentary outside JSON.
 """
 
@@ -364,26 +374,6 @@ def _fallback_resolved(candidates: Sequence[CastCandidate], *, fallback: bool = 
 # Small batches keep each answer bounded; a failed batch degrades only that batch.
 CAST_BATCH_SIZE = 8
 _MAX_SPLIT_DEPTH = 3
-
-GENDER_PASS_PROMPT = """You are casting an audiobook. For each named character, infer the
-character's gender presentation from the supplied snippets.
-
-Return ONLY a JSON object with this shape:
-{"characters": [
-  {"name": "<copy the input name verbatim>",
-   "gender": "<f, m, or unknown>",
-   "gender_confidence": <number from 0 to 1>,
-   "aliases": ["<other name or nickname for this same person>"]}
-]}
-
-Rules:
-- Use f or m only when the snippets clearly show it (pronouns, how others address or
-  describe the character, or the character's own body or role).
-- Never infer gender from the spelling of a name.
-- Use unknown when the snippets do not settle it.
-- Merge obvious nicknames and short forms of the same person into aliases.
-- Include exactly one entry per input name. Return no commentary outside JSON.
-"""
 
 
 def _chunks(items: Sequence[Any], size: int) -> list[list[Any]]:
@@ -795,125 +785,6 @@ def _merge_alias_clusters(characters: Sequence[LLMCharacter]) -> list[LLMCharact
             for group in groups.values()]
 
 
-def _gender_entries(raw: Any) -> list:
-    if isinstance(raw, dict):
-        entries = raw.get("characters", raw.get("decisions", []))
-    else:
-        entries = raw
-    return entries if isinstance(entries, list) else []
-
-
-def _fill_missing_genders(characters: list[LLMCharacter],
-                          candidates: Sequence[CastCandidate], sample_text: str,
-                          client: ChatClient) -> None:
-    """Second chance for gender and aliases when verification left them unknown.
-
-    This is still the LLM's answer, just a much smaller question than full cast
-    verification, so it survives routers that truncate long JSON responses. The answer is
-    the only thing allowed to hard-constrain voice gender; no spelling or pronoun heuristic
-    is used as a substitute.
-    """
-    pending = [char for char in characters
-               if str((char.persona or {}).get("gender_presentation") or "unknown").lower()
-               not in {"f", "m"}]
-    if not pending:
-        return
-    lookup: dict[str, CastCandidate] = {}
-    for candidate in candidates:
-        for name in (candidate.name, *candidate.aliases):
-            lookup.setdefault(_name_key(name), candidate)
-    positions = {_name_key(char.name): index for index, char in enumerate(characters)}
-    batches = _chunks(pending, CAST_BATCH_SIZE)
-    while batches:
-        batch = batches.pop(0)
-        items: list[dict] = []
-        for char in batch:
-            candidate = (lookup.get(_name_key(char.candidate_name or char.name))
-                         or lookup.get(_name_key(char.name)))
-            snippets: list[str] = []
-            if candidate is not None:
-                snippets = [_clip(item, _CONTEXT_CHARS)
-                            for item in (*candidate.context[:2], *candidate.evidence[:1])]
-            if not snippets:
-                snippets = [_clip(sample_text, _CONTEXT_CHARS)]
-            items.append({"name": char.name, "snippets": snippets})
-        try:
-            raw = client.chat_json(
-                GENDER_PASS_PROMPT + "\n---\n"
-                + json.dumps({"characters": items}, ensure_ascii=False),
-                options={"temperature": 0, "max_tokens": min(900, CAST_BATCH_SIZE * 100)},
-            )
-        except LLMAuthError:
-            raise
-        except LLMTruncated:
-            # Split multi-name batches on tight output budgets; a lone name stays unknown.
-            if len(batch) > 1:
-                middle = len(batch) // 2
-                batches[0:0] = [batch[:middle], batch[middle:]]
-            else:
-                log.info("gender pass truncated for one name; keeping it unknown")
-            continue
-        except Paused:
-            raise
-        except Exception as exc:
-            log.info("gender pass failed (%s); keeping unknown gender", exc)
-            continue
-        by_name = {_name_key(char.name): char for char in batch}
-        answered: set[str] = set()
-        for entry in _gender_entries(raw):
-            if not isinstance(entry, dict):
-                continue
-            char = by_name.get(_name_key(entry.get("name")))
-            if char is None:
-                continue
-            gender = str(entry.get("gender") or entry.get("gender_presentation") or "")
-            gender = gender.strip().lower()
-            gender = {"female": "f", "woman": "f", "male": "m", "man": "m"}.get(
-                gender, gender)
-            if gender not in {"f", "m"}:
-                continue
-            answered.add(_name_key(char.name))
-            try:
-                confidence = float(entry.get("gender_confidence")
-                                   or entry.get("confidence") or 0.0)
-            except (TypeError, ValueError):
-                confidence = 0.0
-            confidence = max(0.0, min(1.0, confidence))
-            persona = dict(char.persona or {})
-            persona.update({
-                "gender_presentation": gender,
-                "gender_confidence": round(confidence, 2),
-                "gender_source": "llm",
-            })
-            aliases = list(dict.fromkeys(
-                [*char.aliases, *_as_strings(entry.get("aliases"))]))
-            index = positions.get(_name_key(char.name))
-            if index is None:
-                continue
-            characters[index] = LLMCharacter(
-                name=char.name, role=char.role, description=char.description,
-                aliases=aliases, evidence=list(char.evidence), persona=persona,
-                confidence=char.confidence, verified_by=char.verified_by,
-                candidate_name=char.candidate_name,
-            )
-        # A model that silently drops names from its JSON answer must not leave them
-        # unknown forever. Retry only the omitted names, one at a time if necessary.
-        still = [char for char in batch if _name_key(char.name) not in answered]
-        if still:
-            if len(batch) == 1:
-                log.info("gender pass left %s unknown", still[0].name)
-            elif len(still) > 1:
-                middle = len(still) // 2
-                batches[0:0] = [still[:middle], still[middle:]]
-            else:
-                batches.insert(0, still)
-    remaining = [char.name for char in characters
-                 if str((char.persona or {}).get("gender_presentation") or "unknown").lower()
-                 not in {"f", "m"}]
-    if remaining:
-        log.info("gender still unknown after retry: %s", ", ".join(remaining))
-
-
 def _second_chance_candidates(candidates: Sequence[CastCandidate], rejected: list[str],
                               unresolved: list[str]) -> list[CastCandidate]:
     """High-signal names worth a second, wider-context verification pass."""
@@ -1002,19 +873,6 @@ def resolve_cast(candidates: Sequence[CastCandidate], client: ChatClient | None 
         if key and key not in seen:
             seen.add(key)
             deduped.append(char)
-
-    if deduped:
-        _fill_missing_genders(deduped, candidates, sample_text, client)
-        # The gender pass may discover another nickname; merge once more so a late alias
-        # cannot leave the same person with two voices.
-        merged = _merge_alias_clusters(deduped)
-        deduped = []
-        seen = set()
-        for char in merged:
-            key = char.name.casefold()
-            if key and key not in seen:
-                seen.add(key)
-                deduped.append(char)
 
     accepted_keys: set[str] = set()
     for char in deduped:
