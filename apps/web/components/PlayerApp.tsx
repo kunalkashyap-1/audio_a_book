@@ -96,6 +96,10 @@ export function PlayerApp() {
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const lastSavedRef = useRef(0);
   const prefetchInFlight = useRef(false);
+  // One prefetch attempt per next chapter and book. A 202 (render pending) used to
+  // leave `prefetched` null, so every `timeupdate` retried the same request.
+  const prefetchAttempted = useRef<Set<string>>(new Set());
+  const playbackBookKey = useRef<string | null>(null);
   const listViewRef = useRef<"browse" | "library">("browse");
 
   useEffect(() => () => {
@@ -420,7 +424,17 @@ export function PlayerApp() {
 
   const playChapter = useCallback(
     async (chapterId: string, fromBook?: BookDetailType) => {
-      if (fromBook) setPlaybackBook(fromBook);
+      if (fromBook) {
+        const bookKey = fromBook.work.id;
+        if (playbackBookKey.current !== bookKey) {
+          // New book: allow one prefetch attempt per chapter in this book again, and
+          // make any response still in flight from the previous book a no-op.
+          playbackBookKey.current = bookKey;
+          prefetchAttempted.current.clear();
+          prefetchInFlight.current = false;
+        }
+        setPlaybackBook(fromBook);
+      }
       if (pollRef.current) clearInterval(pollRef.current);
       const audio = audioRef.current;
       if (audio) {
@@ -605,16 +619,23 @@ export function PlayerApp() {
       const chapters = playbackBook?.chapters ?? [];
       const index = chapters.findIndex((chapter) => chapter.id === currentChapterId);
       const next = index >= 0 ? chapters[index + 1] : undefined;
-      if (!next) return;
+      if (!next || prefetchAttempted.current.has(next.id)) return;
+      prefetchAttempted.current.add(next.id);
+      const bookKey = playbackBook?.work.id ?? null;
       prefetchInFlight.current = true;
       void (async () => {
         try {
           const { status, data } = await api.renderStatus(next.id);
-          if (status === 200 && !prefetched) {
-            setPrefetched({ chapterId: next.id, manifest: data as ChapterManifest });
+          // A response that arrives after the user switched books is stale; drop it
+          // instead of preloading a chapter for a book that is no longer playing.
+          if (status === 200 && playbackBookKey.current === bookKey) {
+            setPrefetched((current) => current ?? {
+              chapterId: next.id,
+              manifest: data as ChapterManifest,
+            });
           }
         } catch {
-          // Prefetch is best-effort; the normal play path retries on the next tick.
+          // Prefetch is best-effort; playing the chapter uses the normal render path.
         }
         prefetchInFlight.current = false;
       })();
