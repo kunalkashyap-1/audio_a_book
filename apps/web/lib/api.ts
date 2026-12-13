@@ -425,6 +425,18 @@ export const api = {
       { method: "POST", ...jsonBody(action) },
     ),
 
+  adminPauseJob: (jobId: string, action: JobAction = {}) =>
+    call<AdminJob>(
+      `/api/v1/admin/jobs/${encodeURIComponent(jobId)}/pause`,
+      { method: "POST", ...jsonBody(action) },
+    ),
+
+  adminResumeJob: (jobId: string, action: JobAction = {}) =>
+    call<AdminJob>(
+      `/api/v1/admin/jobs/${encodeURIComponent(jobId)}/resume`,
+      { method: "POST", ...jsonBody(action) },
+    ),
+
   adminWorks: () => call<AdminWorkPage>("/api/v1/admin/works"),
 
   adminCharacters: () =>

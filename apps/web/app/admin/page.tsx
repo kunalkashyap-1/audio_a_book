@@ -411,6 +411,127 @@ function JobTimeline({ jobId, events, onClose }: {
   );
 }
 
+function JobRow({
+  job,
+  busy,
+  confirm,
+  detailId,
+  events,
+  onOpenDetail,
+  onPause,
+  onResume,
+  onRetry,
+  onCancel,
+  onConfirm,
+  onCancelConfirm,
+  onCloseDetail,
+}: {
+  job: AdminJob;
+  busy: boolean;
+  confirm: { job: AdminJob; action: JobActionKind } | null;
+  detailId: string | null;
+  events: JobEvent[];
+  onOpenDetail: (jobId: string) => void;
+  onPause: (job: AdminJob) => void;
+  onResume: (job: AdminJob) => void;
+  onRetry: (job: AdminJob) => void;
+  onCancel: (job: AdminJob) => void;
+  onConfirm: (reason: string) => void;
+  onCancelConfirm: () => void;
+  onCloseDetail: () => void;
+}) {
+  return (
+    <div className="py-3">
+      <div className="flex flex-wrap items-center gap-3 text-sm">
+        <button
+          type="button"
+          className="min-w-0 flex-1 text-left"
+          onClick={() => onOpenDetail(job.id)}
+        >
+          <span className="font-mono text-xs text-mint-400">{job.id}</span>
+          <span className="ml-2 text-mist-300">{job.kind}</span>
+          <span className="ml-2 text-xs text-mist-400">{job.target_id}</span>
+        </button>
+        <StatusChip value={job.state} />
+        {(job.event_counts?.provider_fallback ?? 0) > 0 && (
+          <span
+            className="rounded-full border border-amber-400/40 bg-amber-400/10 px-2 py-0.5 text-[11px] text-amber-300"
+            title="Events in this job's timeline"
+          >
+            fallback ×{job.event_counts?.provider_fallback ?? 0}
+          </span>
+        )}
+        <span className="text-xs text-mist-400">
+          {job.progress}/{job.total} · {job.attempts}/{job.max_attempts}
+        </span>
+        {job.requested_by && (
+          <span className="font-mono text-[11px] text-mist-500" title="requested by">
+            {job.requested_by}
+          </span>
+        )}
+        {job.request_ip && (
+          <span className="font-mono text-[11px] text-mist-500" title="request address">
+            {job.request_ip}
+          </span>
+        )}
+        {job.kind === "tts.chapter"
+          && (job.state === "queued" || job.state === "running") && (
+          <button
+            type="button"
+            className="btn-ghost !px-2 !py-1 !text-xs"
+            disabled={busy}
+            onClick={() => onPause(job)}
+            title="Pause after the current TTS batch"
+          >
+            Pause
+          </button>
+        )}
+        {job.state === "paused" && (
+          <button
+            type="button"
+            className="btn-ghost !px-2 !py-1 !text-xs"
+            disabled={busy}
+            onClick={() => onResume(job)}
+          >
+            Resume
+          </button>
+        )}
+        {(job.state === "failed" || job.state === "cancelled" || job.state === "dead") && (
+          <button
+            type="button"
+            className="btn-ghost !px-2 !py-1 !text-xs"
+            onClick={() => onRetry(job)}
+          >
+            Retry
+          </button>
+        )}
+        {(job.state === "queued" || job.state === "failed" || job.state === "dead"
+          || job.state === "paused") && (
+          <button
+            type="button"
+            className="btn-ghost !px-2 !py-1 !text-xs hover:!text-rose-300"
+            onClick={() => onCancel(job)}
+          >
+            Cancel
+          </button>
+        )}
+      </div>
+      {confirm && confirm.job.id === job.id && (
+        <ConfirmAction
+          title={`${confirm.action === "retry" ? "Retry" : "Cancel"} job ${confirm.job.id}`}
+          detail={`Current state: ${confirm.job.state}. This writes a job event and an audit row.`}
+          busy={busy}
+          onConfirm={onConfirm}
+          onCancel={onCancelConfirm}
+        />
+      )}
+      {detailId === job.id && (
+        <JobTimeline jobId={detailId} events={events} onClose={onCloseDetail} />
+      )}
+    </div>
+  );
+}
+
 function JobsTab() {
   const [jobs, setJobs] = useState<AdminJob[]>([]);
   const [total, setTotal] = useState(0);
@@ -476,6 +597,49 @@ function JobsTab() {
     }
   };
 
+  const pause = async (job: AdminJob) => {
+    setBusy(true);
+    setError("");
+    try {
+      await api.adminPauseJob(job.id);
+      await load();
+    } catch (err) {
+      setError(messageOf(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const resume = async (job: AdminJob) => {
+    setBusy(true);
+    setError("");
+    try {
+      await api.adminResumeJob(job.id);
+      await load();
+    } catch (err) {
+      setError(messageOf(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const pausedJobs = jobs.filter((job) => job.state === "paused");
+  const listedJobs = jobs.filter((job) => job.state !== "paused");
+  const rowProps = {
+    busy,
+    confirm,
+    detailId,
+    events,
+    onOpenDetail: (jobId: string) => void openDetail(jobId),
+    onPause: (job: AdminJob) => void pause(job),
+    onResume: (job: AdminJob) => void resume(job),
+    onRetry: (job: AdminJob) => setConfirm({ job, action: "retry" as JobActionKind }),
+    onCancel: (job: AdminJob) => setConfirm({ job, action: "cancel" as JobActionKind }),
+    onConfirm: (reason: string) => void act(reason),
+    onCancelConfirm: () => setConfirm(null),
+    onCloseDetail: () => setDetailId(null),
+  };
+
   return (
     <div className="mt-6">
       <form
@@ -516,76 +680,31 @@ function JobsTab() {
       ) : jobs.length === 0 ? (
         <p className="mt-6 text-sm text-mist-400">No jobs match these filters.</p>
       ) : (
-        <div className="panel mt-4 divide-y divide-ink-800 px-5">
-          {jobs.map((job) => (
-            <div key={job.id} className="py-3">
-              <div className="flex flex-wrap items-center gap-3 text-sm">
-              <button
-                type="button"
-                className="min-w-0 flex-1 text-left"
-                onClick={() => void openDetail(job.id)}
-              >
-                <span className="font-mono text-xs text-mint-400">{job.id}</span>
-                <span className="ml-2 text-mist-300">{job.kind}</span>
-                <span className="ml-2 text-xs text-mist-400">{job.target_id}</span>
-              </button>
-              <StatusChip value={job.state} />
-              {(job.event_counts?.provider_fallback ?? 0) > 0 && (
-                <span
-                  className="rounded-full border border-amber-400/40 bg-amber-400/10 px-2 py-0.5 text-[11px] text-amber-300"
-                  title="Events in this job's timeline"
-                >
-                  fallback ×{job.event_counts?.provider_fallback ?? 0}
+        <>
+          {pausedJobs.length > 0 && (
+            <section className="mt-4" aria-labelledby="paused-jobs-heading">
+              <div className="mb-2 flex flex-wrap items-center gap-2">
+                <h3 id="paused-jobs-heading" className="text-sm font-semibold">Paused</h3>
+                <span className="badge">{pausedJobs.length}</span>
+                <span className="text-xs text-mist-400">
+                  Chapter TTS jobs · resume when you are ready
                 </span>
-              )}
-              <span className="text-xs text-mist-400">
-                {job.progress}/{job.total} · {job.attempts}/{job.max_attempts}
-              </span>
-              {job.requested_by && (
-                <span className="font-mono text-[11px] text-mist-500" title="requested by">
-                  {job.requested_by}
-                </span>
-              )}
-              {job.request_ip && (
-                <span className="font-mono text-[11px] text-mist-500" title="request address">
-                  {job.request_ip}
-                </span>
-              )}
-              {(job.state === "failed" || job.state === "cancelled" || job.state === "dead") && (
-                <button
-                  type="button"
-                  className="btn-ghost !px-2 !py-1 !text-xs"
-                  onClick={() => setConfirm({ job, action: "retry" })}
-                >
-                  Retry
-                </button>
-              )}
-              {(job.state === "queued" || job.state === "failed" || job.state === "dead") && (
-                <button
-                  type="button"
-                  className="btn-ghost !px-2 !py-1 !text-xs hover:!text-rose-300"
-                  onClick={() => setConfirm({ job, action: "cancel" })}
-                >
-                  Cancel
-                </button>
-              )}
               </div>
-              {confirm && confirm.job.id === job.id && (
-                <ConfirmAction
-                  title={`${confirm.action === "retry" ? "Retry" : "Cancel"} job ${confirm.job.id}`}
-                  detail={`Current state: ${confirm.job.state}. This writes a job event and an audit row.`}
-                  busy={busy}
-                  onConfirm={(reason) => void act(reason)}
-                  onCancel={() => setConfirm(null)}
-                />
-              )}
-              {detailId === job.id && (
-                <JobTimeline jobId={detailId} events={events}
-                             onClose={() => setDetailId(null)} />
-              )}
+              <div className="panel divide-y divide-ink-800 px-5">
+                {pausedJobs.map((job) => (
+                  <JobRow key={job.id} job={job} {...rowProps} />
+                ))}
+              </div>
+            </section>
+          )}
+          {listedJobs.length > 0 && (
+            <div className="panel mt-4 divide-y divide-ink-800 px-5">
+              {listedJobs.map((job) => (
+                <JobRow key={job.id} job={job} {...rowProps} />
+              ))}
             </div>
-          ))}
-        </div>
+          )}
+        </>
       )}
     </div>
   );
