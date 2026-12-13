@@ -763,6 +763,11 @@ def test_pause_and_resume_only_a_chapter_tts_job(engine) -> None:
                                   target_id="rev_pause", idempotency_key="pause:ingest")
     with engine.begin() as conn:
         assert db.admin_pause_job(conn, tts_id)["state"] == "paused"
+    with engine.begin() as conn:
+        # A worker shutdown while the job is paused must not requeue it.
+        db.requeue_job(conn, tts_id, reason="worker shutdown")
+    with engine.connect() as conn:
+        assert db.get_job(conn, tts_id)["state"] == "paused"
     with pytest.raises(JobPaused):
         check_paused(engine, tts_id)
     with engine.begin() as conn:

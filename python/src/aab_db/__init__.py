@@ -2135,6 +2135,9 @@ def requeue_job(conn, job_id: str, *, reason: str,
     row = conn.execute(select(jobs).where(jobs.c.id == job_id)).mappings().first()
     if not row:
         return
+    # A worker shutdown must not resurrect a job an operator paused or cancelled.
+    if row["state"] != "running":
+        return
     attempts = max(0, int(row["attempts"]) - (1 if refund_attempt else 0))
     conn.execute(update(jobs).where(jobs.c.id == job_id).values(
         state="queued", attempts=attempts, lease_owner=None, lease_expires_at=None,
