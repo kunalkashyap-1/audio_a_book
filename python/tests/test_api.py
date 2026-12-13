@@ -445,6 +445,7 @@ def test_audio_delivery_with_ranges(settings, monkeypatch) -> None:
     # An open-ended range is what a media element sends. It must be capped and streamed,
     # not turned into a response for the whole rest of the file.
     monkeypatch.setattr("services.api.services.media.MAX_RANGE_BYTES", 1000)
+    monkeypatch.setattr("services.api.services.media.FIRST_RANGE_BYTES", 1000)
     open_ended = client.get(url, headers={"Range": "bytes=0-"})
     assert open_ended.status_code == 206
     assert open_ended.headers["content-range"] == f"bytes 0-999/{size}"
@@ -463,6 +464,38 @@ def test_audio_delivery_with_ranges(settings, monkeypatch) -> None:
     bad = client.get(url, headers={"Range": f"bytes={size + 1000}-"})
     assert bad.status_code == 416
     assert bad.json()["code"] == "range_not_satisfiable"
+
+
+def test_audio_manifest_lite_and_etag(settings) -> None:
+    client = make_client(settings)
+    book_id = upload(client)["book_id"]
+    run_jobs(client)
+    chapter_id = first_chapter(client, book_id)
+    render_chapter(client, chapter_id)
+
+    full = client.get(f"/api/v1/chapters/{chapter_id}/audio")
+    assert full.status_code == 200
+    assert full.json()["segments"]
+    etag = full.headers["etag"]
+    assert etag
+
+    cached = client.get(f"/api/v1/chapters/{chapter_id}/audio",
+                        headers={"If-None-Match": etag})
+    assert cached.status_code == 304
+    assert cached.content == b""
+
+    lite = client.get(f"/api/v1/chapters/{chapter_id}/audio?lite=1")
+    assert lite.status_code == 200
+    body = lite.json()
+    assert body["master_url"].startswith("/media/")
+    assert body["segment_count"] > 0
+    assert "segments" not in body
+    assert lite.headers["etag"] != etag
+
+    cached_lite = client.get(f"/api/v1/chapters/{chapter_id}/audio?lite=1",
+                             headers={"If-None-Match": lite.headers["etag"]})
+    assert cached_lite.status_code == 304
+    assert cached_lite.content == b""
 
 
 def test_unknown_chapter_is_404_on_both_verbs(settings) -> None:

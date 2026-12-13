@@ -42,6 +42,7 @@ def request_audio(
 def get_audio(
     chapter_id: str,
     request: Request,
+    lite: bool = False,
     settings=Depends(get_settings),
     engine: Engine = Depends(get_engine),
 ) -> Response:
@@ -50,11 +51,17 @@ def get_audio(
     if not can_view(work, caller):
         raise NotFound("chapter not found")
     status, payload = audio_service.render_status(
-        settings, engine, chapter_id, admin=caller.admin)
-    # The manifest points at a generation-specific master. Never let a client reuse a
-    # manifest from before a voice-change regeneration.
-    return JSONResponse(status_code=status, content=payload,
-                        headers={"Cache-Control": "no-store"})
+        settings, engine, chapter_id, admin=caller.admin, lite=lite)
+    headers = {"Cache-Control": "no-store"}
+    if status == 200:
+        # The manifest is regenerated only when the chapter is re-rendered, so an ETag
+        # turns a replay into a tiny 304 instead of another full manifest over the wire.
+        etag = (f'"{payload.get("render_set_id")}-{payload.get("render_generation")}'
+                f'-{"lite" if lite else "full"}"')
+        headers = {"Cache-Control": "private, no-cache", "ETag": etag}
+        if request.headers.get("if-none-match") == etag:
+            return Response(status_code=304, headers=headers)
+    return JSONResponse(status_code=status, content=payload, headers=headers)
 
 
 @router.get("/chapters/{chapter_id}/summary", response_model=ChapterSummary)

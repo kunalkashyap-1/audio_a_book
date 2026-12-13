@@ -209,7 +209,7 @@ async function playChapter(chapterId) {
   $("now").textContent = chapter.title || `Chapter ${chapter.ordinal + 1}`;
   highlight();
 
-  const res = await fetch(`/api/v1/chapters/${chapterId}/audio`);
+  const res = await fetch(`/api/v1/chapters/${chapterId}/audio?lite=1`);
   if (res.status === 200) {
     const manifest = await res.json();
     start(manifest);
@@ -224,7 +224,7 @@ async function playChapter(chapterId) {
 
 function poll(chapterId) {
   state.poll = setInterval(async () => {
-    const res = await fetch(`/api/v1/chapters/${chapterId}/audio`);
+    const res = await fetch(`/api/v1/chapters/${chapterId}/audio?lite=1`);
     if (res.status === 200) {
       clearInterval(state.poll);
       start(await res.json());

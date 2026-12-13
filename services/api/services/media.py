@@ -23,6 +23,10 @@ RANGE_RE = re.compile(r"bytes=(\d*)-(\d*)")
 # file. Cap how much one response sends so a seek aborts a small transfer, not a whole
 # multi-hundred-MB chapter master. The browser asks for the next window as it plays.
 MAX_RANGE_BYTES = 8 * 1024 * 1024
+# The first window is deliberately smaller: playback only needs a few seconds of audio
+# to start, and a slow uplink should not sit on a multi-MB response before the decoder
+# gets anything.
+FIRST_RANGE_BYTES = 512 * 1024
 _RANGE_CHUNK = 64 * 1024
 
 
@@ -97,7 +101,8 @@ def media_response(target: Path, range_header: str | None) -> StreamingResponse 
             if start > end:
                 raise RangeNotSatisfiable("range not satisfiable")
         else:
-            end = min(size - 1, start + MAX_RANGE_BYTES - 1)
+            window = FIRST_RANGE_BYTES if start == 0 else MAX_RANGE_BYTES
+            end = min(size - 1, start + window - 1)
     else:
         # Suffix range: the last N bytes (metadata readers use a small N).
         suffix = int(last)

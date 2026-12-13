@@ -16,6 +16,14 @@ from aab_providers import TTSProvider
 from aab_tts import POLICY_VERSION
 from services.api.services import quota as quota_service
 
+# What a player needs to start and resume a chapter. The full manifest also carries
+# per-segment text, speaker and render keys, which can be megabytes for a long chapter.
+LITE_MANIFEST_KEYS = (
+    "chapter_id", "chapter_title", "chapter_ordinal", "work_id", "render_set_id",
+    "render_generation", "duration_ms", "complete", "segment_count", "rendered_count",
+    "master_url",
+)
+
 
 def chapter_work(engine: Engine, chapter_id: str) -> dict:
     """The work a chapter belongs to. Raises ``NotFound`` for an unknown chapter."""
@@ -153,8 +161,11 @@ def request_render(engine: Engine, provider: TTSProvider, chapter_id: str, *,
 
 
 def render_status(settings: Settings, engine: Engine, chapter_id: str, *,
-                  admin: bool = False) -> tuple[int, dict]:
+                  admin: bool = False, lite: bool = False) -> tuple[int, dict]:
     """``(200, manifest)`` when a manifest exists, else ``(202, pending-state)``.
+
+    ``lite`` projects the manifest to the fields a player needs (no per-segment text),
+    which matters when a chapter has thousands of segments and the link is slow.
 
     The pending body includes the render job's state and error. Without them a failed
     render looks identical to a slow one, so clients poll until their own timeout even
@@ -204,7 +215,10 @@ def render_status(settings: Settings, engine: Engine, chapter_id: str, *,
     manifest_file = settings.media_dir / render_set["manifest_path"]
     if not manifest_file.exists():
         return 202, {"status": "preparing"}
-    return 200, json.loads(manifest_file.read_text())
+    manifest = json.loads(manifest_file.read_text())
+    if lite:
+        manifest = {key: manifest[key] for key in LITE_MANIFEST_KEYS if key in manifest}
+    return 200, manifest
 
 
 def generate_book(engine: Engine, provider: TTSProvider, book_id: str, *,
