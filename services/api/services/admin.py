@@ -182,6 +182,32 @@ def cancel_job(engine: Engine, job_id: str, caller: Caller,
     return _job(job)
 
 
+def pause_job(engine: Engine, job_id: str, caller: Caller,
+              reason: str | None = None) -> dict:
+    with engine.begin() as conn:
+        before = db.get_job(conn, job_id)["state"]
+        job = db.admin_pause_job(conn, job_id)
+        db.record_audit(
+            conn, actor=actor_of(caller), action="job.pause",
+            target_type="job", target_id=job_id,
+            before={"state": before}, after={"state": job["state"]}, reason=reason,
+        )
+    return _job(job)
+
+
+def resume_job(engine: Engine, job_id: str, caller: Caller,
+               reason: str | None = None) -> dict:
+    with engine.begin() as conn:
+        before = db.get_job(conn, job_id)["state"]
+        job = db.admin_resume_job(conn, job_id)
+        db.record_audit(
+            conn, actor=actor_of(caller), action="job.resume",
+            target_type="job", target_id=job_id,
+            before={"state": before}, after={"state": job["state"]}, reason=reason,
+        )
+    return _job(job)
+
+
 # ---------------------------------------------------------------- works
 
 def list_works(engine: Engine) -> dict:

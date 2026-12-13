@@ -33,6 +33,10 @@ class JobCancelled(Exception):
     """Raised inside a handler when the worker has been asked to stop."""
 
 
+class JobPaused(Exception):
+    """Raised inside a handler when an operator paused this specific job."""
+
+
 def request_stop() -> None:
     _STOP.set()
 
@@ -44,6 +48,17 @@ def stop_requested() -> bool:
 def check_cancelled() -> None:
     if _STOP.is_set():
         raise JobCancelled("worker shutdown requested")
+
+
+def check_paused(engine: sa.Engine, job_id: str) -> None:
+    """Cooperative pause point: handlers call this between safe units of work."""
+    try:
+        with engine.connect() as conn:
+            job = get_job(conn, job_id)
+    except Exception:  # a deleted job or a transient DB error must not kill the render
+        return
+    if job.get("state") == "paused":
+        raise JobPaused(job_id)
 
 
 def _start_heartbeat(engine: sa.Engine, job_id: str, worker_id: str,
@@ -96,6 +111,10 @@ def run_once(engine: sa.Engine, worker_id: str, handlers: dict[str, Handler],
         with engine.begin() as conn:
             requeue_job(conn, job["id"], reason="worker shutdown")
         log.info("requeue %s %s (shutdown)", job["kind"], job["id"])
+    except JobPaused:
+        # The API already set the row to paused and released its lease. The rendered
+        # segments are cached, so resuming continues where this stopped.
+        log.info("pause  %s %s (operator)", job["kind"], job["id"])
     except Paused as exc:
         global _PAUSED
         _PAUSED = True

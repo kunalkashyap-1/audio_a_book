@@ -105,6 +105,30 @@ def cancel_job(
         engine, job_id, caller, reason=payload.reason if payload else None)
 
 
+@router.post("/jobs/{job_id}/pause", response_model=AdminJob)
+def pause_job(
+    job_id: str,
+    payload: JobAction | None = None,
+    caller: Caller = Depends(require_admin),
+    engine: Engine = Depends(get_engine),
+) -> dict:
+    """Pause a chapter TTS job; the worker stops between batches and keeps its cache."""
+    return admin_service.pause_job(
+        engine, job_id, caller, reason=payload.reason if payload else None)
+
+
+@router.post("/jobs/{job_id}/resume", response_model=AdminJob)
+def resume_job(
+    job_id: str,
+    payload: JobAction | None = None,
+    caller: Caller = Depends(require_admin),
+    engine: Engine = Depends(get_engine),
+) -> dict:
+    """Requeue a paused chapter TTS job."""
+    return admin_service.resume_job(
+        engine, job_id, caller, reason=payload.reason if payload else None)
+
+
 # ---------------------------------------------------------------- works
 
 @router.get("/works", response_model=AdminWorkPage)

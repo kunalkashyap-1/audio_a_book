@@ -252,8 +252,8 @@ def test_admin_cancel_non_running_job(settings) -> None:
     "setup_state,action,message",
     [
         ("queued", "retry", "only failed, cancelled or dead jobs can be retried"),
-        ("succeeded", "cancel", "only queued, failed or dead jobs can be cancelled"),
-        ("running", "cancel", "only queued, failed or dead jobs can be cancelled"),
+        ("succeeded", "cancel", "only queued, failed, dead or paused jobs can be cancelled"),
+        ("running", "cancel", "only queued, failed, dead or paused jobs can be cancelled"),
     ],
 )
 def test_admin_job_conflicts(settings, setup_state, action, message) -> None:
@@ -679,8 +679,14 @@ def test_admin_permanent_delete_removes_the_book_and_its_files(auth_settings) ->
     book_dir = media / "books" / bid
     assert book_dir.exists()
     with engine.connect() as conn:
-        assert conn.execute(sa.select(sa.func.count()).select_from(db.revisions)
-                            .where(db.revisions.c.work_id == bid)).scalar_one() > 0
+        revision_id = conn.execute(sa.select(db.revisions.c.id)
+                                   .where(db.revisions.c.work_id == bid)).scalar_one()
+        render_set_id = conn.execute(sa.select(db.render_sets.c.id)
+                                     .where(db.render_sets.c.chapter_id == chapter_id)
+                                     ).scalar_one()
+        job_ids = conn.execute(sa.select(db.jobs.c.id).where(db.jobs.c.target_id.in_(
+            [bid, chapter_id, revision_id, render_set_id]))).scalars().all()
+        assert job_ids
         assert conn.execute(sa.select(sa.func.count()).select_from(db.narration_segments)
                             .where(db.narration_segments.c.chapter_id == chapter_id)).scalar_one() > 0
 
@@ -709,6 +715,8 @@ def test_admin_permanent_delete_removes_the_book_and_its_files(auth_settings) ->
         assert count(db.render_sets, db.render_sets.c.chapter_id == chapter_id) == 0
         assert count(db.voice_profiles, db.voice_profiles.c.work_id == bid) == 0
         assert count(db.characters, db.characters.c.work_id == bid) == 0
+        assert count(db.jobs, db.jobs.c.id.in_(job_ids)) == 0
+        assert count(db.job_events, db.job_events.c.job_id.in_(job_ids)) == 0
 
     trail = actions(engine)
     deletes = [a for a in trail if a["action"] == "work.delete"]
@@ -722,3 +730,50 @@ def test_admin_permanent_delete_missing_is_404(settings) -> None:
     client = make_client(settings)
     assert client.delete("/api/v1/admin/works/bk_missing").status_code == 404
     assert actions(client.app.state.engine) == []
+
+
+def test_delete_work_removes_its_catalogue_import_job(engine) -> None:
+    with engine.begin() as conn:
+        work = db.create_work(conn, title="Edition", author=None, language="en",
+                              rights_basis="public_domain", owner_id="usr_owner")
+        db.create_revision(conn, work_id=work["id"], source_path="/tmp/edition.txt",
+                           language="en", source="internetarchive", external_id="item1")
+        own_job, _ = db.enqueue(conn, kind="catalogue.import", target_type="catalogue",
+                               target_id="internetarchive:item1",
+                               idempotency_key="cat:own", requested_by="usr_owner")
+        other_job, _ = db.enqueue(conn, kind="catalogue.import", target_type="catalogue",
+                                  target_id="internetarchive:item1",
+                                  idempotency_key="cat:other", requested_by="usr_other")
+    with engine.begin() as conn:
+        db.delete_work(conn, work["id"])
+    with engine.connect() as conn:
+        remaining = set(conn.execute(sa.select(db.jobs.c.id)).scalars().all())
+    assert own_job not in remaining
+    assert other_job in remaining
+
+
+def test_pause_and_resume_only_a_chapter_tts_job(engine) -> None:
+    from aab_core import Conflict
+    from aab_jobs import JobPaused, check_paused
+
+    with engine.begin() as conn:
+        tts_id, _ = db.enqueue(conn, kind="tts.chapter", target_type="render_set",
+                              target_id="rs_pause", idempotency_key="pause:tts")
+        ingest_id, _ = db.enqueue(conn, kind="ingest.revision", target_type="revision",
+                                  target_id="rev_pause", idempotency_key="pause:ingest")
+    with engine.begin() as conn:
+        assert db.admin_pause_job(conn, tts_id)["state"] == "paused"
+    with pytest.raises(JobPaused):
+        check_paused(engine, tts_id)
+    with engine.begin() as conn:
+        claimed = db.claim_job(conn, "worker")
+    assert claimed is not None and claimed["id"] == ingest_id
+
+    with engine.begin() as conn:
+        resumed = db.admin_resume_job(conn, tts_id)
+    assert resumed["state"] == "queued"
+    check_paused(engine, tts_id)
+
+    with engine.begin() as conn:
+        with pytest.raises(Conflict):
+            db.admin_pause_job(conn, ingest_id)

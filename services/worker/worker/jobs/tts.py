@@ -667,6 +667,8 @@ def handle(engine: sa.Engine, job: dict, settings) -> None:
         # A stop request between batches requeues the job instead of letting
         # systemd kill the process mid-synthesis after its stop timeout.
         aab_jobs.check_cancelled()
+        # An operator pause stops at the same safe boundary; rendered segments stay cached.
+        aab_jobs.check_paused(engine, job["id"])
         batch_stats = _render_batch(engine, job, settings, provider, render_set,
                                     chapter, work, batch)
         stats["synthesized"] += batch_stats["synthesized"]

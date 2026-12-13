@@ -1536,14 +1536,34 @@ def delete_work(conn, work_id: str) -> dict:
         if path]
     source_paths += [path for path in conn.execute(
         select(uploads.c.path).where(uploads.c.work_id == work_id)).scalars() if path]
+    upload_ids = ids(select(uploads.c.id).where(uploads.c.work_id == work_id))
+    # A catalogue import job targets "adapter:identifier", not the work it creates.
+    # Remove this owner's import job (and the admin's) with the book, but leave another
+    # account's import of the same public edition alone.
+    catalogue_targets = [
+        f"{source}:{external}"
+        for source, external in conn.execute(
+            select(editions.c.source, editions.c.external_id)
+            .join(revisions, revisions.c.edition_id == editions.c.id)
+            .where(revisions.c.work_id == work_id))
+        if source and external
+    ]
     chapter_ids = ids(select(chapters.c.id)
                       .where(chapters.c.revision_id.in_(revision_ids)))
     segment_ids = ids(select(narration_segments.c.id)
                       .where(narration_segments.c.revision_id.in_(revision_ids)))
     render_set_ids = ids(select(render_sets.c.id)
                          .where(render_sets.c.chapter_id.in_(chapter_ids)))
-    job_ids = ids(select(jobs.c.id).where(jobs.c.target_id.in_(
-        chapter_ids + revision_ids + render_set_ids + [work_id])))
+    target_condition = jobs.c.target_id.in_(
+        chapter_ids + revision_ids + render_set_ids + upload_ids + [work_id])
+    if catalogue_targets:
+        owners = [work["owner_id"]] if work["owner_id"] else []
+        target_condition = sa.or_(
+            target_condition,
+            sa.and_(jobs.c.target_id.in_(catalogue_targets),
+                    sa.or_(jobs.c.requested_by.in_(owners),
+                           jobs.c.requested_by.is_(None))))
+    job_ids = ids(select(jobs.c.id).where(target_condition))
     render_keys = ids(select(audio_renders.c.render_key).where(
         sa.or_(audio_renders.c.render_set_id.in_(render_set_ids),
                audio_renders.c.segment_id.in_(segment_ids))))
@@ -2678,11 +2698,43 @@ def admin_retry_job(conn, job_id: str) -> dict:
     return get_job(conn, job_id)
 
 
+def admin_pause_job(conn, job_id: str) -> dict:
+    """Pause a chapter TTS job. The worker stops between batches and keeps the cache."""
+    job = get_job(conn, job_id)
+    if job["kind"] != "tts.chapter":
+        raise Conflict("only chapter TTS jobs can be paused")
+    if job["state"] not in {"queued", "running"}:
+        raise Conflict("only queued or running jobs can be paused")
+    conn.execute(update(jobs).where(jobs.c.id == job_id).values(
+        state="paused", lease_owner=None, lease_expires_at=None, updated_at=utcnow()))
+    conn.execute(insert(job_events).values(
+        job_id=job_id, event="admin_pause",
+        detail={"from": job["state"]}, created_at=utcnow()))
+    return get_job(conn, job_id)
+
+
+def admin_resume_job(conn, job_id: str) -> dict:
+    """Requeue a paused chapter TTS job without charging the interruption as an attempt."""
+    job = get_job(conn, job_id)
+    if job["kind"] != "tts.chapter":
+        raise Conflict("only chapter TTS jobs can be resumed")
+    if job["state"] != "paused":
+        raise Conflict("only paused jobs can be resumed")
+    attempts = max(0, int(job["attempts"]) - 1)
+    conn.execute(update(jobs).where(jobs.c.id == job_id).values(
+        state="queued", attempts=attempts, error=None,
+        lease_owner=None, lease_expires_at=None, updated_at=utcnow()))
+    conn.execute(insert(job_events).values(
+        job_id=job_id, event="admin_resume",
+        detail={"to": "queued"}, created_at=utcnow()))
+    return get_job(conn, job_id)
+
+
 def admin_cancel_job(conn, job_id: str) -> dict:
     """Cancel a non-running job. Running jobs are left alone — workers cannot be interrupted."""
     job = get_job(conn, job_id)
-    if job["state"] not in {"queued", "failed", "dead"}:
-        raise Conflict("only queued, failed or dead jobs can be cancelled")
+    if job["state"] not in {"queued", "failed", "dead", "paused"}:
+        raise Conflict("only queued, failed, dead or paused jobs can be cancelled")
     conn.execute(update(jobs).where(jobs.c.id == job_id).values(
         state="cancelled", lease_owner=None, lease_expires_at=None, updated_at=utcnow()))
     conn.execute(insert(job_events).values(
