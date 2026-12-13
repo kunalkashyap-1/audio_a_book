@@ -304,6 +304,21 @@ she forgot how to speak good English.
                       "Chapter II: The Pool of Tears"]
 
 
+def test_scoped_cast_keeps_only_chapter_characters() -> None:
+    from services.worker.worker.jobs.tts import _scoped_cast
+    characters = [
+        {"id": "c1", "canonical_name": "Nastenka", "aliases": []},
+        {"id": "c2", "canonical_name": "Arkady", "aliases": []},
+        {"id": "c3", "canonical_name": "Mme", "aliases": ["Mme. M."]},
+    ]
+    kept = _scoped_cast(characters, "Nastenka said hello.",
+                        [{"character_id": None, "text": "Nastenka said hello."}])
+    assert [character["id"] for character in kept] == ["c1"]
+    assigned = _scoped_cast(characters, "nothing here",
+                            [{"character_id": "c2", "text": "nothing here"}])
+    assert [character["id"] for character in assigned] == ["c2"]
+
+
 def test_render_produces_a_playable_manifest(engine, settings, sample_path) -> None:
     seeded = seed_book(engine, settings, sample_path)
     drain(engine, settings.worker_id, HANDLERS, settings)

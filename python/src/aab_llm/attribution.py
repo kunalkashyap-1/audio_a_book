@@ -31,7 +31,7 @@ from .provider import LLMError, LLMTruncated
 
 log = logging.getLogger("aab.llm.attribution")
 
-PROMPT_VERSION = "attribution-3"
+PROMPT_VERSION = "attribution-4"
 
 # Displayed line numbers start at 1 so they cannot be confused with cast index 0 (base).
 LINE_BASE = 1
@@ -58,6 +58,8 @@ Rules:
   beats, forms of address and turn-taking.
 - Narration lines (N) are the narrative voice. Assign a character only when the narration
   is clearly first person ("I", "me", "my") and that "I" is that character. Otherwise 0.
+- If the chapter is first person and the narrator has no name in the cast, use 0 for that
+  narrator's narration and dialogue.
 - A line may be part of a longer paragraph split for text-to-speech; use the surrounding
   context to keep one speaker across the split.
 - Context lines are shown only to help you decide; never assign them.

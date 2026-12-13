@@ -26,7 +26,7 @@ CHAPTER_CHARS = 2600
 MIN_SPEAKER_CONFIDENCE = 0.6
 # The chapter narrative-voice decision is versioned separately from the dialogue pass so
 # either can be invalidated without re-running the other.
-NARRATION_PROMPT_VERSION = "narration-2"
+NARRATION_PROMPT_VERSION = "narration-3"
 DEFAULT_CONTEXT_CHARS = 14000
 MIN_VOICE_CONFIDENCE = 0.6
 
@@ -106,6 +106,23 @@ def _narration_only(text: str) -> str:
 
 def _name_key(value: Any) -> str:
     return re.sub(r"[^a-z0-9]+", "", str(value or "").casefold())
+
+
+def _name_phrase(value: Any) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", str(value or "").casefold()).strip()
+
+
+def _contains_name(text: Any, name: Any) -> bool:
+    """Whole-word/phrase match, so a short name cannot match inside another word.
+
+    ``Mme`` must match "Mme. M.", never "summer".
+    """
+    phrase = _name_phrase(name)
+    if not phrase:
+        return False
+    haystack = re.sub(r"[^a-z0-9]+", " ", str(text or "").casefold())
+    return re.search(
+        rf"(?<![a-z0-9]){re.escape(phrase)}(?![a-z0-9])", haystack) is not None
 
 
 def _evidence_matches(evidence: Sequence[str], excerpt: str) -> bool:
@@ -450,8 +467,7 @@ def _first_person_prose_evidence(evidence: Sequence[str],
 
 
 def _name_in_evidence(name: str, evidence: Sequence[str]) -> bool:
-    key = _name_key(name)
-    return bool(key) and any(key in _name_key(item) for item in evidence)
+    return any(_contains_name(item, name) for item in evidence)
 
 
 def _has_first_person_prose(lines: Sequence[dict]) -> bool:
@@ -461,9 +477,8 @@ def _has_first_person_prose(lines: Sequence[dict]) -> bool:
 
 
 def _name_in_prose(name: str, lines: Sequence[dict]) -> bool:
-    key = _name_key(name)
-    return bool(key) and any(
-        str(line.get("kind")) != "dialogue" and key in _name_key(line.get("text"))
+    return any(
+        str(line.get("kind")) != "dialogue" and _contains_name(line.get("text"), name)
         for line in lines)
 
 
@@ -483,7 +498,8 @@ def _name_hints(lines: Sequence[dict], names: Sequence[str],
         if not key or key in seen:
             continue
         seen.add(key)
-        hits = [f"{kind}|{text}" for line_key, kind, text in keyed if key in line_key]
+        hits = [f"{kind}|{text}" for _, kind, text in keyed
+                if _contains_name(text, name)]
         if hits:
             hints[str(name)] = hits[:limit]
     return hints
@@ -528,6 +544,17 @@ def _rules_voice(lines: Sequence[dict], names: Sequence[str],
     return ChapterVoice("first_person", None, 0.0, [], "rules")
 
 
+def _first_person_dominant(lines: Sequence[dict]) -> bool:
+    """The non-dialogue prose is mostly first person, so a third-person answer is wrong."""
+    prose = [" ".join(str(line.get("text") or "").split()) for line in lines
+             if str(line.get("kind")) != "dialogue"
+             and str(line.get("text") or "").strip()]
+    if not prose:
+        return False
+    hits = sum(1 for text in prose if _FIRST_PERSON.search(text))
+    return hits >= max(2, int(len(prose) * 0.4))
+
+
 def _voice_from_answer(raw: dict, names: Sequence[str], lines: Sequence[dict],
                        excerpt: str) -> ChapterVoice:
     """Validate a primary chapter-voice answer."""
@@ -541,6 +568,8 @@ def _voice_from_answer(raw: dict, names: Sequence[str], lines: Sequence[dict],
             return ChapterVoice("first_person", None, confidence, evidence, "llm")
         return ChapterVoice("unclear")
     if mode in {"third_person", "dialogue_only", "mixed"}:
+        if _first_person_dominant(lines):
+            return ChapterVoice("first_person", None, confidence, evidence, "llm")
         return ChapterVoice(mode, None, confidence, evidence, "llm")
     if mode == "unclear":
         return ChapterVoice("unclear", None, confidence, evidence, "llm")

@@ -173,6 +173,45 @@ Rules:
 _EVIDENCE_PER_CANDIDATE = 1
 _EVIDENCE_CHARS = 180
 _CONTEXT_CHARS = 220
+# An alias is a name, not a word the model saw nearby. These are English function
+# words; the capitalisation and in-text checks below catch the rest in any language.
+_ALIAS_STOPWORDS = frozenset(
+    "the a an and or but nor of to in on at for with by from as is are was were be "
+    "been being it its this that these those he him his she her hers they them their "
+    "there here who whom whose what which when where why how not no yes do does did "
+    "done have has had will would can could should may might must very so such than "
+    "then too also just only own same other another".split())
+
+
+def _word_in(text: str, phrase: str) -> bool:
+    """Whole-word/phrase presence (``Mme`` must not match inside ``summer``)."""
+    haystack = re.sub(r"[^a-z0-9]+", " ", str(text or "").casefold())
+    needle = re.sub(r"[^a-z0-9]+", " ", str(phrase or "").casefold()).strip()
+    if not needle:
+        return False
+    return re.search(
+        rf"(?<![a-z0-9]){re.escape(needle)}(?![a-z0-9])", haystack) is not None
+
+
+def _clean_aliases(name: str, aliases: Sequence[str], sample_text: str) -> list[str]:
+    """Keep only alias strings that look like a name printed in this book.
+
+    This is what stops "and", "with" or "naively" from becoming cast members (and from
+    merging two unrelated characters through a shared common word).
+    """
+    out: list[str] = []
+    seen = {_name_key(name)}
+    for raw in aliases:
+        alias = re.sub(r"\s+", " ", str(raw or "")).strip(" ,;:-")
+        key = _name_key(alias)
+        if (not key or key in seen or len(alias) > 80 or len(alias.split()) > 4
+                or alias.casefold() in _ALIAS_STOPWORDS
+                or not alias[:1].isupper()
+                or not _word_in(sample_text, alias)):
+            continue
+        seen.add(key)
+        out.append(alias)
+    return out[:6]
 _SAMPLE_CHARS = 4000
 _SECOND_CHANCE_SAMPLE_CHARS = 4000
 SECOND_CHANCE_SCORE = 100.0
@@ -479,12 +518,13 @@ def _apply_decisions(candidates: Sequence[CastCandidate], entries: list, additio
             confidence = float(entry.get("confidence") or 0.8)
         except (TypeError, ValueError):
             confidence = 0.8
+        raw_aliases = _as_strings(entry.get("aliases")) or list(candidate.aliases)
         add(LLMCharacter(
             name=canonical,
             role=str(entry.get("role") or candidate.role or "character")[:80],
             description=str(entry.get("description"))[:300]
             if entry.get("description") else None,
-            aliases=_as_strings(entry.get("aliases")) or list(candidate.aliases),
+            aliases=_clean_aliases(canonical, raw_aliases, sample_text),
             evidence=evidence[:EVIDENCE_LIMIT],
             persona=persona,
             confidence=max(0.0, min(1.0, confidence)),
@@ -499,7 +539,7 @@ def _apply_decisions(candidates: Sequence[CastCandidate], entries: list, additio
         if not isinstance(entry, dict) or not _is_accepted(entry.get("accept"), default=True):
             continue
         name = str(entry.get("canonical_name") or entry.get("name") or "").strip()[:200]
-        aliases = _as_strings(entry.get("aliases"))
+        aliases = _clean_aliases(name, _as_strings(entry.get("aliases")), sample_text)
         evidence = _as_strings(entry.get("evidence"))
         if not name or not evidence:
             continue
@@ -751,11 +791,53 @@ def _merge_group(members: Sequence[LLMCharacter]) -> LLMCharacter:
     )
 
 
-def _merge_alias_clusters(characters: Sequence[LLMCharacter]) -> list[LLMCharacter]:
+def _evidence_center(character: LLMCharacter, text: str) -> tuple[int, int] | None:
+    """Median position and spread of a character's evidence quotes in the book."""
+    positions: list[int] = []
+    for quote in character.evidence[:10]:
+        needle = " ".join(str(quote).split()).casefold()[:120]
+        if len(needle) < 8:
+            continue
+        position = -1
+        for probe in (needle, needle.rstrip(".,;:!? "), " ".join(needle.split()[:4])):
+            if len(probe) < 8:
+                continue
+            position = text.find(probe)
+            if position >= 0:
+                break
+        if position >= 0:
+            positions.append(position)
+    if not positions:
+        return None
+    positions.sort()
+    return positions[len(positions) // 2], positions[-1] - positions[0]
+
+
+def _same_region(left: LLMCharacter, right: LLMCharacter, text: str) -> bool:
+    """Refuse a merge when both characters' evidence sits in different parts of the book.
+
+    A collection can reuse a name across stories; merging on an alias alone would give
+    two unrelated protagonists one voice. Characters whose evidence spans much of the
+    book are treated as global and may still merge.
+    """
+    if not text.strip():
+        return True
+    a = _evidence_center(left, text)
+    b = _evidence_center(right, text)
+    if a is None or b is None:
+        return True
+    if max(a[1], b[1]) > len(text) * 0.3:
+        return True
+    return abs(a[0] - b[0]) <= max(30000, int(len(text) * 0.12))
+
+
+def _merge_alias_clusters(characters: Sequence[LLMCharacter],
+                          text: str = "") -> list[LLMCharacter]:
     """Union characters whose names or aliases refer to the same person."""
     characters = list(characters)
     if len(characters) < 2:
         return characters
+    haystack = " ".join(text.split()).casefold() if text else ""
     keys = [
         {_name_key(name) for name in (char.name, *char.aliases) if _name_key(name)}
         for char in characters
@@ -775,7 +857,8 @@ def _merge_alias_clusters(characters: Sequence[LLMCharacter]) -> list[LLMCharact
 
     for left in range(len(characters)):
         for right in range(left + 1, len(characters)):
-            if keys[left] & keys[right]:
+            if keys[left] & keys[right] and _same_region(
+                    characters[left], characters[right], haystack):
                 union(left, right)
 
     groups: dict[int, list[int]] = {}
@@ -865,7 +948,7 @@ def resolve_cast(candidates: Sequence[CastCandidate], client: ChatClient | None 
 
     # Canonical names and aliases can both collide across batches. Merge first, then keep
     # the first row for any remaining duplicate canonical name.
-    merged = _merge_alias_clusters(accepted)
+    merged = _merge_alias_clusters(accepted, sample_text)
     deduped: list[LLMCharacter] = []
     seen: set[str] = set()
     for char in merged:

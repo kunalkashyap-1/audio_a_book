@@ -307,6 +307,35 @@ def test_resolve_cast_merges_alias_duplicates() -> None:
     assert len(client.calls) == 1  # the alias merge supplied the known gender
 
 
+def test_aliases_must_be_names_printed_in_the_book() -> None:
+    client = FakeClient([{"decisions": [
+        _accepted("Nastenka", aliases=["and", "with", "naively", "Mme. M."]),
+    ]}])
+    sample = "Nastenka met Mme. M. and smiled with joy, naively."
+    result = resolve_cast(_named_candidates(["Nastenka"]), client, sample_text=sample)
+    assert result.characters[0].aliases == ["Mme. M."]
+
+
+def test_an_alias_not_in_the_text_is_dropped() -> None:
+    client = FakeClient([{"decisions": [_accepted("Darcy", aliases=["Bingley"])]}])
+    result = resolve_cast(_named_candidates(["Darcy"]), client, sample_text="Darcy spoke.")
+    assert result.characters[0].aliases == []
+
+
+def test_evidence_far_apart_blocks_an_alias_merge() -> None:
+    text = ("filler words near the start. " * 500
+            + "Arkady spoke here. "
+            + "middle of the book. " * 2000
+            + "Prohartchin spoke there. " + "more filler. " * 200)
+    client = FakeClient([{"decisions": [
+        _accepted("Arkady", aliases=["Prohartchin"]),
+        _accepted("Prohartchin"),
+    ]}])
+    result = resolve_cast(_named_candidates(["Arkady", "Prohartchin"]), client,
+                          sample_text=text)
+    assert {char.name for char in result.characters} == {"Arkady", "Prohartchin"}
+
+
 def test_resolve_cast_filters_obvious_noncharacter_even_when_llm_accepts() -> None:
     client = FakeClient([{"decisions": [_accepted("God", "m")]}])
     result = resolve_cast([CastCandidate("God", context=("God spoke.",))], client,

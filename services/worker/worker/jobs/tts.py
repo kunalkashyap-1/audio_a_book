@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from pathlib import Path
 
 import sqlalchemy as sa
@@ -41,6 +42,36 @@ def _cast_client(engine: sa.Engine, settings):
         return None
     return llm_registry.client_for(engine, settings, "cast",
                                    guard=killswitch.guard(engine))
+
+
+def _word_present(text: str, name: str) -> bool:
+    haystack = re.sub(r"[^a-z0-9]+", " ", str(text or "").casefold())
+    needle = re.sub(r"[^a-z0-9]+", " ", str(name or "").casefold()).strip()
+    if not needle:
+        return False
+    return re.search(
+        rf"(?<![a-z0-9]){re.escape(needle)}(?![a-z0-9])", haystack) is not None
+
+
+def _scoped_cast(characters: list[dict], text: str, segments) -> list[dict]:
+    """Only the characters that can plausibly speak in this chapter.
+
+    A collection's cast is book-global; without this, a character from another story
+    competes for every line. A character is kept when named in the chapter or already
+    bound to one of its segments. If that leaves nobody, the full cast is kept.
+    """
+    if len(characters) <= 2:
+        return characters
+    assigned = {segment.get("character_id") for segment in segments
+                if segment.get("character_id")}
+    kept = [
+        character for character in characters
+        if character.get("id") in assigned
+        or any(_word_present(text, name)
+               for name in (character.get("canonical_name") or character.get("name"),
+                            *(character.get("aliases") or [])) if name)
+    ]
+    return kept or characters
 
 
 def _character_id_for(conn, work_id: str, name: str) -> str | None:
@@ -334,6 +365,11 @@ def _attribute_chapter(engine: sa.Engine, settings, chapter: dict, work: dict) -
         cast_digest = db.cast_hash(characters)
         cached = db.get_chapter_attribution(conn, chapter["id"])
 
+    # The cast is book-global; the dialogue pass only needs the people who can appear in
+    # this chapter. The cache key above stays on the full cast so scoping cannot stale it.
+    chapter_text = "\n".join(segment["text"] for segment in segments)
+    scoped_cast = _scoped_cast(characters, chapter_text, segments)
+
     # Apply operator corrections before anything else: a correction made after ingest
     # must win over both the stored guess and the LLM pass.
     manual: dict[str, str] = {}
@@ -401,7 +437,7 @@ def _attribute_chapter(engine: sa.Engine, settings, chapter: dict, work: dict) -
         outcome = attribution.attribute_chapter(
             client=routed.client, context_tokens=context_tokens,
             output_tokens=output_tokens, chapter=chapter, segments=segments,
-            characters=characters,
+            characters=scoped_cast,
             max_calls=int(getattr(settings, "attribution_max_windows", 40)),
             protected=protected)
     except Paused:

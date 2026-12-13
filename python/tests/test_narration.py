@@ -7,7 +7,8 @@ from dataclasses import replace
 import pytest
 
 import aab_db as db
-from aab_llm.narration import (ChapterVoice, _sample_lines, analyze_chapter_voice,
+from aab_llm.narration import (ChapterVoice, _name_in_evidence, _name_in_prose,
+                               _sample_lines, _voice_from_answer, analyze_chapter_voice,
                                detect_narration_mode, resolve_narration_speaker)
 from services.worker.worker.jobs import tts as tts_job
 
@@ -453,6 +454,35 @@ def test_retry_binds_when_the_first_answer_is_conservative() -> None:
         client, context_chars=4000)
     assert voice.character_name == "Addie"
     assert len(client.calls) == 2
+
+
+def test_short_names_need_a_whole_word_match() -> None:
+    assert not _name_in_evidence("Mme", ["It was summer in the city."])
+    assert _name_in_evidence("Mme", ["Mme. M. smiled."])
+    assert not _name_in_prose("Mme", [{"kind": "narration",
+                                      "text": "It was summer in the city."}])
+    assert _name_in_prose("Mme", [{"kind": "narration", "text": "Mme. M. smiled."}])
+
+
+def test_a_first_person_chapter_cannot_be_recorded_as_third_person() -> None:
+    lines = [{"kind": "narration", "text": "I cried in alarm."},
+             {"kind": "narration", "text": "I said, infected by her laughter."}]
+    excerpt = "I cried in alarm. I said, infected by her laughter."
+    voice = _voice_from_answer(
+        {"mode": "third_person", "evidence": ["I cried in alarm."], "confidence": 0.9},
+        ["Nastenka"], lines, excerpt)
+    assert voice.mode == "first_person"
+    assert voice.character_name is None
+
+
+def test_a_real_third_person_chapter_stays_third_person() -> None:
+    lines = [{"kind": "narration", "text": "He walked into the room."},
+             {"kind": "narration", "text": "She followed him quietly."}]
+    excerpt = "He walked into the room. She followed him quietly."
+    voice = _voice_from_answer(
+        {"mode": "third_person", "evidence": ["He walked into the room."],
+         "confidence": 0.9}, ["Nastenka"], lines, excerpt)
+    assert voice.mode == "third_person"
 
 
 def test_voice_hash_tracks_narration_assignment(engine) -> None:
