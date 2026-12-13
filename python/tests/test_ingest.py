@@ -274,6 +274,9 @@ def test_empty_document_is_rejected() -> None:
     ("CHAPTER XIV", "Chapter XIV"),
     ("PART ONE", "Part One"),
     ("The Orchard", "The Orchard"),
+    ("STAVE I: MARLEY'S GHOST", "Stave I: Marley's Ghost"),
+    ("CHAPTER I.]", "Chapter I."),
+    ("Chapter I.]", "Chapter I."),
 ])
 def test_display_title(raw: str, expected: str) -> None:
     assert display_title(raw) == expected
@@ -282,6 +285,113 @@ def test_display_title(raw: str, expected: str) -> None:
 def test_strip_gutenberg_is_idempotent() -> None:
     text = "body only"
     assert strip_gutenberg(strip_gutenberg(text)) == text
+
+
+# ---------------------------------------------------------------- front matter
+
+_PROSE_ONE = (
+    "It was a bright cold day in April, and the clocks were striking thirteen. "
+    "The wind was sharp and the air was clear, and the town below the hill looked "
+    "smaller than it had. Nobody spoke for a while, which was unusual."
+)
+_PROSE_TWO = (
+    "The road ran north for three miles before it turned, and by then the rain had "
+    "started. The silence did most of the talking, and the town behind them faded "
+    "into the valley. They walked until the lights were gone."
+)
+_PROSE_THREE = (
+    "By morning the river had risen over the stones, and the ferryman stood at the "
+    "edge with his hands in his pockets. He said nothing about the night before, "
+    "and neither did anyone else."
+)
+
+
+def test_front_matter_title_page_and_toc_are_not_chapters() -> None:
+    text = (
+        "THE ORCHARD\nA NOVEL\nJANE DOE\n\n"
+        "CONTENTS\n\n"
+        "Chapter I ........ 3\nChapter II ....... 17\n\n"
+        f"CHAPTER I\n\n{_PROSE_ONE}\n\n"
+        f"CHAPTER II\n\n{_PROSE_TWO}\n"
+    )
+    chapters = split_chapters(text)
+    assert [chapter.title for chapter in chapters] == ["Chapter I", "Chapter II"]
+    assert all("THE ORCHARD" not in chapter.text for chapter in chapters)
+    assert all("CONTENTS" not in chapter.text for chapter in chapters)
+
+
+def test_toc_entries_without_page_numbers_are_skipped() -> None:
+    text = (
+        "CONTENTS\n\nChapter I\nChapter II\n\n"
+        f"CHAPTER I\n\n{_PROSE_ONE}\n\n"
+        f"CHAPTER II\n\n{_PROSE_TWO}\n"
+    )
+    chapters = split_chapters(text)
+    assert [chapter.title for chapter in chapters] == ["Chapter I", "Chapter II"]
+    assert chapters[0].text.startswith("It was a bright cold day")
+
+
+def test_running_heads_are_not_chapters() -> None:
+    text = (
+        f"THE PRINCE 7\n\nCHAPTER I\n\n{_PROSE_ONE}\n\n"
+        f"THE PRINCE 9\n\nCHAPTER II\n\n{_PROSE_TWO}\n\n"
+        f"THE PRINCE 11\n\nCHAPTER III\n\n{_PROSE_THREE}\n"
+    )
+    chapters = split_chapters(text)
+    assert [chapter.title for chapter in chapters] == [
+        "Chapter I", "Chapter II", "Chapter III"]
+    assert all(not chapter.title.startswith("The Prince") for chapter in chapters)
+
+
+def test_letter_and_stave_headings_survive_cleaning() -> None:
+    from aab_ingest import clean_chapter_text
+
+    text = (
+        f"Letter 1\n\n{_PROSE_ONE}\n\n"
+        f"Letter 2\n\n{_PROSE_TWO}\n\n"
+        f"Letter 3\n\n{_PROSE_THREE}\n"
+    )
+    assert [chapter.title for chapter in split_chapters(text)] == [
+        "Letter 1", "Letter 2", "Letter 3"]
+    cleaned = clean_chapter_text(text)
+    assert all(f"Letter {n}" in cleaned.text for n in (1, 2, 3))
+
+    staves = (
+        f"STAVE ONE\n\n{_PROSE_ONE}\n\n"
+        f"STAVE TWO\n\n{_PROSE_TWO}\n"
+    )
+    assert [chapter.title for chapter in split_chapters(staves)] == [
+        "Stave One", "Stave Two"]
+
+
+def test_standard_ebooks_boilerplate_is_not_content() -> None:
+    text = (
+        "This ebook is the product of many hours of work by volunteers. "
+        "It is free to read and share at standardebooks.org.\n\n"
+        "THE BOOK\nJANE DOE\n\n"
+        f"CHAPTER I\n\n{_PROSE_ONE}\n\n"
+        "Uncopyright\n"
+    )
+    chapters = split_chapters(text)
+    assert [chapter.title for chapter in chapters] == ["Chapter I"]
+    assert "Uncopyright" not in chapters[0].text
+    assert "standardebooks.org" not in chapters[0].text
+
+
+def test_no_heading_book_starts_after_title_page() -> None:
+    text = "THE BOOK\nJANE DOE\n\n" + (_PROSE_ONE + " ") * 6
+    chapters = split_chapters(text)
+    assert chapters[0].title.startswith("Part ")
+    assert "THE BOOK" not in chapters[0].text
+    assert chapters[0].text.startswith("It was a bright cold day")
+
+
+def test_front_matter_trim_fails_open_for_a_huge_preface() -> None:
+    preface = " ".join(["This preface explains the book."] * 100)
+    body = " ".join(["The story begins here."] * 50)
+    chapters = split_chapters(f"PREFACE\n\n{preface}\n\nCHAPTER I\n\n{body}")
+    assert chapters[0].title == "Preface"
+    assert "This preface explains" in chapters[0].text
 
 
 def test_parse_pdf_rejects_missing_text_layer() -> None:

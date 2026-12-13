@@ -19,6 +19,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .headings import HEADING_WORDS
+
 
 @dataclass(frozen=True)
 class HygieneNote:
@@ -83,9 +85,9 @@ def _head_key(line: str) -> str:
     return re.sub(r"\s+", " ", key)
 
 
-_CHAPTER_MARK = re.compile(
-    r"^(?:chapter|part|book|section|volume|prologue|epilogue|appendix|"
-    r"अध्याय|глава|kapitel|chapitre)\b", re.IGNORECASE)
+# Any heading word the splitter accepts is protected from running-head removal.
+# "Letter 1" and "Stave One" are real headings, not repeated page furniture.
+_CHAPTER_MARK = re.compile(rf"^(?:{HEADING_WORDS})\b", re.IGNORECASE)
 
 
 def _learn_varying_heads(lines: list[str], min_repeats: int = 3) -> set[str]:
@@ -126,6 +128,26 @@ def _furniture_rule(line: str) -> str | None:
     return None
 
 
+def _line_furniture_rule(line: str, heads: set[str]) -> str | None:
+    rule = _furniture_rule(line)
+    if rule is None and _is_head_shape(line) and _head_key(line) in heads:
+        rule = "running-head"
+    return rule
+
+
+def page_furniture_lines(lines: list[str]) -> set[int]:
+    """Line numbers that are page furniture, never body or chapter headings.
+
+    The caller can skip these while looking for headings without changing the text,
+    so the per-chapter cleanup still records and removes them later.
+    """
+    heads = _learn_varying_heads(lines)
+    return {
+        i for i, line in enumerate(lines)
+        if line.strip() and _line_furniture_rule(line.strip(), heads)
+    }
+
+
 def clean_chapter_text(text: str) -> CleanedText:
     """Drop page furniture and rejoin words broken across lines.
 
@@ -150,9 +172,7 @@ def clean_chapter_text(text: str) -> CleanedText:
         if not stripped:
             kept.append(line)
             continue
-        rule = _furniture_rule(stripped)
-        if rule is None and _is_head_shape(stripped) and _head_key(stripped) in heads:
-            rule = "running-head"
+        rule = _line_furniture_rule(stripped, heads)
         if rule:
             notes.append(HygieneNote(rule, stripped))
             continue

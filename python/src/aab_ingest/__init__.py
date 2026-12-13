@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import html
 import io
+import logging
 import re
 import shutil
 import subprocess
@@ -22,8 +23,10 @@ from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 from xml.etree import ElementTree as ET
 
+from .frontmatter import front_matter_end, strip_known_boilerplate
+from .headings import HEADING_WORDS as _HEADING_WORDS
 from .hygiene import (CleanedText, DiffLog, HygieneNote, clean_chapter_text,
-                     correct_spellings)
+                     correct_spellings, page_furniture_lines)
 
 from aab_core import InvalidInput, normalise_speech_text, normalise_text
 
@@ -32,18 +35,7 @@ if TYPE_CHECKING:
 
 PARSER_VERSION = "ingest-0.3"
 
-_HEADING_WORDS = (
-    r"chapter|part|book|act|section|epilogue|prologue|interlude|volume|letter|scene|canto|"
-    r"cap[ií]tulo|parte|libro|acto|secci[oó]n|ep[ií]logo|pr[oó]logo|volumen|carta|escena|"
-    r"chapitre|partie|livre|acte|épilogue|prologue|volume|lettre|scène|"
-    r"kapitel|teil|buch|akt|abschnitt|epilog|nachwort|prolog|vorwort|band|brief|szene|"
-    r"capitolo|parte|libro|atto|sezione|epilogo|prologo|volume|lettera|scena|"
-    r"livro|ato|se[cç][aã]o|carta|cena|"
-    r"hoofdstuk|deel|boek|akte|sectie|epiloog|proloog|brief|"
-    r"глава|часть|книга|акт|раздел|эпилог|пролог|том|письмо|сцена|"
-    r"rozdzia[łl]|cz[eę][sś][cć]|ksi[eę]ga|sekcja|epilog|prolog|tom|list|"
-    r"b[oö]l[uü]m|k[iı]s[iı]m|kitap|perde|son s[oö]z|[oö]ns[oö]z|cilt|mektup|sahne"
-)
+log = logging.getLogger(__name__)
 _HEADING = re.compile(
     rf"^\s{{0,3}}((?:{_HEADING_WORDS})\b[^\n]{{0,80}})\s*$",
     re.IGNORECASE,
@@ -618,12 +610,23 @@ _ROMAN_VALID = re.compile(
 _HEADING_LEAD = re.compile(rf"^(?:{_HEADING_WORDS})\b", re.I)
 
 
+def _canonical_heading(line: str) -> bool:
+    """A chapter-like heading: a heading word at the start of a real heading line."""
+    stripped = line.strip()
+    return bool(_HEADING_LEAD.match(stripped)) and is_heading(stripped)
+
+
 def display_title(raw: str) -> str:
     """``CHAPTER IV`` → ``Chapter IV``; leave mixed-case titles untouched."""
     title = raw.strip()
+    # OCR sometimes leaves the closing bracket of a printed marginal note.
+    title = re.sub(r"\.\]$", ".", title)
     if not title.isupper():
         return title
     title = title.title()
+    # ``str.title`` capitalises after an apostrophe ("Marley'S"); fix possessives
+    # without touching names such as D'Artagnan.
+    title = re.sub(r"'S\b", "'s", title)
     if not _HEADING_LEAD.match(title):
         return title
     def _numeral(match: re.Match[str]) -> str:
@@ -634,19 +637,31 @@ def display_title(raw: str) -> str:
 
 
 def split_chapters(text: str) -> list[Chapter]:
-    text = strip_gutenberg(normalise(text))
+    text = strip_known_boilerplate(strip_gutenberg(normalise(text)))
     if not text:
         raise InvalidInput("document is empty")
 
     lines = text.split("\n")
+    front = front_matter_end(lines, is_heading=is_heading,
+                             is_canonical=_canonical_heading)
+    if front.start > 0:
+        log.info("front matter trimmed: %d of %d words dropped (%s)",
+                 front.dropped_words, front.total_words, front.reason)
+        lines = lines[front.start:]
+        text = "\n".join(lines)
+
+    # Page furniture stays in the text for the per-chapter cleanup (which records
+    # it in the diff log); here it is only ignored when looking for headings.
+    furniture = page_furniture_lines(lines)
     marks: list[tuple[int, str]] = []
     for i, line in enumerate(lines):
         stripped = line.strip()
-        if not stripped or not is_heading(stripped):
+        if not stripped or i in furniture or not is_heading(stripped):
             continue
-        # A heading sits at a paragraph boundary: start of file or after a blank line.
+        # A heading sits at a paragraph boundary: start of file, after a blank line,
+        # or after page furniture such as a running head or a page number.
         # Without this, "Chapter IV" inside a sentence becomes a spurious split.
-        if i != 0 and lines[i - 1].strip():
+        if i != 0 and lines[i - 1].strip() and (i - 1) not in furniture:
             continue
         # An ALL-CAPS line immediately after a chapter heading is usually a subtitle or a
         # POV label ("ONE WEEK AGO", "THE DIAMOND"), not a chapter of its own. Keep real
