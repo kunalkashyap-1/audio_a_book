@@ -6,9 +6,9 @@ import hmac
 import mimetypes
 import re
 from pathlib import Path
+from typing import Iterator
 
-from fastapi import Request
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy import Engine, select
 
 import aab_db as db
@@ -19,6 +19,11 @@ from services.api.services import quota as quota_service
 from services.api.services.books import MAX_UPLOAD
 
 RANGE_RE = re.compile(r"bytes=(\d*)-(\d*)")
+# A media element asks for "bytes=N-" and would otherwise receive the whole rest of the
+# file. Cap how much one response sends so a seek aborts a small transfer, not a whole
+# multi-hundred-MB chapter master. The browser asks for the next window as it plays.
+MAX_RANGE_BYTES = 8 * 1024 * 1024
+_RANGE_CHUNK = 64 * 1024
 
 
 def resolve_media(settings: Settings, engine: Engine, path: str, *,
@@ -52,7 +57,20 @@ def resolve_media(settings: Settings, engine: Engine, path: str, *,
     return target
 
 
-def media_response(target: Path, range_header: str | None) -> Response:
+def _range_body(target: Path, start: int, length: int) -> Iterator[bytes]:
+    """Yield ``length`` bytes from ``start`` without materialising the range in memory."""
+    with target.open("rb") as handle:
+        handle.seek(start)
+        remaining = length
+        while remaining > 0:
+            chunk = handle.read(min(_RANGE_CHUNK, remaining))
+            if not chunk:
+                return
+            remaining -= len(chunk)
+            yield chunk
+
+
+def media_response(target: Path, range_header: str | None) -> StreamingResponse | FileResponse:
     mime = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
     size = target.stat().st_size
     # Audio is immutable in practice and expensive to refetch, so let the browser keep it
@@ -67,23 +85,34 @@ def media_response(target: Path, range_header: str | None) -> Response:
     match = RANGE_RE.fullmatch(range_header.strip())
     if not match:
         raise RangeNotSatisfiable("invalid range")
-    start = int(match.group(1) or 0)
-    end = int(match.group(2)) if match.group(2) else size - 1
-    end = min(end, size - 1)
-    if start > end:
-        raise RangeNotSatisfiable("range not satisfiable")
-
-    with target.open("rb") as handle:
-        handle.seek(start)
-        chunk = handle.read(end - start + 1)
-    return Response(
-        chunk, status_code=206, media_type=mime,
+    first, last = match.group(1), match.group(2)
+    if not first and not last:
+        raise RangeNotSatisfiable("invalid range")
+    if first:
+        start = int(first)
+        if start >= size:
+            raise RangeNotSatisfiable("range not satisfiable")
+        if last:
+            end = min(int(last), size - 1)
+            if start > end:
+                raise RangeNotSatisfiable("range not satisfiable")
+        else:
+            end = min(size - 1, start + MAX_RANGE_BYTES - 1)
+    else:
+        # Suffix range: the last N bytes (metadata readers use a small N).
+        suffix = int(last)
+        if suffix <= 0:
+            raise RangeNotSatisfiable("range not satisfiable")
+        start = max(0, size - suffix)
+        end = size - 1
+    length = end - start + 1
+    return StreamingResponse(
+        _range_body(target, start, length), status_code=206, media_type=mime,
         headers={
             **headers,
             "Content-Range": f"bytes {start}-{end}/{size}",
-            "Content-Length": str(len(chunk)),
-        },
-    )
+            "Content-Length": str(length),
+        })
 
 
 def accept_upload(settings: Settings, engine: Engine, upload_id: str, token: str,

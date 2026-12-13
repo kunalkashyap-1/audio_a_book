@@ -100,7 +100,7 @@
 </main>
 
 <script>
-const state = { books: [], book: null, playing: null, poll: null };
+const state = { books: [], book: null, playing: null, poll: null, load: 0 };
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g,
@@ -250,7 +250,15 @@ function start(manifest) {
       + "token=" + encodeURIComponent(tok)
     : manifest.master_url;
   const saved = Number(localStorage.getItem(`pos:${manifest.chapter_id}`) || 0);
-  if (saved > 2) audio.currentTime = saved;
+  const loadId = ++state.load;
+  const seek = () => {
+    if (loadId !== state.load) return;
+    audio.currentTime = saved;
+  };
+  if (saved > 2) {
+    if (audio.readyState >= 1) seek();
+    else audio.addEventListener("loadedmetadata", seek, { once: true });
+  }
   audio.play().catch(() => {});
   $("now-state").textContent = manifest.complete ? "" : "partial";
   $("bar").style.width = "0%";

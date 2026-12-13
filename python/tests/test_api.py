@@ -422,7 +422,7 @@ def test_unsupported_language_is_explained_to_listeners(settings) -> None:
     assert "no speech engine configured" not in body["job_error"]
 
 
-def test_audio_delivery_with_ranges(settings) -> None:
+def test_audio_delivery_with_ranges(settings, monkeypatch) -> None:
     client = make_client(settings)
     book_id = upload(client)["book_id"]
     run_jobs(client)
@@ -435,13 +435,32 @@ def test_audio_delivery_with_ranges(settings) -> None:
     full = client.get(url)
     assert full.status_code == 200
     assert len(full.content) > 1000
+    size = len(full.content)
 
     partial = client.get(url, headers={"Range": "bytes=1000-2999"})
     assert partial.status_code == 206
-    assert partial.headers["content-range"] == f"bytes 1000-2999/{len(full.content)}"
+    assert partial.headers["content-range"] == f"bytes 1000-2999/{size}"
     assert len(partial.content) == 2000
 
-    bad = client.get(url, headers={"Range": f"bytes={len(full.content) + 1000}-"})
+    # An open-ended range is what a media element sends. It must be capped and streamed,
+    # not turned into a response for the whole rest of the file.
+    monkeypatch.setattr("services.api.services.media.MAX_RANGE_BYTES", 1000)
+    open_ended = client.get(url, headers={"Range": "bytes=0-"})
+    assert open_ended.status_code == 206
+    assert open_ended.headers["content-range"] == f"bytes 0-999/{size}"
+    assert len(open_ended.content) == 1000
+
+    tail = client.get(url, headers={"Range": "bytes=1000-"})
+    assert tail.status_code == 206
+    assert tail.headers["content-range"] == f"bytes 1000-1999/{size}"
+    assert len(tail.content) == 1000
+
+    suffix = client.get(url, headers={"Range": "bytes=-512"})
+    assert suffix.status_code == 206
+    assert suffix.headers["content-range"] == f"bytes {size - 512}-{size - 1}/{size}"
+    assert suffix.content == full.content[-512:]
+
+    bad = client.get(url, headers={"Range": f"bytes={size + 1000}-"})
     assert bad.status_code == 416
     assert bad.json()["code"] == "range_not_satisfiable"
 
