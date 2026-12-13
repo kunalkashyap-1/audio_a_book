@@ -377,6 +377,40 @@ function AuditRow({ action }: { action: AdminAction }) {
 
 type JobActionKind = "retry" | "cancel";
 
+/** Timeline of one job, rendered directly under its row. */
+function JobTimeline({ jobId, events, onClose }: {
+  jobId: string;
+  events: JobEvent[];
+  onClose: () => void;
+}) {
+  return (
+    <div className="panel mt-4 p-5">
+      <div className="flex items-center justify-between gap-4">
+        <h3 className="text-sm font-semibold">Timeline · {jobId}</h3>
+        <button type="button" className="text-mist-400 hover:text-mist-100"
+                aria-label="Close timeline" onClick={onClose}>
+          <X className="h-4 w-4" aria-hidden />
+        </button>
+      </div>
+      {events.length === 0 ? (
+        <p className="mt-3 text-sm text-mist-400">No events.</p>
+      ) : (
+        <ul className="mt-3 space-y-2 text-xs">
+          {events.map((event, index) => (
+            <li key={`${event.created_at}-${index}`} className="flex gap-3">
+              <span className={`w-28 shrink-0 font-mono ${EVENT_TONE[event.event] ?? "text-mint-400"}`}>
+                {event.event}
+              </span>
+              <span className="text-mist-400">{describeEvent(event)}</span>
+              <span className="ml-auto shrink-0 text-mist-400">{shortDate(event.created_at)}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 function JobsTab() {
   const [jobs, setJobs] = useState<AdminJob[]>([]);
   const [total, setTotal] = useState(0);
@@ -484,7 +518,8 @@ function JobsTab() {
       ) : (
         <div className="panel mt-4 divide-y divide-ink-800 px-5">
           {jobs.map((job) => (
-            <div key={job.id} className="flex flex-wrap items-center gap-3 py-3 text-sm">
+            <div key={job.id} className="py-3">
+              <div className="flex flex-wrap items-center gap-3 text-sm">
               <button
                 type="button"
                 className="min-w-0 flex-1 text-left"
@@ -534,45 +569,22 @@ function JobsTab() {
                   Cancel
                 </button>
               )}
+              </div>
+              {confirm && confirm.job.id === job.id && (
+                <ConfirmAction
+                  title={`${confirm.action === "retry" ? "Retry" : "Cancel"} job ${confirm.job.id}`}
+                  detail={`Current state: ${confirm.job.state}. This writes a job event and an audit row.`}
+                  busy={busy}
+                  onConfirm={(reason) => void act(reason)}
+                  onCancel={() => setConfirm(null)}
+                />
+              )}
+              {detailId === job.id && (
+                <JobTimeline jobId={detailId} events={events}
+                             onClose={() => setDetailId(null)} />
+              )}
             </div>
           ))}
-        </div>
-      )}
-
-      {confirm && (
-        <ConfirmAction
-          title={`${confirm.action === "retry" ? "Retry" : "Cancel"} job ${confirm.job.id}`}
-          detail={`Current state: ${confirm.job.state}. This writes a job event and an audit row.`}
-          busy={busy}
-          onConfirm={(reason) => void act(reason)}
-          onCancel={() => setConfirm(null)}
-        />
-      )}
-
-      {detailId && (
-        <div className="panel mt-4 p-5">
-          <div className="flex items-center justify-between gap-4">
-            <h3 className="text-sm font-semibold">Timeline · {detailId}</h3>
-            <button type="button" className="text-mist-400 hover:text-mist-100"
-                    aria-label="Close timeline" onClick={() => setDetailId(null)}>
-              <X className="h-4 w-4" aria-hidden />
-            </button>
-          </div>
-          {events.length === 0 ? (
-            <p className="mt-3 text-sm text-mist-400">No events.</p>
-          ) : (
-            <ul className="mt-3 space-y-2 text-xs">
-              {events.map((event, index) => (
-                <li key={`${event.created_at}-${index}`} className="flex gap-3">
-                  <span className={`w-28 shrink-0 font-mono ${EVENT_TONE[event.event] ?? "text-mint-400"}`}>
-                    {event.event}
-                  </span>
-                  <span className="text-mist-400">{describeEvent(event)}</span>
-                  <span className="ml-auto shrink-0 text-mist-400">{shortDate(event.created_at)}</span>
-                </li>
-              ))}
-            </ul>
-          )}
         </div>
       )}
     </div>
