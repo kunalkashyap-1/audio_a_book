@@ -393,3 +393,11 @@ def test_unproven_strong_alias_is_promoted_to_a_row() -> None:
     names = {char.name for char in result.characters}
     assert "Kurtz" in names
     assert "Hang" not in names
+def test_strong_identity_link_merges_a_cover_name() -> None:
+    text = ('"Fine. At least tell me what is happening, Zade. Or Zack. '
+            'Which is your real name?" Zade shrugged. Zack said nothing. ') * 2
+    client = FakeClient([{"decisions": [_accepted("Zade", "m"),
+                                        _accepted("Zack", "m")]}])
+    result = resolve_cast(_named_candidates(["Zade", "Zack"]), client, sample_text=text)
+    assert [char.name for char in result.characters] == ["Zade"]
+    assert "Zack" in result.characters[0].aliases

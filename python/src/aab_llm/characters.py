@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Sequence
 
 from aab_core import Paused
@@ -171,6 +171,7 @@ Rules:
 # Keep the verification prompt inside small local models' context windows: one good quote
 # and one context window per candidate is enough to judge "even God would say ...".
 _EVIDENCE_PER_CANDIDATE = 1
+_CONTEXTS_PER_CANDIDATE = 3
 _EVIDENCE_CHARS = 180
 _CONTEXT_CHARS = 220
 # An alias is a name, not a word the model saw nearby. These are English function
@@ -215,6 +216,15 @@ _FRONT = re.compile(
     r"acknowledg\w*|also by\b|release date\b|language\b|credits\b)", re.I)
 _TOC = re.compile(r"^\s*[A-Z][^.!?]{0,70}?\s*(?:\.{2,}|[_\s]{2,})\s*\d{1,4}\s*$")
 _RIGHTS = re.compile(r"©|all rights reserved|isbn|project gutenberg", re.I)
+_FRONT_MARKERS = re.compile(
+    r"(?:©|all rights reserved|\bisbn\b|first edition|printed in|project gutenberg|"
+    r"\bcontents\b\s+(?:prologue|chapter|part|\d)|acknowledg|dedicat|"
+    r"by arrangement with|no part of this book)", re.I)
+
+
+def _front_matterish(snippet: Any) -> bool:
+    """True for copyright/dedication/TOC snippets that must not judge a character."""
+    return bool(_FRONT_MARKERS.search(str(snippet or "")[:600]))
 
 
 def _body_text(text: str) -> str:
@@ -506,6 +516,13 @@ def _hygienic_characters(characters: Sequence[LLMCharacter], text: str
     salvaged: list[str] = []
     for character in characters:
         forms = [character.name, *character.aliases]
+        if len(character.name.strip()) < 2 or character.name[:1].islower():
+            log.info("cast hygiene: dropped %r (not a proper name)", character.name)
+            for alias in character.aliases:
+                stats = _name_stats(alias, body)
+                if stats["total"] >= 3 and stats["mid"] >= 2:
+                    salvaged.append(alias)
+            continue
         primary_ok, primary_why = _name_like(character.name, body)
         if not primary_ok and primary_why == "absent-from-body":
             # A formal name can be absent while the text uses the bare surname
@@ -598,6 +615,116 @@ def _promote_names(characters: Sequence[LLMCharacter], names: Sequence[str], tex
             confidence=0.5, verified_by="llm", candidate_name=name))
         log.info("cast: promoted unproven alias %r back to its own row", name)
     return out
+
+
+def _strong_identity_links(characters: Sequence[LLMCharacter], text: str) -> list[dict]:
+    """Find deterministic co-reference between two accepted rows.
+
+    Only a pair that actually occurs near each other in the text is considered, and the
+    surrounding source span must itself prove identity (full-name form or an explicit
+    alias cue). Hypothetical/negated phrasing and family relations are refused by
+    ``_pair_proof``.
+    """
+    haystack = _match_text(text)
+    names = [character.name for character in characters]
+    positions: dict[str, list[int]] = {}
+    for name in names:
+        pattern = _name_re(name)
+        if pattern:
+            positions[name] = [match.start() for match in pattern.finditer(haystack)]
+    hints: list[dict] = []
+    for left in range(len(names)):
+        for right in range(left + 1, len(names)):
+            a, b = names[left], names[right]
+            xs, ys = positions.get(a) or [], positions.get(b) or []
+            if not xs or not ys:
+                continue
+            closest = None
+            ia = ib = 0
+            while ia < len(xs) and ib < len(ys):
+                distance = xs[ia] - ys[ib]
+                if closest is None or abs(distance) < abs(closest[0]):
+                    closest = (distance, xs[ia], ys[ib])
+                if abs(distance) <= 120:
+                    break
+                if distance < 0:
+                    ia += 1
+                else:
+                    ib += 1
+            if closest is None or abs(closest[0]) > 120:
+                continue
+            _, x, y = closest
+            low, high = min(x, y), max(x, y)
+            quote = " ".join(haystack[max(0, low - 140):high + 180].split())
+            proof = _pair_proof(a, b, quote)
+            if proof:
+                hints.append({"a": a, "b": b, "proof": proof, "quote": quote[:380]})
+    return hints
+
+
+def _apply_strong_links(characters: Sequence[LLMCharacter], text: str
+                       ) -> list[LLMCharacter]:
+    """Merge rows that the text itself proves are the same person."""
+    rows = list(characters)
+    region_text = " ".join(str(text or "").split()).casefold()
+    for link in _strong_identity_links(rows, text)[:12]:
+        ia = next((i for i, row in enumerate(rows)
+                   if row.name.casefold() == link["a"].casefold()), None)
+        ib = next((i for i, row in enumerate(rows)
+                   if row.name.casefold() == link["b"].casefold()), None)
+        if ia is None or ib is None or ia == ib:
+            continue
+        left, right = rows[ia], rows[ib]
+        genders = []
+        for row in (left, right):
+            persona = row.persona or {}
+            genders.append((str(persona.get("gender_presentation") or "unknown").lower(),
+                            float(persona.get("gender_confidence") or 0.0)))
+        known = {gender for gender, confidence in genders
+                 if gender in {"f", "m"} and confidence >= 0.6}
+        if len(known) > 1:
+            log.info("cast strong link blocked by conflicting genders: %r + %r",
+                     left.name, right.name)
+            continue
+        if not _same_region(left, right, region_text):
+            log.info("cast strong link blocked by different regions: %r + %r",
+                     left.name, right.name)
+            continue
+        merged = _merge_group([left, right])
+        forms = list(dict.fromkeys([merged.name, *merged.aliases]))
+        primary = max(forms, key=lambda form: (
+            _name_stats(form, text)["total"], len(form.split()), form == merged.name))
+        aliases = [form for form in forms if form.casefold() != primary.casefold()]
+        rows[ia] = replace(merged, name=primary, aliases=aliases[:12])
+        rows.pop(ib)
+        log.info("cast strong identity link %r + %r (%s) -> %r",
+                 left.name, right.name, link["proof"], primary)
+    return rows
+
+
+def _sample_windows(text: str, limit: int = 7000, windows: int = 5) -> str:
+    """Spread the sample across the book instead of sending only its opening pages.
+
+    A head-only sample is a known cast bias: characters who first appear late (or in a
+    different story of a collection) are judged from someone else's scene.
+    """
+    text = str(text or "")
+    if len(text) <= limit:
+        return text
+    window = max(600, limit // windows)
+    chunks: list[str] = []
+    for index in range(windows):
+        fraction = 0.10 + 0.80 * (index / max(1, windows - 1))
+        center = int(len(text) * fraction)
+        start = max(0, min(len(text) - window, center - window // 2))
+        if start and text[start:start + 1].strip():
+            space = text.find(" ", start)
+            if space >= 0:
+                start = space + 1
+        chunk = text[start:start + window].strip()
+        if chunk and (not chunks or chunk not in chunks[-1]):
+            chunks.append(chunk)
+    return "\n\n[…]\n\n".join(chunks)
 
 
 def _clean_aliases(name: str, aliases: Sequence[str], sample_text: str) -> list[str]:
@@ -842,14 +969,17 @@ def _verify_payload(candidates: Sequence[CastCandidate], sample_text: str, *,
                 "score": round(candidate.score, 2),
                 "speech_hits": candidate.speech_hits,
                 "evidence": [_clip(item, _EVIDENCE_CHARS)
-                             for item in candidate.evidence[:_EVIDENCE_PER_CANDIDATE]],
+                             for item in candidate.evidence[:_EVIDENCE_PER_CANDIDATE]
+                             if not _front_matterish(item)],
                 "context": [_clip(item, _CONTEXT_CHARS)
-                            for item in candidate.context[:_EVIDENCE_PER_CANDIDATE]],
+                            for item in candidate.context[:_CONTEXTS_PER_CANDIDATE]
+                            if not _front_matterish(item)],
                 "source": candidate.source,
             }
             for candidate in candidates
         ],
-        "text_sample": _clip(_body_text(sample_text), sample_chars),
+        "text_sample": _clip(_sample_windows(_body_text(sample_text), min(sample_chars, 7000), 5),
+                             sample_chars),
     }
     return (candidate_line + "\n\n" + prompt
             + "\n---\n" + json.dumps(payload, ensure_ascii=False))
@@ -1359,6 +1489,7 @@ def resolve_cast(candidates: Sequence[CastCandidate], client: ChatClient | None 
     accepted, salvaged = _hygienic_characters(accepted, sample_text)
     accepted, promotable = _validated_aliases(accepted, sample_text)
     merged = _merge_alias_clusters(accepted, sample_text)
+    merged = _apply_strong_links(merged, sample_text)
     merged = _promote_names(merged, [*salvaged, *promotable], sample_text)
     deduped: list[LLMCharacter] = []
     seen: set[str] = set()

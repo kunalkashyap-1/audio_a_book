@@ -21,8 +21,9 @@ from aab_ingest import (COVER_EXT, Chapter, DiffLog, ParsedBook, clean_chapter_t
 from aab_llm import registry as llm_registry
 from aab_llm import websearch
 from aab_llm.client import ChatClient
-from aab_llm.characters import (CastCandidate, LLMCharacter, ResolvedCast,
-                                find_base_characters, merge_characters, resolve_cast)
+from aab_llm.characters import (CastCandidate, LLMCharacter, ResolvedCast, _body_text,
+                                _front_matterish, _quote_in_source, find_base_characters,
+                                merge_characters, resolve_cast)
 from aab_llm.ocr import OcrError, ocr_provider_from_settings
 from aab_llm.parse_scanned import (ScannedStructure, detect_structure, iter_chapters,
                                    parse_scanned_pdf)
@@ -269,7 +270,13 @@ def _resolve_cast(settings, client: ChatClient | None, candidates: list[CastCand
 def _heuristic_candidates(cast, text: str, evidence: dict[str, list[str]],
                           settings) -> list[CastCandidate]:
     context = collect_cast_context(
-        text, cast.names, per_name=getattr(settings, "cast_context_snippets", 2))
+        text, cast.names,
+        per_name=max(4, getattr(settings, "cast_context_snippets", 2)))
+    context = {name: [snippet for snippet in snippets
+                      if not _front_matterish(snippet)]
+               for name, snippets in context.items()}
+    evidence = {name: [quote for quote in quotes if not _front_matterish(quote)]
+                for name, quotes in evidence.items()}
     return [
         CastCandidate(
             name=name,
@@ -462,7 +469,10 @@ def _ingest_parsed(engine: sa.Engine, settings, work: dict, revision_id: str,
                         chapters=cleaned_chapters, parser_version=parsed.parser_version,
                         characters=parsed.characters, cover=parsed.cover)
     full_text = "\n\n".join(chapter.text for chapter in parsed.chapters)
-    heuristic = extract_cast(full_text)
+    # Cast work reads the body only: a dedication or copyright line must not create,
+    # alias or reject a character. Chapters and attribution keep the full text.
+    cast_text = _body_text(full_text)
+    heuristic = extract_cast(cast_text)
     log.info("parsed %s: %d chapters, %d words, %d heuristic cast candidates",
              revision_id, len(parsed.chapters), parsed.word_count, len(heuristic.names))
 
@@ -471,14 +481,18 @@ def _ingest_parsed(engine: sa.Engine, settings, work: dict, revision_id: str,
     # are added as candidates and must pass the same strict check.
     initial_genders = infer_genders(full_text, heuristic.names)
     evidence, _ = _units_for(parsed.chapters, heuristic.names, initial_genders)
-    candidates = _heuristic_candidates(heuristic, full_text, evidence, settings)
+    if cast_text != full_text:
+        evidence = {name: [quote for quote in quotes
+                           if _quote_in_source(quote, cast_text)]
+                    for name, quotes in evidence.items()}
+    candidates = _heuristic_candidates(heuristic, cast_text, evidence, settings)
     if parsed.characters:
-        candidates += _llm_candidates(parsed.characters, full_text, settings)
-    resolved = _resolve_cast(settings, clients.cast, _merge_candidates(candidates), full_text)
+        candidates += _llm_candidates(parsed.characters, cast_text, settings)
+    resolved = _resolve_cast(settings, clients.cast, _merge_candidates(candidates), cast_text)
     if not resolved.characters and clients.cast is not None:
-        web = _web_candidates(work, settings, clients.cast, full_text)
+        web = _web_candidates(work, settings, clients.cast, cast_text)
         if web:
-            resolved = _resolve_cast(settings, clients.cast, web, full_text)
+            resolved = _resolve_cast(settings, clients.cast, web, cast_text)
 
     # Re-attribute dialogue using only accepted names; canonical and candidate forms both
     # resolve to the same character id.
@@ -612,6 +626,7 @@ def _ingest_streamed(engine: sa.Engine, job: dict, settings, work: dict,
 def _grow_cast(engine: sa.Engine, work: dict, text: str, state: _State, settings,
                clients: _Clients, provider) -> None:
     """Names can first appear in any chapter; verify and add them as we go."""
+    text = _body_text(text)
     cast = extract_cast(text)
     new_names = [name for name in cast.names if name.casefold() not in state.name_to_id]
     if not new_names:
