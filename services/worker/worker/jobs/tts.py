@@ -20,7 +20,7 @@ from aab_llm import attribution
 from aab_llm import context as llm_context
 from aab_llm import registry as llm_registry
 from aab_llm.narration import (NARRATION_PROMPT_VERSION, ChapterVoice,
-                               analyze_chapter_voice)
+                               analyze_chapter_voice, label_consensus)
 from aab_providers import UnsupportedLanguage, require_supported_languages
 from aab_tts import (model_block, params_block, perf_block, render_key, speakable,
                      speaker_identity, voice_block)
@@ -110,6 +110,34 @@ def _previous_pov(conn, chapter: dict, characters: list[dict]) -> str | None:
                  if row["id"] == voice["character_id"]), None)
 
 
+def _label_prior(engine: sa.Engine, chapter: dict, characters: list[dict]) -> str | None:
+    """Consensus POV for this chapter's label from strict self-ties in sibling chapters.
+
+    Deterministic and model-free: it never uses a stored (possibly wrong) narration
+    decision, only explicit self-identification in the prose. A label with conflicting
+    owners contributes nothing.
+    """
+    label = str(chapter.get("pov_label") or "").strip()
+    if not label or len(characters) < 2:
+        return None
+    rows = []
+    with engine.connect() as conn:
+        revision_id = chapter.get("revision_id") or db.get_chapter(
+            conn, chapter["id"]).get("revision_id")
+        chapters = db.list_chapters_for_revision(conn, revision_id)
+        siblings = [row for row in chapters
+                    if str(row.get("pov_label") or "").strip().casefold()
+                    == label.casefold()]
+        for row in siblings[:20]:
+            rows.append({
+                "label": row.get("pov_label"),
+                "lines": [{"kind": line["kind"], "text": line["text"]}
+                          for line in db.chapter_lines(conn, row["id"])
+                          if line["kind"] in {"narration", "dialogue"}],
+            })
+    return label_consensus(characters, rows).get(" ".join(label.split()).casefold())
+
+
 def _narration_state(voice) -> str:
     if voice.bound:
         return "manual" if voice.verified_by == "manual" else "bound"
@@ -144,9 +172,18 @@ def _apply_narration_voice(engine: sa.Engine, settings, chapter: dict, voice, *,
         if state in bound_states and character_id:
             proposed[segment["id"]] = character_id
             bind += 1
-        elif state in {"third_person", "dialogue_only"}:
-            proposed[segment["id"]] = None
-            base += 1
+        elif state in {"third_person", "dialogue_only", "mixed", "unclear",
+                       "unresolved"}:
+            # An unbound state must not keep a stale chapter-level binding from an
+            # earlier pass. Per-line LLM/heuristic assignments are this chapter's own
+            # work and are preserved; a transient model error keeps everything.
+            source = str(segment.get("attribution_source") or "")
+            if transient or source not in {"chapter_pov", "chapter_override",
+                                          "chapter_voice"}:
+                proposed[segment["id"]] = segment.get("character_id")
+            else:
+                proposed[segment["id"]] = None
+                base += 1
         else:
             proposed[segment["id"]] = segment.get("character_id")
 
@@ -187,10 +224,15 @@ def _apply_narration_voice(engine: sa.Engine, settings, chapter: dict, voice, *,
                 conn, chapter["id"], character_id,
                 source="chapter_override" if state == "manual" else "chapter_pov",
                 only_unattributed=False, preserve_manual=True)
-        elif state in {"third_person", "dialogue_only"}:
-            db.assign_narration_speaker(
-                conn, chapter["id"], None, source="chapter_voice",
-                only_unattributed=False, preserve_manual=True)
+        elif (state in {"third_person", "dialogue_only", "mixed", "unclear",
+                        "unresolved"} and not transient):
+            stale = [segment["id"] for segment in segments
+                     if segment["kind"] == "narration"
+                     and str(segment.get("attribution_source") or "")
+                     in {"chapter_pov", "chapter_override", "chapter_voice"}]
+            if stale:
+                db.apply_attribution(conn, chapter["id"], dict.fromkeys(stale),
+                                     source="chapter_voice")
         if not transient:
             db.save_chapter_narration_voice(
                 conn, chapter["id"], content_hash=content_hash, cast_hash=cast_hash,
@@ -305,6 +347,7 @@ def _attribute_narration(engine: sa.Engine, settings, chapter: dict, work: dict,
     voice = analyze_chapter_voice(
         lines, characters, client,
         pov_label=chapter.get("pov_label"), previous_pov=previous_pov,
+        label_prior=_label_prior(engine, chapter, characters),
         context_chars=_narration_context_chars(settings, context_tokens))
 
     character_id = None

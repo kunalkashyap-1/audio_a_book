@@ -1139,3 +1139,30 @@ def test_render_prunes_segment_audio_after_master(engine, settings, tmp_path) ->
     assert master.exists()
     # Segment WAVs are gone; the chapter master is the listening unit.
     assert not list((tuned.media_dir / "segments").rglob("*.wav"))
+
+
+def test_base_voice_follows_the_narrator_gender(engine) -> None:
+    traits = {f"M{index}": {"gender": "m"} for index in range(1, 4)}
+    traits.update({f"F{index}": {"gender": "f"} for index in range(1, 4)})
+    presets = ["M1", "M2", "M3", "F1", "F2", "F3"]
+    with engine.begin() as conn:
+        work = db.create_work(conn, title="Narrator", author=None, language="en",
+                              rights_basis="public_domain_us")
+        db.insert_characters(conn, work["id"], [
+            {"name": "Alice", "role": "protagonist",
+             "persona": {"gender_presentation": "f", "gender_confidence": 0.9,
+                         "gender_source": "llm", "verified_by": "llm"}},
+            {"name": "Bob",
+             "persona": {"gender_presentation": "m", "gender_confidence": 0.9,
+                         "gender_source": "llm", "verified_by": "llm"}},
+            {"name": "Mystery", "persona": {"gender_presentation": "unknown"}},
+        ])
+        db.ensure_voices(conn, work["id"], "test-model", presets, voice_traits=traits)
+        profiles = db.list_voice_profiles(conn, work["id"])
+    base = next(profile for profile in profiles if profile["character_id"] is None)
+    assert base["preset_id"] == "F1"
+    assert base["persona"]["gender_presentation"] == "f"
+    mystery = next(profile for profile in profiles
+                   if profile["canonical_name"] == "Mystery")
+    # Unknown gender stays inside the base voice's gender, never an arbitrary opposite.
+    assert traits[mystery["preset_id"]]["gender"] == "f"

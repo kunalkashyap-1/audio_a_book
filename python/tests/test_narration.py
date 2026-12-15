@@ -225,8 +225,9 @@ def test_third_person_chapter_keeps_the_base_voice(engine, settings,
 
 def test_first_person_without_a_name_is_flagged_not_guessed(engine, settings,
                                                              monkeypatch) -> None:
-    seeded = _seed_chapter(engine)
-    client = FakeClient(_voice(None, ["I, Addie, knew the truth"]))
+    seeded = _seed_chapter(engine, text="I sat by the window and watched the rain.")
+    client = FakeClient(_voice(None, ["I sat by the window"]),
+                        {"pov_character": "", "evidence": [], "confidence": 0.0})
     monkeypatch.setattr(tts_job, "_cast_client", lambda engine, settings: client)
 
     decision = tts_job._attribute_narration(
@@ -242,24 +243,27 @@ def test_first_person_without_a_name_is_flagged_not_guessed(engine, settings,
 
 def test_unresolved_decision_is_retried_on_the_next_render(engine, settings,
                                                            monkeypatch) -> None:
-    seeded = _seed_chapter(engine)
-    first = FakeClient(_voice(None, ["I, Addie, knew the truth"]))
+    seeded = _seed_chapter(engine, text="I sat by the window and watched the rain.")
+    first = FakeClient(_voice(None, ["I sat by the window"]),
+                       {"pov_character": "", "evidence": [], "confidence": 0.0})
     monkeypatch.setattr(tts_job, "_cast_client", lambda engine, settings: first)
     decision = tts_job._attribute_narration(
         engine, _auto(settings), seeded["chapter"], seeded["work"])
     assert decision["state"] == "unresolved"
 
-    second = FakeClient(_voice("Addie", ["I, Addie, knew the truth"]))
+    second = FakeClient(_voice(None, ["I sat by the window"]),
+                        {"pov_character": "", "evidence": [], "confidence": 0.0})
     monkeypatch.setattr(tts_job, "_cast_client", lambda engine, settings: second)
     decision = tts_job._attribute_narration(
         engine, _auto(settings), seeded["chapter"], seeded["work"])
 
-    assert decision["state"] == "bound"
-    assert len(second.calls) == 1
+    assert decision["state"] == "unresolved"
+    # The unresolved row is not reused: primary call plus one bounded retry.
+    assert len(second.calls) == 2
 
 
 def test_transient_voice_error_is_not_cached(engine, settings, monkeypatch) -> None:
-    seeded = _seed_chapter(engine)
+    seeded = _seed_chapter(engine, text="I sat by the window and watched the rain.")
     client = FakeClient(RuntimeError("provider down"))
     monkeypatch.setattr(tts_job, "_cast_client", lambda engine, settings: client)
 
@@ -270,19 +274,24 @@ def test_transient_voice_error_is_not_cached(engine, settings, monkeypatch) -> N
     with engine.connect() as conn:
         assert db.get_chapter_narration_voice(conn, seeded["chapter"]["id"]) is None
 
-    retry = FakeClient(_voice("Addie", ["I, Addie, knew the truth"]))
+    retry = FakeClient(_voice(None, ["I sat by the window"]),
+                       {"pov_character": "", "evidence": [], "confidence": 0.0})
     monkeypatch.setattr(tts_job, "_cast_client", lambda engine, settings: retry)
     decision = tts_job._attribute_narration(
         engine, _auto(settings), seeded["chapter"], seeded["work"])
 
-    assert decision["state"] == "bound"
-    assert len(retry.calls) == 1
+    assert decision["state"] == "unresolved"
+    assert len(retry.calls) == 2
+    with engine.connect() as conn:
+        assert db.get_chapter_narration_voice(
+            conn, seeded["chapter"]["id"])["state"] == "unresolved"
 
 
 def test_required_mode_fails_an_unresolved_first_person_chapter(engine, settings,
                                                                 monkeypatch) -> None:
-    seeded = _seed_chapter(engine)
-    client = FakeClient(_voice(None, ["I, Addie, knew the truth"]))
+    seeded = _seed_chapter(engine, text="I sat by the window and watched the rain.")
+    client = FakeClient(_voice(None, ["I sat by the window"]),
+                        {"pov_character": "", "evidence": [], "confidence": 0.0})
     monkeypatch.setattr(tts_job, "_cast_client", lambda engine, settings: client)
 
     with pytest.raises(RuntimeError, match="narration voice unresolved"):
@@ -293,7 +302,7 @@ def test_required_mode_fails_an_unresolved_first_person_chapter(engine, settings
 
 def test_evidence_from_dialogue_only_is_not_a_pov_answer(engine, settings,
                                                          monkeypatch) -> None:
-    seeded = _seed_chapter(engine)
+    seeded = _seed_chapter(engine, text="I sat by the window and watched the rain.")
     client = FakeClient(_voice("Addie", ['"Wait," Jay said.']))
     monkeypatch.setattr(tts_job, "_cast_client", lambda engine, settings: client)
 
@@ -390,24 +399,24 @@ def test_analyze_chapter_voice_sees_a_mid_chapter_self_address() -> None:
     lines = [{"kind": "narration", "text": "I walked on and thought about my day. " * 8}
              for _ in range(400)]
     lines[200] = {"kind": "narration",
-                  "text": "Geez, Addie, what if she hates her freckles? Dumbass."}
+                  "text": "I'm Addie, I thought. What if she hates her freckles?"}
     lines.append({"kind": "dialogue", "text": "Goddammit, Addie,"})
     client = FakeClient(_voice("Addie", [
         "I walked on and thought about my day",
-        "Geez, Addie, what if she hates her freckles",
+        "I'm Addie, I thought",
     ]))
     voice = analyze_chapter_voice(
         lines, [{"canonical_name": "Addie", "aliases": []}, {"canonical_name": "Jay"}],
         client, context_chars=10000)
     assert voice.character_name == "Addie"
-    assert "Geez, Addie" in client.calls[0]
+    assert "I'm Addie" in client.calls[0]
 
 
 def test_analyze_chapter_voice_binds_a_late_name() -> None:
     lines = [{"kind": "narration", "text": f"I kept walking. Step {index}."}
              for index in range(200)]
-    lines.append({"kind": "narration", "text": "Geez, Addie, I thought."})
-    client = FakeClient(_voice("Addie", ["Geez, Addie, I thought"]))
+    lines.append({"kind": "narration", "text": "I'm Addie, I thought."})
+    client = FakeClient(_voice("Addie", ["I'm Addie, I thought"]))
     voice = analyze_chapter_voice(
         lines, [{"canonical_name": "Addie", "aliases": []}, {"canonical_name": "Jay"}],
         client, context_chars=2000)
@@ -415,7 +424,7 @@ def test_analyze_chapter_voice_binds_a_late_name() -> None:
     assert voice.verified_by == "llm"
 
 
-def test_dialogue_address_binds_when_the_name_is_in_the_prose() -> None:
+def test_dialogue_address_alone_does_not_bind() -> None:
     lines = [
         {"kind": "narration", "text": "I thump my head against the headrest."},
         {"kind": "narration", "text": "Geez, Addie, what if she hates her freckles?"},
@@ -424,7 +433,7 @@ def test_dialogue_address_binds_when_the_name_is_in_the_prose() -> None:
     client = FakeClient(_voice("Addie", ["Goddammit, Addie,"]))
     voice = analyze_chapter_voice(
         lines, [{"canonical_name": "Addie", "aliases": []}], client)
-    assert voice.character_name == "Addie"
+    assert voice.character_name is None
 
 
 def test_dialogue_only_name_cannot_become_the_narrator() -> None:
@@ -442,11 +451,11 @@ def test_retry_binds_when_the_first_answer_is_conservative() -> None:
     lines = [{"kind": "narration", "text": "I walked on. " * 20}
              for _ in range(60)]
     lines[30] = {"kind": "narration",
-                 "text": "Geez, Addie, what if she hates her freckles?"}
+                 "text": "I'm Addie, I thought. What if she hates her freckles?"}
     client = FakeClient(
         _voice(None, ["I walked on"]),
         {"pov_character": "Addie",
-         "evidence": ["Geez, Addie, what if she hates her freckles"],
+         "evidence": ["I'm Addie, I thought"],
          "confidence": 0.9},
     )
     voice = analyze_chapter_voice(
@@ -493,3 +502,101 @@ def test_voice_hash_tracks_narration_assignment(engine) -> None:
             conn, seeded["chapter"]["id"], seeded["addie"]["id"])
         after = db.current_voice_hash(conn, seeded["chapter"]["id"])
     assert before and after and before != after
+
+
+def test_conflicting_self_identifications_do_not_bind() -> None:
+    lines = [
+        {"kind": "narration", "text": "I'm Addie, and this is my house."},
+        {"kind": "narration", "text": "Call me Zade, the man said."},
+    ]
+    client = FakeClient(_voice("Addie", ["I'm Addie, and this is my house."]))
+    voice = analyze_chapter_voice(
+        lines, [{"canonical_name": "Addie"}, {"canonical_name": "Zade"}], client)
+    assert voice.character_name is None
+
+
+def test_alias_answer_is_mapped_to_its_canonical_row() -> None:
+    lines = [{"kind": "narration", "text": "I'm Zack, I told her."},
+             {"kind": "narration", "text": "She didn't believe me."}]
+    client = FakeClient(_voice("Zack", ["I'm Zack, I told her"]))
+    voice = analyze_chapter_voice(
+        lines, [{"canonical_name": "Zade", "aliases": ["Zack"]},
+                {"canonical_name": "Addie"}], client)
+    assert voice.character_name == "Zade"
+
+
+def test_label_prior_binds_when_no_local_tie() -> None:
+    lines = [{"kind": "narration", "text": "I walked down the hall."},
+             {"kind": "narration", "text": "I checked every lock twice."}]
+    client = FakeClient(_voice(None, ["I walked down the hall"], confidence=0.9))
+    voice = analyze_chapter_voice(
+        lines, [{"canonical_name": "Addie"}, {"canonical_name": "Zade"}],
+        client, label_prior="Zade")
+    assert voice.character_name == "Zade"
+    assert voice.verified_by == "label_prior"
+
+
+def test_label_consensus_uses_strict_ties_only() -> None:
+    from aab_llm.narration import label_consensus
+    chapters = [
+        {"label": "The Shadow",
+         "lines": [{"kind": "narration", "text": "Call me Zade."}]},
+        {"label": "The Shadow",
+         "lines": [{"kind": "narration", "text": "I waited in the dark."}]},
+        {"label": "The Manipulator",
+         "lines": [{"kind": "narration", "text": "I'm Addie."}]},
+        {"label": "Conflicted",
+         "lines": [{"kind": "narration", "text": "I'm Addie."},
+                   {"kind": "narration", "text": "Call me Zade."}]},
+    ]
+    priors = label_consensus(
+        [{"canonical_name": "Addie"}, {"canonical_name": "Zade"}], chapters)
+    assert priors == {"the shadow": "Zade", "the manipulator": "Addie"}
+
+
+def test_unresolved_chapter_clears_stale_auto_narration(engine, settings,
+                                                        monkeypatch) -> None:
+    seeded = _seed_chapter(engine, text="I sat by the window and watched the rain.")
+    with engine.begin() as conn:
+        narration = [segment for segment in
+                     db.chapter_segments(conn, seeded["chapter"]["id"])
+                     if segment["kind"] == "narration"]
+        db.apply_attribution(
+            conn, seeded["chapter"]["id"], {narration[0]["id"]: seeded["addie"]["id"]},
+            source="chapter_pov")
+        db.apply_attribution(
+            conn, seeded["chapter"]["id"], {narration[1]["id"]: seeded["jay"]["id"]},
+            source="llm")
+    client = FakeClient(_voice(None, ["I sat by the window"], confidence=0.2),
+                        {"pov_character": "", "evidence": [], "confidence": 0.0})
+    monkeypatch.setattr(tts_job, "_cast_client", lambda engine, settings: client)
+    tts_job._attribute_narration(
+        engine, _auto(settings), seeded["chapter"], seeded["work"])
+    with engine.connect() as conn:
+        after = {segment["id"]: segment for segment in
+                 db.chapter_segments(conn, seeded["chapter"]["id"])
+                 if segment["kind"] == "narration"}
+    # A stale chapter-level binding is cleared; a per-line LLM assignment is this
+    # chapter's own work and survives.
+    assert after[narration[0]["id"]]["character_id"] is None
+    assert after[narration[1]["id"]]["character_id"] == seeded["jay"]["id"]
+
+
+def test_transient_voice_error_keeps_existing_narration(engine, settings,
+                                                        monkeypatch) -> None:
+    seeded = _seed_chapter(engine, text="I sat by the window and watched the rain.")
+    with engine.begin() as conn:
+        segments = db.chapter_segments(conn, seeded["chapter"]["id"])
+        first = next(segment for segment in segments if segment["kind"] == "narration")
+        db.apply_attribution(
+            conn, seeded["chapter"]["id"], {first["id"]: seeded["addie"]["id"]},
+            source="chapter_pov")
+    client = FakeClient(RuntimeError("provider down"))
+    monkeypatch.setattr(tts_job, "_cast_client", lambda engine, settings: client)
+    tts_job._attribute_narration(
+        engine, _auto(settings), seeded["chapter"], seeded["work"])
+    with engine.connect() as conn:
+        narration = {segment["id"]: segment for segment in
+                     db.chapter_segments(conn, seeded["chapter"]["id"])
+                     if segment["kind"] == "narration"}
+    assert narration[first["id"]]["character_id"] == seeded["addie"]["id"]

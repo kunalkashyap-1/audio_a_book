@@ -193,6 +193,413 @@ def _word_in(text: str, phrase: str) -> bool:
         rf"(?<![a-z0-9]){re.escape(needle)}(?![a-z0-9])", haystack) is not None
 
 
+# ---------------------------------------------------------------- source-grounded names
+_HYPHEN_BREAK = re.compile(r"(?<=[A-Za-z])[-\u00ad]\s*\n?\s*(?=[a-z])")
+
+
+def _match_text(value: Any) -> str:
+    """Matching view: OCR line-break hyphenation (``Ivano- vitch``) is joined.
+
+    Without this, a fragment of a wrapped word looks like a cast member: ``Fyo- dorovna``
+    yields ``Fyo``, ``Masta- kovitch`` yields ``Masta``, ``Ivano- vitch`` yields ``Ivano``.
+    """
+    return _HYPHEN_BREAK.sub("", str(value or ""))
+
+
+_FRONT = re.compile(
+    r"^\s*(?:©|copyright\b|all rights reserved|isbn\b|printed in\b|first published\b|"
+    r"published by\b|project gutenberg|the project gutenberg|ebook\b|e-book\b|"
+    r"contents\s*$|table of contents|title\s*[:.]|author\s*[:.]|translat(?:ed|or) by\b|"
+    r"preface by\b|introduction by\b|cover (?:design|art)|interior design|"
+    r"www\.|https?://|set in\b|manufactured in\b|distributed by\b|dedicat\w*|"
+    r"acknowledg\w*|also by\b|release date\b|language\b|credits\b)", re.I)
+_TOC = re.compile(r"^\s*[A-Z][^.!?]{0,70}?\s*(?:\.{2,}|[_\s]{2,})\s*\d{1,4}\s*$")
+_RIGHTS = re.compile(r"©|all rights reserved|isbn|project gutenberg", re.I)
+
+
+def _body_text(text: str) -> str:
+    """Book body: no Project Gutenberg boilerplate, leading copyright page or TOC.
+
+    Front matter pollutes cast evidence (a copyright line made ``Part``/``All`` aliases
+    of Viktor Frankl, a TOC made ``Letter`` an alias of Walton). Conservative: it only
+    skips the leading block and the trailing licence.
+    """
+    body = str(text or "")
+    match = re.search(r"\*\*\*\s*START OF[^\n]*\n", body, re.I)
+    if match:
+        body = body[match.end():]
+    match = re.search(r"\*\*\*\s*END OF", body, re.I)
+    if match:
+        body = body[:match.start()]
+    lines = body.splitlines()
+    start = 0
+    for index, line in enumerate(lines[:250]):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if _FRONT.search(stripped) or _TOC.search(stripped) or _RIGHTS.search(stripped):
+            continue
+        if len(stripped) >= 180:
+            start = index
+            break
+    return "\n".join(lines[start:])
+
+
+def _phrase_re(name: Any) -> str:
+    tokens = [re.escape(token)
+              for token in re.split(r"\s+", str(name or "").strip()) if token]
+    return r"[\s\-]+".join(tokens)
+
+
+def _name_re(name: Any, flags: int = 0):
+    tokens = [re.escape(token)
+              for token in re.split(r"\s+", str(name or "").strip()) if token]
+    if not tokens:
+        return None
+    return re.compile(r"(?<![A-Za-z0-9])" + r"[\s\-]+".join(tokens) + r"(?![A-Za-z0-9])",
+                      flags)
+
+
+_LOC_BEFORE = re.compile(
+    r"(?i)\b(?:in|to|from|at|of|near|across|around|outside|inside|leave|leaving|left|"
+    r"visit|reached|toward|towards|via|through|into|out\s+of|rid|settle\s+in|"
+    r"settled\s+in|born\s+in|live\s+in|lived\s+in|coming\s+to|return\s+to|returned\s+to)"
+    r"\s*$")
+_PLACE_AFTER = re.compile(
+    r"\s*(?:Manor|House|Hall|Home|Estate|Castle|Palace|Tower|Street|St\.|Avenue|Ave\.|"
+    r"Road|Rd\.|Lane|Drive|Boulevard|Blvd\.|Court|Place|Square|Park|Bridge|Station|"
+    r"Airport|City|Town|Village|County|River|Lake|Mountain|Island|Bay|Forest|Woods|"
+    r"University|College|School|Hospital|Church|Cathedral|Inn|Hotel|Club|Cafe|"
+    r"Restaurant|Company|Corp\.|Corporation|Inc\.|Academy|Prison|Camp)\b", re.I)
+_FAMILY_WORDS = re.compile(
+    r"\b(?:son|daughter|father|mother|dad|mom|parent|child|brother|sister|sibling|"
+    r"wife|husband|spouse|uncle|aunt|cousin|nephew|niece|grandson|granddaughter|"
+    r"grandfather|grandmother|grandpa|grandma|in\-law|stepson|stepdaughter|"
+    r"stepfather|stepmother|married|widow|ex\-wife|ex\-husband)\b", re.I)
+_SPEECH_VERB_WORD = re.compile(
+    r"\b(?:said|says|asked|asks|replied|replies|answered|cried|shouted|whispered|"
+    r"murmured|muttered|added|exclaimed|observed|remarked)\b", re.I)
+
+
+def _heading_like(line: str, name: str) -> bool:
+    stripped = str(line or "").strip()
+    if not stripped or len(stripped) > 100:
+        return False
+    if re.match(r"^\s*" + _phrase_re(name) + r"\b[^\n]{0,50}\d+\s*$", stripped, re.I):
+        return True
+    if stripped.isupper():
+        return True
+    if re.match(r"^\s*" + _phrase_re(name) + r"\s*(?:$|[_:—–\-])", stripped, re.I):
+        return True
+    words = stripped.split()
+    return (len(words) <= 5 and not re.search(r"[.!?\"”]\s*$", stripped)
+            and not re.search(r"\b(?:said|says|asked|cried|replied|thought)\b",
+                              stripped, re.I))
+
+
+def _has_speech_use(name: str, text: str) -> bool:
+    """A common-word name that is actually used as a speaker (``Will said``) survives."""
+    pattern = _name_re(name)
+    if not pattern:
+        return False
+    haystack = _match_text(text)
+    for match in pattern.finditer(haystack):
+        if (_SPEECH_VERB_WORD.search(haystack[max(0, match.start() - 40):match.start()])
+                or _SPEECH_VERB_WORD.search(haystack[match.end():match.end() + 40])):
+            return True
+    return False
+
+
+def _name_stats(name: str, text: str) -> dict:
+    out = {"total": 0, "frag": 0, "heading": 0, "mid": 0, "det": 0, "lower": 0,
+           "verbish": 0}
+    pattern = _name_re(name)
+    if not pattern or not text:
+        return out
+    haystack = _match_text(text)
+    matches = list(pattern.finditer(haystack))
+    out["total"] = len(matches)
+    for match in matches:
+        before = haystack[max(0, match.start() - 28):match.start()]
+        after = haystack[match.end():match.end() + 28]
+        if re.search(r"[-\u00ad]\s*$", before) or re.match(r"^[-\u00ad]", after):
+            out["frag"] += 1
+            continue
+        # OCR swaps a letter for a capital that then looks like a name
+        # (``would Uke me``, ``Vasya Ufted his head``): modal before + object after
+        # is a verb slot, not a name.
+        if (re.search(r"\b(?:would|should|could|can|must|may|might|will|shall)\s+$",
+                      before, re.I)
+                and re.match(r"\s+(?:me|him|her|them|it|us|you|my|your|his|the|a|an)\b",
+                             after, re.I)):
+            out["verbish"] += 1
+        line_start = haystack.rfind("\n", 0, match.start()) + 1
+        line_end = haystack.find("\n", match.start())
+        line = haystack[line_start: line_end if line_end >= 0 else len(haystack)]
+        before_line = haystack[line_start:match.start()]
+        tail = re.split(r"(?<=[.!?])\s+", before_line)[-1]
+        sentence_initial = not tail.strip(' "\'“”‘’')
+        if sentence_initial:
+            if _heading_like(line, name):
+                out["heading"] += 1
+        else:
+            out["mid"] += 1
+        if re.search(r"(?:\b(?:the|a|an|his|her|my|your|their|our|this|that|"
+                     r"these|those|some|any)\b[^.!?\n]{0,24})$", before, re.I):
+            out["det"] += 1
+    if str(name) != str(name).lower():
+        low_pattern = re.compile(
+            r"(?<![A-Za-z0-9])" + _phrase_re(str(name).lower()) + r"(?![A-Za-z0-9])")
+        out["lower"] = len(low_pattern.findall(haystack))
+    return out
+
+
+def _name_like(name: str, text: str, *, strict_descriptor: bool = False
+               ) -> tuple[bool, str]:
+    """Deterministic proper-name check: present in body, not fragment/heading/common word."""
+    stats = _name_stats(name, text)
+    if stats["total"] == 0:
+        return False, "absent-from-body"
+    if stats["total"] == stats["frag"]:
+        return False, "hyphen-fragment-only"
+    if stats["total"] == stats["heading"]:
+        return False, "heading-only"
+    if (stats["lower"] >= max(4, 2 * stats["total"])
+            and not _has_speech_use(name, text)):
+        return False, f"common-word({stats['lower']} lower/{stats['total']})"
+    if stats["mid"] == 0 and stats["total"] == 2:
+        return False, "sentence-initial-only"
+    if stats["verbish"] >= max(2, 0.6 * stats["total"]):
+        return False, f"verb-slot({stats['verbish']}/{stats['total']})"
+    if (strict_descriptor and stats["det"] >= max(2, 0.6 * stats["total"])
+            and stats["total"] - stats["det"] < 2):
+        return False, "descriptor-only"
+    return True, "ok"
+
+
+def _place_like(name: str, text: str) -> bool:
+    pattern = _name_re(name)
+    if not pattern:
+        return True
+    haystack = _match_text(text)
+    occurrences = list(pattern.finditer(haystack))
+    if len(occurrences) < 3:
+        return False
+    hits = 0
+    for match in occurrences:
+        if (_LOC_BEFORE.search(haystack[max(0, match.start() - 30):match.start()])
+                or _PLACE_AFTER.match(haystack[match.end():match.end() + 40])):
+            hits += 1
+    return hits / len(occurrences) >= 0.85
+
+
+def _variant_of(left: str, right: str) -> bool:
+    a = re.findall(r"[a-z0-9]+", _match_text(str(left or "")).casefold())
+    b = re.findall(r"[a-z0-9]+", _match_text(str(right or "")).casefold())
+    if not a or not b:
+        return False
+    return set(a) <= set(b) or set(b) <= set(a)
+
+
+_IRREALIS = re.compile(
+    r"\b(?:if|would|would-be|should|suppose|supposing|imagine|wish|pretend\w*|"
+    r"as if|as though|not|never|no one|nobody|instead of|rather than|might have|"
+    r"could have|name of|call(?:ed|s)? (?:her|him|them|it)|the late)\b", re.I)
+
+
+def _pair_proof(left: str, right: str, quote: str) -> str | None:
+    """Proof kind when the quote itself ties two names as the same person.
+
+    Hypothetical/negated/heading phrasing is refused: ``"I should like to see Madame
+    Polzunkov"`` is a wish about a would-be wife, not an identity statement.
+    """
+    text = _match_text(_norm(quote))
+    if not text or len(text) < 5:
+        return None
+    for a, b in ((left, right), (right, left)):
+        for match in re.finditer(
+                r"(?<![a-z0-9])" + _phrase_re(a) + r"[\s\-]+" + _phrase_re(b)
+                + r"(?![a-z0-9])", text, re.I):
+            before = text[max(0, match.start() - 70):match.start()]
+            after = text[match.end():match.end() + 40]
+            if _IRREALIS.search(before) or re.match(r"['’]s\b", after):
+                continue
+            if _FAMILY_WORDS.search(text[max(0, match.start() - 40):match.end() + 40]):
+                continue
+            return "full-name"
+    left_matches = list(_name_re(left, re.I).finditer(text)) if _name_re(left) else []
+    right_matches = list(_name_re(right, re.I).finditer(text)) if _name_re(right) else []
+    for x in left_matches:
+        for y in right_matches:
+            low, high = sorted((x.start(), y.start()))
+            if max(x.end(), y.end()) - min(x.start(), y.start()) > 110:
+                continue
+            near = text[max(0, low - 100):min(len(text), max(x.end(), y.end()) + 110)]
+            if not re.search(
+                    r"\b(?:alias|aliases|aka|also\s+known\s+as|known\s+as|real\s+name|"
+                    r"actual\s+name|true\s+name|undercover|cover\s+name|secret\s+identity|"
+                    r"goes\s+by|go\s+by|call(?:s|ed|ing)?\s+me|my\s+name\s+is|"
+                    r"name(?:'s|’s|\s+is)|nickname|nicknamed|dubbed|disguis\w*|"
+                    r"pretend\w*\s+to\s+be|pose\w*\s+as|different\s+name)\b", near, re.I):
+                continue
+            if _IRREALIS.search(near):
+                continue
+            if _FAMILY_WORDS.search(text[low:high]):
+                continue
+            return "alias-cue"
+    return None
+
+
+def _quote_in_source(quote: str, text: str) -> bool:
+    needle = _norm(_match_text(str(quote or ""))).strip('"\'.,;:()[] ')
+    if len(needle) < 8:
+        return False
+    return needle[:140] in _norm(_match_text(text))
+
+
+def _alias_supported(clean: str, group_names: Sequence[str], quotes: Sequence[str],
+                     text: str) -> tuple[bool, str]:
+    """Every alias needs source-grounded support; the model's word alone is not proof."""
+    ok, why = _name_like(clean, text, strict_descriptor=True)
+    if not ok:
+        return False, why
+    if _place_like(clean, text):
+        return False, "place-like"
+    haystack = _match_text(text)
+    pattern = _name_re(clean)
+    occurrences = list(pattern.finditer(haystack)) if pattern else []
+    for name in group_names:
+        if not re.search(
+                r"(?<![A-Za-z0-9])" + _phrase_re(name) + r"\s+" + _phrase_re(clean)
+                + r"(?![A-Za-z0-9])", haystack, re.I) and not re.search(
+                r"(?<![A-Za-z0-9])" + _phrase_re(clean) + r"\s+" + _phrase_re(name)
+                + r"(?![A-Za-z0-9])", haystack, re.I):
+            continue
+        # Adjacency alone is weak (``Vasya Ufted his head``: OCR verb after a name).
+        # Accept it only when the alias also stands on its own as a name elsewhere.
+        pair = _name_re(f"{name} {clean}")
+        reverse = _name_re(f"{clean} {name}")
+        paired = ((len(list(pair.finditer(haystack))) if pair else 0)
+                  + (len(list(reverse.finditer(haystack))) if reverse else 0))
+        if len(occurrences) - paired >= 1:
+            return True, "direct-pair-independent"
+    for quote in quotes or []:
+        if not _quote_in_source(quote, text):
+            continue
+        normalized = _norm(_match_text(quote))
+        if _norm(clean) not in normalized:
+            continue
+        if any(_norm(name) in normalized for name in group_names):
+            if any(_pair_proof(name, clean, quote) for name in group_names):
+                return True, "identity-quote"
+    for name in group_names:
+        if _variant_of(clean, name):
+            return True, "name-variant"
+    return False, "unproven"
+
+
+def _hygienic_characters(characters: Sequence[LLMCharacter], text: str
+                         ) -> tuple[list[LLMCharacter], list[str]]:
+    """Drop accepted names that are not proper names; salvage their real-name aliases."""
+    body = _body_text(text)
+    kept: list[LLMCharacter] = []
+    salvaged: list[str] = []
+    for character in characters:
+        forms = [character.name, *character.aliases]
+        primary_ok, primary_why = _name_like(character.name, body)
+        if not primary_ok and primary_why == "absent-from-body":
+            # A formal name can be absent while the text uses the bare surname
+            # ("Mr. Darcy" when every line says "Darcy").
+            surname_ok, _ = _name_like(character.name.split()[-1], body)
+            if surname_ok:
+                primary_ok, primary_why = True, "surname-present"
+        form_ok = any(_name_like(form, body)[0] for form in forms)
+        # An absent formal name ("Mr. Darcy" when the text says "Darcy") is a naming
+        # variant. A common word / heading / verb-slot is evidence the row itself is noise,
+        # even when one of its aliases happens to be a real name ("Hang" with "Kurtz").
+        if ((primary_ok or (primary_why == "absent-from-body" and form_ok))
+                and not all(_place_like(form, body) for form in forms)):
+            kept.append(character)
+            continue
+        why = primary_why if not primary_ok else "place-like"
+        log.info("cast hygiene: dropped %r (%s)", character.name, why)
+        for alias in character.aliases:
+            stats = _name_stats(alias, body)
+            if stats["total"] >= 3 and stats["mid"] >= 2:
+                salvaged.append(alias)
+    return kept, salvaged
+
+
+def _validated_aliases(characters: Sequence[LLMCharacter], text: str
+                       ) -> tuple[list[LLMCharacter], list[str]]:
+    """Keep only proven aliases; strong unproven proper names are promoted instead."""
+    body = _body_text(text)
+    shared: dict[str, set[str]] = {}
+    for character in characters:
+        for alias in character.aliases:
+            shared.setdefault(_name_key(alias), set()).add(character.name)
+    out: list[LLMCharacter] = []
+    promotable: list[str] = []
+    for character in characters:
+        supported = [character.name]
+        pending = [str(alias).strip() for alias in character.aliases if str(alias).strip()]
+        kept: list[str] = []
+        changed = True
+        while changed:
+            changed = False
+            for alias in list(pending):
+                if alias.casefold() in {name.casefold() for name in supported + kept}:
+                    pending.remove(alias)
+                    continue
+                if len(shared.get(_name_key(alias), ())) > 1:
+                    pending.remove(alias)
+                    continue
+                ok, why = _alias_supported(alias, supported, character.evidence, body)
+                if ok:
+                    kept.append(alias)
+                    supported.append(alias)
+                    pending.remove(alias)
+                    changed = True
+        for alias in pending:
+            stats = _name_stats(alias, body)
+            if (stats["total"] >= 3 and stats["mid"] >= 2
+                    and not _place_like(alias, body)
+                    and _name_like(alias, body, strict_descriptor=True)[0]):
+                promotable.append(alias)
+            else:
+                log.info("cast alias %s: dropped %r", character.name, alias)
+        out.append(LLMCharacter(
+            name=character.name, role=character.role, description=character.description,
+            aliases=kept, evidence=character.evidence, persona=character.persona,
+            confidence=character.confidence, verified_by=character.verified_by,
+            candidate_name=character.candidate_name))
+    return out, promotable
+
+
+def _promote_names(characters: Sequence[LLMCharacter], names: Sequence[str], text: str
+                   ) -> list[LLMCharacter]:
+    """Recreate rows for proper names that were absorbed as unproven aliases."""
+    represented: set[str] = set()
+    for character in characters:
+        represented.add(_name_key(character.name))
+        represented.update(_name_key(alias) for alias in character.aliases)
+    out = list(characters)
+    for name in _unique_names(names):
+        key = _name_key(name)
+        if not key or key in represented or name.casefold() in NEVER_CHARACTERS:
+            continue
+        stats = _name_stats(name, _body_text(text))
+        if stats["total"] < 3 or stats["mid"] < 2:
+            continue
+        represented.add(key)
+        out.append(LLMCharacter(
+            name=name, role="character", aliases=[], evidence=[],
+            persona=_persona_from({"gender_presentation": "unknown"}),
+            confidence=0.5, verified_by="llm", candidate_name=name))
+        log.info("cast: promoted unproven alias %r back to its own row", name)
+    return out
+
+
 def _clean_aliases(name: str, aliases: Sequence[str], sample_text: str) -> list[str]:
     """Keep only alias strings that look like a name printed in this book.
 
@@ -442,7 +849,7 @@ def _verify_payload(candidates: Sequence[CastCandidate], sample_text: str, *,
             }
             for candidate in candidates
         ],
-        "text_sample": _clip(sample_text, sample_chars),
+        "text_sample": _clip(_body_text(sample_text), sample_chars),
     }
     return (candidate_line + "\n\n" + prompt
             + "\n---\n" + json.dumps(payload, ensure_ascii=False))
@@ -475,7 +882,8 @@ def _apply_decisions(candidates: Sequence[CastCandidate], entries: list, additio
     decided: set[str] = set()
     seen_names: set[str] = set()
     matched = 0
-    sample_norm = _norm(sample_text)
+    body = _body_text(sample_text)
+    sample_norm = _norm(body)
 
     def add(character: LLMCharacter) -> None:
         key = character.name.casefold()
@@ -524,7 +932,7 @@ def _apply_decisions(candidates: Sequence[CastCandidate], entries: list, additio
             role=str(entry.get("role") or candidate.role or "character")[:80],
             description=str(entry.get("description"))[:300]
             if entry.get("description") else None,
-            aliases=_clean_aliases(canonical, raw_aliases, sample_text),
+            aliases=_clean_aliases(canonical, raw_aliases, body),
             evidence=evidence[:EVIDENCE_LIMIT],
             persona=persona,
             confidence=max(0.0, min(1.0, confidence)),
@@ -539,7 +947,7 @@ def _apply_decisions(candidates: Sequence[CastCandidate], entries: list, additio
         if not isinstance(entry, dict) or not _is_accepted(entry.get("accept"), default=True):
             continue
         name = str(entry.get("canonical_name") or entry.get("name") or "").strip()[:200]
-        aliases = _clean_aliases(name, _as_strings(entry.get("aliases")), sample_text)
+        aliases = _clean_aliases(name, _as_strings(entry.get("aliases")), body)
         evidence = _as_strings(entry.get("evidence"))
         if not name or not evidence:
             continue
@@ -948,7 +1356,10 @@ def resolve_cast(candidates: Sequence[CastCandidate], client: ChatClient | None 
 
     # Canonical names and aliases can both collide across batches. Merge first, then keep
     # the first row for any remaining duplicate canonical name.
+    accepted, salvaged = _hygienic_characters(accepted, sample_text)
+    accepted, promotable = _validated_aliases(accepted, sample_text)
     merged = _merge_alias_clusters(accepted, sample_text)
+    merged = _promote_names(merged, [*salvaged, *promotable], sample_text)
     deduped: list[LLMCharacter] = []
     seen: set[str] = set()
     for char in merged:

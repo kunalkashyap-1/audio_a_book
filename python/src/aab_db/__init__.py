@@ -1081,6 +1081,16 @@ def chapter_segments(conn, chapter_id: str) -> list[dict]:
     return [dict(r) for r in rows]
 
 
+def chapter_lines(conn, chapter_id: str) -> list[dict]:
+    """Just the ordered line kinds and texts, for cheap whole-book POV scans."""
+    rows = conn.execute(
+        select(narration_segments.c.kind, narration_segments.c.text)
+        .where(narration_segments.c.chapter_id == chapter_id)
+        .order_by(narration_segments.c.ordinal)
+    ).mappings().all()
+    return [dict(row) for row in rows]
+
+
 # ---------------------------------------------------------------- voices
 
 def _gender_constraint(persona: dict) -> tuple[str, bool]:
@@ -1156,6 +1166,45 @@ def _language_presets(presets: Sequence[str], traits: dict[str, dict] | None,
         if not languages or want in {_language_key(code) for code in languages}:
             compatible.append(preset)
     return compatible or list(presets)
+
+
+def _base_voice_choice(characters: Sequence[dict], presets: Sequence[str],
+                       voice_traits: dict[str, dict] | None) -> tuple[str, str, str]:
+    """Pick the base voice from cast gender evidence instead of blindly from the bank.
+
+    The base profile reads every line that was not attributed to a character, including
+    unresolved first-person narration, so the narrator's gender is the best available
+    evidence. An explicit narrator role wins, then protagonist/lead roles. With no
+    unambiguous evidence the provider's first preset stays the documented default.
+    """
+    traits = voice_traits or {}
+
+    def preset_gender(preset: str) -> str:
+        return str((traits.get(preset) or {}).get("gender") or "unknown").lower()
+
+    def row_gender(row: dict) -> str:
+        gender = str(((row.get("persona") or {}).get("gender_presentation")
+                      or "unknown")).lower()
+        return gender if gender in {"f", "m"} else "unknown"
+
+    lead = re.compile(
+        r"\b(?:protagonist|narrator|main\s+character|lead|hero|heroine)\b", re.I)
+    narrator_rows = [r for r in characters
+                     if re.search(r"\bnarrator\b", str(r.get("role") or ""), re.I)]
+    lead_rows = [r for r in characters if lead.search(str(r.get("role") or ""))]
+    gender, reason = "unknown", "no-cast-gender-evidence"
+    for rows, tag in ((narrator_rows, "narrator-role"), (lead_rows, "lead-role")):
+        found = {row_gender(r) for r in rows} - {"unknown"}
+        if len(found) == 1:
+            gender, reason = next(iter(found)), tag
+            break
+    matching = [p for p in presets if gender in {"f", "m"} and preset_gender(p) == gender]
+    if matching:
+        return matching[0], gender, reason
+    neutral = [p for p in presets if preset_gender(p) in {"neutral", "unknown", "na"}]
+    if neutral:
+        return neutral[0], gender, "provider-neutral"
+    return (presets[0] if presets else "default"), gender, reason + "-bank-default"
 
 
 def pick_voice_preset(persona: dict, presets: Sequence[str], character_id: str,
@@ -1256,7 +1305,7 @@ def ensure_voices(conn, work_id: str, model_family: str, presets: Sequence[str],
     improved persona on an auto row refreshes only that character's voice.
 
     ``force`` is the operator's explicit "recast for this engine" action: the base voice
-    moves to the new bank's first preset and every character is re-picked, including
+    follows the cast's gender evidence and every character is re-picked, including
     manual/locked rows and presets the engine does not know. Existing usage counts are
     ignored so the new bank is allocated from scratch. Without ``force`` an existing
     profile is only refreshed when its persona changes or its preset is foreign.
@@ -1280,25 +1329,37 @@ def ensure_voices(conn, work_id: str, model_family: str, presets: Sequence[str],
             if profile["character_id"] and preset:
                 used[preset] = used.get(preset, 0) + 1
 
+    chars = conn.execute(
+        select(characters).where(
+            characters.c.work_id == work_id,
+            characters.c.status != "stale",
+        ).order_by(characters.c.canonical_name)
+    ).mappings().all()
+    base_preset, base_gender, _base_reason = _base_voice_choice(
+        chars, presets, voice_traits)
     base_persona = {
-        "role": "base", "gender_presentation": "unknown", "gender_confidence": 0.0,
+        "role": "base",
+        "gender_presentation": base_gender,
+        "gender_confidence": 1.0 if base_gender in {"f", "m"} else 0.0,
+        "gender_source": "cast" if base_gender in {"f", "m"} else "unknown",
         "age_band": "adult", "accent_hint": "unknown", "notes": [],
         "verified_by": "system", "origin": "system",
     }
     if "base" not in created:
         vid = new_id("vp")
-        preset = presets[0]
         conn.execute(insert(voice_profiles).values(
             id=vid, scope="system", character_id=None, work_id=work_id, revision=1,
-            source_type="preset", preset_id=preset, model_family=model_family,
+            source_type="preset", preset_id=base_preset, model_family=model_family,
             params={"speed": 1.0}, persona=base_persona, locked=True,
         ))
-        created["base"] = {"id": vid, "preset_id": preset, "revision": 1}
+        created["base"] = {"id": vid, "preset_id": base_preset, "revision": 1}
     else:
         profile = created["base"]
-        wanted = presets[0]
+        wanted = base_preset
+        persona_changed = (profile.get("persona") or {}) != base_persona
         recast = force and (profile.get("preset_id") != wanted
-                            or profile.get("model_family") != model_family)
+                            or profile.get("model_family") != model_family
+                            or persona_changed)
         if recast:
             revision = int(profile.get("revision") or 1) + 1
             conn.execute(update(voice_profiles).where(voice_profiles.c.id == profile["id"])
@@ -1308,25 +1369,42 @@ def ensure_voices(conn, work_id: str, model_family: str, presets: Sequence[str],
             created["base"] = {**profile, "preset_id": wanted, "revision": revision,
                                "params": {"speed": 1.0}, "persona": base_persona,
                                "model_family": model_family}
-        elif (profile.get("persona") or {}).get("role") != "base":
+        elif persona_changed and (profile.get("persona") or {}).get("role") == "base":
             conn.execute(update(voice_profiles).where(voice_profiles.c.id == profile["id"])
                          .values(persona=base_persona, model_family=model_family))
             created["base"] = {**profile, "persona": base_persona,
                                "model_family": model_family}
 
-    chars = conn.execute(
-        select(characters).where(
-            characters.c.work_id == work_id,
-            characters.c.status != "stale",
-        ).order_by(characters.c.canonical_name)
-    ).mappings().all()
     # Reserve the base preset so no character ever speaks with the base voice. A
     # single-voice bank still degrades to reuse.
     reserved = created["base"].get("preset_id") or (presets[0] if presets else None)
     bank = [preset for preset in presets if preset != reserved] or presets
+    effective_base_gender = str(
+        ((voice_traits or {}).get(reserved) or {}).get("gender")
+        or base_gender or "unknown").lower()
 
     def assign(persona: dict, character_id: str, index: int) -> tuple[str, float]:
         if persona_voices and voice_traits:
+            gender, hard = _gender_constraint(persona)
+            if not hard:
+                # Unknown/soft gender must not get an arbitrary opposite-gender voice.
+                # A soft hint stays inside its own gender; a truly unknown character
+                # stays inside the base voice's gender, or shares the base voice itself.
+                hint = str(persona.get("gender_presentation") or "unknown").lower()
+                if hint not in {"f", "m"}:
+                    hint = effective_base_gender
+                pool = [p for p in bank
+                        if hint in {"f", "m"}
+                        and str((voice_traits.get(p) or {}).get("gender")
+                                or "").lower() == hint]
+                if pool:
+                    unused = [p for p in pool if used.get(p, 0) == 0]
+                    chosen = sorted(
+                        unused or pool,
+                        key=lambda p: sha256_hex(f"{character_id}|{p}"))[0]
+                    used[chosen] = used.get(chosen, 0) + 1
+                    return chosen, _voice_speed(persona, character_id, used[chosen] > 1)
+                return reserved, _voice_speed(persona, character_id, True)
             preset, reused = pick_voice_preset(
                 persona, bank, character_id, voice_traits, used)
             return preset, _voice_speed(persona, character_id, reused)

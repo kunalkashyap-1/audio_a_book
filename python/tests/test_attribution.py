@@ -343,12 +343,12 @@ def _seed_chapter(engine) -> dict:
         revision = db.create_revision(conn, work_id=work["id"], source_path="unused.txt",
                                       language="en")
         chapter = db.insert_chapters(conn, revision["id"], [
-            {"title": "One", "text": "I, Addie, knew the truth. The room was cold."}])[0]
+            {"title": "One", "text": "I sat by the window. The room was cold."}])[0]
         rows = db.insert_characters(conn, work["id"], [
             {"name": "Addie", "aliases": ["Addie Reilly"]}, {"name": "Jay"}])
         db.insert_blocks(conn, chapter["id"], [{"kind": "narration", "text": "unused"}])
         db.insert_segments(conn, revision["id"], chapter["id"], [
-            {"kind": "narration", "text": "I, Addie, knew the truth.", "phon": "I",
+            {"kind": "narration", "text": "I sat by the window.", "phon": "I",
              "speaker_kind": "unattributed", "attribution_source": "none"},
             {"kind": "narration", "text": "The room was cold.", "phon": "room",
              "speaker_kind": "unattributed", "attribution_source": "none"},

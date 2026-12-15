@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from aab_llm.characters import (CastCandidate, LLMCharacter, extract_characters,
-                                find_base_characters, merge_characters, resolve_cast)
+from aab_llm.characters import (CastCandidate, LLMCharacter, _clean_aliases,
+                                extract_characters, find_base_characters,
+                                merge_characters, resolve_cast)
 from aab_llm.provider import LLMTruncated
 from aab_llm.websearch import SearchResult
 
@@ -295,10 +296,12 @@ def test_resolve_cast_merges_alias_duplicates() -> None:
     client = FakeClient([{
         "decisions": [
             _accepted("Addie", "unknown"),
-            {**_accepted("Adeline", "f"), "aliases": ["Addie"]},
+            {**_accepted("Adeline", "f"), "aliases": ["Addie"],
+             "evidence": ["Adeline, who goes by Addie, spoke."]},
         ],
     }])
-    result = resolve_cast(candidates, client, sample_text="Addie and Adeline spoke.")
+    result = resolve_cast(candidates, client,
+                          sample_text="Adeline, who goes by Addie, spoke.")
     assert [char.name for char in result.characters] == ["Adeline"]
     char = result.characters[0]
     assert "Addie" in char.aliases
@@ -308,12 +311,8 @@ def test_resolve_cast_merges_alias_duplicates() -> None:
 
 
 def test_aliases_must_be_names_printed_in_the_book() -> None:
-    client = FakeClient([{"decisions": [
-        _accepted("Nastenka", aliases=["and", "with", "naively", "Mme. M."]),
-    ]}])
     sample = "Nastenka met Mme. M. and smiled with joy, naively."
-    result = resolve_cast(_named_candidates(["Nastenka"]), client, sample_text=sample)
-    assert result.characters[0].aliases == ["Mme. M."]
+    assert _clean_aliases("Nastenka", ["and", "with", "naively", "Mme. M."], sample) == ["Mme. M."]
 
 
 def test_an_alias_not_in_the_text_is_dropped() -> None:
@@ -360,3 +359,37 @@ def test_second_chance_recovers_a_high_score_rejection() -> None:
     assert len(client.calls) == 2
 
 
+def test_hyphenated_wrap_fragments_are_not_aliases() -> None:
+    sample = ("Ustinya Fyo- dorovna howled. Zinovy Proko- fyevitch sighed. "
+              "Arkady Ivano- vitch laughed. ") * 3
+    client = FakeClient([{"decisions": [
+        _accepted("Ustinya Fyodorovna", aliases=["Fyo"]),
+        _accepted("Zinovy Prokofyevitch", aliases=["Proko"]),
+        _accepted("Arkady Ivanovitch", aliases=["Ivano"]),
+    ]}])
+    result = resolve_cast(
+        _named_candidates(["Ustinya Fyodorovna", "Zinovy Prokofyevitch", "Arkady Ivanovitch"]),
+        client, sample_text=sample)
+    for character in result.characters:
+        assert not {"Fyo", "Proko", "Ivano"} & set(character.aliases)
+
+
+def test_common_words_and_headings_are_not_cast_members() -> None:
+    sample = ("Mind the step. Mind your head. mind the gap, mind it, mind you, "
+              "mind yourself.\nLetter 1\nLetter 2\nLetter 3\nMr. Kurtz spoke.")
+    client = FakeClient([{"decisions": [
+        _accepted("Mind", "m"), _accepted("Letter", "m"), _accepted("Kurtz", "m"),
+    ]}])
+    result = resolve_cast(_named_candidates(["Mind", "Letter", "Kurtz"]), client,
+                          sample_text=sample)
+    assert [char.name for char in result.characters] == ["Kurtz"]
+
+
+def test_unproven_strong_alias_is_promoted_to_a_row() -> None:
+    text = ("Hang Kurtz, I thought. Hang Kurtz again, I thought. "
+            + "Mr. Kurtz was a remarkable person. " * 3)
+    client = FakeClient([{"decisions": [_accepted("Hang", "m", aliases=["Kurtz"])]}])
+    result = resolve_cast(_named_candidates(["Hang"]), client, sample_text=text)
+    names = {char.name for char in result.characters}
+    assert "Kurtz" in names
+    assert "Hang" not in names
