@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Push this working tree to the Pi and restart the services.
+# Push a clean release commit to the Pi and restart the services.
 #
-# Until the Pi pulls from git on its own, this is the deploy command: run it from the
-# repository root after any change. It mirrors the tree (deletions included) but never
-# ships local state: no venv, node_modules, build output, caches, database or .env.
+# Until the Pi pulls from git on its own, this is the deploy command: commit your work,
+# then run it from the repository root. It refuses a dirty working tree and mirrors the
+# tree (deletions included) but never ships local state: no venv, node_modules, build
+# output, caches, database or .env.
 #
 #   ./deploy/sync-to-pi.sh            # sync + restart services
 #   ./deploy/sync-to-pi.sh --no-restart
@@ -22,6 +23,14 @@ case "${1:-}" in
 esac
 
 cd "$(dirname "$0")/.."
+
+# Deploy only clean release commits: an uncommitted tree makes the Pi impossible to
+# reproduce from git and risks shipping half-finished work.
+if [ -n "$(git status --porcelain 2>/dev/null)" ]; then
+  echo "refusing to deploy: working tree has uncommitted changes" >&2
+  git status --short >&2
+  exit 1
+fi
 
 echo "syncing $(pwd) -> $HOST:$REMOTE_DIR"
 rsync -a --delete \

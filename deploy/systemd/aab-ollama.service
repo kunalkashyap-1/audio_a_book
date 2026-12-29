@@ -1,0 +1,43 @@
+# Dedicated Ollama instance for AAB attribution on a 4 GB Raspberry Pi.
+#
+# This is deliberately separate from the normal/manual Ollama service on the default
+# 127.0.0.1:11434 port: AAB points its local provider at http://127.0.0.1:11435 and the
+# worker releases TTS providers / unloads this model around attribution calls without
+# touching a user's normal Ollama instances.
+#
+# The two LLAMA_ARG flags disable llama.cpp context checkpoints and host cache RAM so a
+# small-context (num_ctx=2048) Q3_K_XL model fits beside the worker on 4 GB. Paths match
+# the other units; edit User/Group/paths for a dedicated system account.
+[Unit]
+Description=AAB dedicated low-memory Ollama (localhost:11435)
+Documentation=https://github.com/open-audio-book
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cr1pto
+Group=cr1pto
+Environment=OLLAMA_HOST=127.0.0.1:11435
+Environment=OLLAMA_MODELS=/home/cr1pto/aab-data/ollama-models
+Environment=OLLAMA_MAX_LOADED_MODELS=1
+Environment=OLLAMA_NUM_PARALLEL=1
+Environment=OLLAMA_VULKAN=false
+Environment=LLAMA_ARG_CTX_CHECKPOINTS=0
+Environment=LLAMA_ARG_CACHE_RAM=0
+Environment=OLLAMA_KEEP_ALIVE=5m
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/local/bin/ollama serve
+Restart=always
+RestartSec=3
+Nice=10
+CPUWeight=50
+# Leave room for the worker after attribution has handed memory back. Keep this unit
+# separate from aab-worker.service (MemoryMax=2560M): they are not expected to hold
+# full TTS and LLM models at the same time.
+MemoryHigh=3000M
+MemoryMax=3400M
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

@@ -72,12 +72,20 @@ new role is issued in the access token.
 sudo cp deploy/systemd/aab-*.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now aab-api aab-worker
-systemctl status aab-api aab-worker
+# Only when using local Ollama for attribution on the Pi (dedicated port 11435):
+sudo systemctl enable --now aab-ollama
+systemctl status aab-api aab-worker aab-ollama
 journalctl -u aab-worker -f
 ```
 
 They start automatically on boot (`enable`). The API listens on `127.0.0.1:8000`;
 expose it with a Cloudflare Tunnel / Tailscale Funnel, then point the web app at it.
+
+The dedicated `aab-ollama.service` listens on `127.0.0.1:11435` with
+`LLAMA_ARG_CTX_CHECKPOINTS=0` and `LLAMA_ARG_CACHE_RAM=0`; a normal/manual Ollama on
+`127.0.0.1:11434` is not modified. Pull the fit model into the AAB model directory
+(`OLLAMA_MODELS=/home/cr1pto/aab-data/ollama-models` in the unit):
+`OLLAMA_HOST=127.0.0.1:11435 OLLAMA_MODELS=/home/cr1pto/aab-data/ollama-models ollama pull qwen3.5:4b-UD-Q3_K_XL`.
 
 Vercel project → Settings → Environment Variables:
 
@@ -102,6 +110,18 @@ first-party and avoids CORS. A missing or malformed value fails the build.
   `sudo systemctl set-default multi-user.target`.
 - Check throttling under load: `vcgencmd get_throttled` (`0x0` is healthy) and
   `vcgencmd measure_temp`.
+- Dialogue attribution v7 is opt-in via `AAB_DIALOGUE_ATTRIBUTION_ENGINE=legacy|v7-shadow|v7`
+  (default `legacy`), optionally scoped with `AAB_DIALOGUE_ATTRIBUTION_V7_WORK_IDS`.
+  `v7-shadow` keeps legacy live output and stores v7 proposals/logs for manual review.
+  The local Pi-fit candidate uses `num_ctx=2048`, `num_thread=4`, schema output,
+  `think=0`, `temperature=0`, `seed=42`, batch 12, margin 220, max span 4000.
+  Memory handoff (`AAB_LLM_MEMORY_HANDOFF=1`) releases TTS before a local Ollama
+  attribution call, unloads the model afterwards, verifies worker RSS/available RAM,
+  and only then reloads TTS. The default thresholds are 1024 MB worker RSS / 400 MB
+  `MemAvailable`; tune them only after measuring the Pi.
+  Evaluation caveat: on the frozen held-out set v7 scored 84.63% vs Q4 87.56% (still
+  below the 95% target), and the timing numbers are x86 proxies rather than real Pi 5
+  4 GB measurements. Validate on the actual board before enabling `v7` broadly.
 
 ## 6. Admin visibility
 
@@ -132,5 +152,6 @@ health-check access lines that would otherwise dominate the file.
 with a Pi-side update unit - a `aab-update.service` running
 `git -C ~/open_audio_book pull --ff-only && venv/bin/pip install -e python && sudo systemctl restart aab-api aab-worker`,
 triggered by an `aab-update.timer` (every few minutes) or a webhook. The rsync script
-keeps working meanwhile and stays useful for testing an uncommitted tree.
+refuses to run with uncommitted changes, so deployed code always matches a clean
+release commit.
 
