@@ -18,6 +18,7 @@ from aab_ingest import (clean_ocr_texts, detect_document_language,
                         detect_segment_language)
 from aab_llm import attribution
 from aab_llm import context as llm_context
+from aab_llm import dialogue_v7
 from aab_llm import registry as llm_registry
 from aab_llm.narration import (NARRATION_PROMPT_VERSION, ChapterVoice,
                                analyze_chapter_voice, label_consensus)
@@ -29,6 +30,7 @@ from aab_core import BudgetExceeded, Paused, ensure_media_bytes, sha256_hex
 
 from .. import killswitch
 from .common import get_provider
+from .memory_handoff import MemoryHandoff, wrap_client
 
 log = logging.getLogger("aab.tts")
 
@@ -253,7 +255,8 @@ def _attribute_narration(engine: sa.Engine, settings, chapter: dict, work: dict,
                          allow_llm: bool = True,
                          client=None, context_tokens: int | None = None,
                          route_stamp: str = "",
-                         force_shadow: bool = False) -> dict | None:
+                         force_shadow: bool = False,
+                         handoff=None) -> dict | None:
     """Resolve one chapter's narrative voice from context, then bind its prose.
 
     ``kind='narration'`` is structural: it means non-quoted prose, not "the narrator".
@@ -342,6 +345,7 @@ def _attribute_narration(engine: sa.Engine, settings, chapter: dict, work: dict,
         except Exception as exc:  # pragma: no cover - defensive
             log.info("narration %s: no client (%s)", chapter["id"], exc)
             client = None
+    client = wrap_client(client, handoff)
     lines = [{"kind": segment["kind"], "text": segment["text"]}
              for segment in segments if segment["kind"] in {"narration", "dialogue"}]
     voice = analyze_chapter_voice(
@@ -380,54 +384,101 @@ def _attribution_route(engine: sa.Engine, settings) -> tuple[str, dict | None]:
     return f"{row.get('id')}|{model}|{row.get('updated_at')}", row
 
 
-def _attribute_chapter(engine: sa.Engine, settings, chapter: dict, work: dict) -> None:
-    """Attribute dialogue and narration for one chapter, lazily, before rendering.
+V7_CACHEABLE_STATUSES = frozenset({"complete", "partial", "skipped"})
 
-    A complete cached pass is reused. Accepted LLM assignments are written in one
-    transaction; every line the model leaves unresolved keeps its deterministic ingest
-    guess (dialogue) or goes through the first-person fallback (narration).
-    """
-    mode = getattr(settings, "llm_attribution", "auto")
-    if mode == "off":
-        _attribute_narration(engine, settings, chapter, work, allow_llm=False)
-        return
-    if (settings.llm_provider or "").strip().lower() in {"none", "off"}:
-        if mode == "required":
-            raise RuntimeError("chapter attribution required but the LLM provider is disabled")
-        _attribute_narration(engine, settings, chapter, work, allow_llm=False)
-        return
 
-    with engine.connect() as conn:
-        segments = db.chapter_segments(conn, chapter["id"])
-        if not segments:
-            return
-        characters = db.list_characters(conn, work["id"])
-        corrections = {row["segment_text_hash"]: row["speaker_name"]
-                       for row in db.list_dialogue_corrections(conn, work["id"])}
-        content_hash = db.chapter_content_hash(conn, chapter["id"])
-        cast_digest = db.cast_hash(characters)
-        cached = db.get_chapter_attribution(conn, chapter["id"])
+def _dialogue_engine(settings, work: dict) -> str:
+    """Resolve the dialogue engine and apply the per-work v7 allowlist."""
+    requested = str(getattr(settings, "dialogue_attribution_engine", "legacy")
+                    or "legacy").strip().lower()
+    if requested not in {"v7", "v7-shadow"}:
+        return "legacy"
+    raw = str(getattr(settings, "dialogue_attribution_v7_work_ids", "") or "")
+    allowed = {part.strip() for part in raw.split(",") if part.strip()}
+    if allowed and str(work.get("id") or "") not in allowed:
+        log.info("dialogue attribution %s: v7 allowlist excludes work %s; using legacy",
+                 requested, work.get("id"))
+        return "legacy"
+    return requested
 
+
+def _v7_options(settings) -> dict:
+    """Effective v7 prompt/runtime options passed to ``dialogue_v7.run_chapter``."""
+    return {
+        "batch": int(getattr(settings, "dialogue_v7_batch", 12)),
+        "margin": int(getattr(settings, "dialogue_v7_margin", 220)),
+        "max_span": int(getattr(settings, "dialogue_v7_max_span", 4000)),
+        "num_ctx": int(getattr(settings, "dialogue_v7_num_ctx", 2048)),
+        "num_thread": int(getattr(settings, "dialogue_v7_num_thread", 4)),
+        "think": bool(getattr(settings, "dialogue_v7_think", False)),
+        "temperature": float(getattr(settings, "dialogue_v7_temperature", 0.0)),
+        "seed": int(getattr(settings, "dialogue_v7_seed", 42)),
+        "format_mode": str(getattr(settings, "dialogue_v7_format", "schema")
+                           or "schema").strip().lower(),
+        "max_calls": int(getattr(settings, "dialogue_v7_max_calls", 40)),
+    }
+
+
+def _v7_config_hash(settings) -> str:
+    """Hash the effective v7 prompt and options so config changes invalidate the cache."""
+    options = _v7_options(settings)
+    return db.dialogue_v7_config_hash({
+        "prompt_version": dialogue_v7.PROMPT_VERSION,
+        "system_prompt": dialogue_v7.SYSTEM_PROMPT,
+        **options,
+    })
+
+
+def _decision_pov(decision: dict | None, characters: list[dict]) -> tuple[str | None, str | None]:
+    """Authoritative POV ``(character_id, canonical_name)`` from narration, if bound."""
+    if not decision or decision.get("state") not in {"bound", "manual"}:
+        return None, None
+    character_id = decision.get("character_id")
+    if not character_id:
+        return None, None
+    row = next((item for item in characters
+                if item.get("id") == character_id), None)
+    if not row:
+        return None, None
+    name = str(row.get("canonical_name") or row.get("name") or "").strip()
+    if not name:
+        return None, None
+    return character_id, name
+
+
+def _protected_dialogue(segments: list[dict],
+                        corrections: dict[str, str]) -> set[str]:
+    """Operator corrections are immutable, including ones saved before this feature."""
+    return {row["id"] for row in segments
+            if row.get("attribution_source") == "manual"
+            or (row["kind"] == "dialogue" and row["text_hash"] in corrections)}
+
+
+def _v7_cache_hit(cached: dict | None, *, content_hash: str, cast_hash: str,
+                  context_hash: str, config_hash: str, route_stamp: str,
+                  applied: bool) -> bool:
+    return bool(
+        cached
+        and cached.get("status") in V7_CACHEABLE_STATUSES
+        and bool(cached.get("applied")) is applied
+        and cached.get("content_hash") == content_hash
+        and cached.get("cast_hash") == cast_hash
+        and cached.get("context_hash") == context_hash
+        and cached.get("config_hash") == config_hash
+        and cached.get("prompt_version") == dialogue_v7.PROMPT_VERSION
+        and cached.get("route_stamp") == route_stamp)
+
+
+def _attribute_legacy(engine: sa.Engine, settings, chapter: dict, work: dict, *,
+                      segments: list[dict], characters: list[dict],
+                      corrections: dict[str, str], content_hash: str,
+                      cast_digest: str, cached: dict | None, mode: str,
+                      handoff=None) -> dict | None:
+    """Legacy dialogue pass, returning the narration decision for shadow capture."""
     # The cast is book-global; the dialogue pass only needs the people who can appear in
     # this chapter. The cache key above stays on the full cast so scoping cannot stale it.
     chapter_text = "\n".join(segment["text"] for segment in segments)
     scoped_cast = _scoped_cast(characters, chapter_text, segments)
-
-    # Apply operator corrections before anything else: a correction made after ingest
-    # must win over both the stored guess and the LLM pass.
-    manual: dict[str, str] = {}
-    with engine.begin() as conn:
-        for segment in segments:
-            if segment["kind"] != "dialogue":
-                continue
-            name = corrections.get(segment["text_hash"])
-            if not name:
-                continue
-            character_id = _character_id_for(conn, work["id"], name)
-            if character_id:
-                manual[segment["id"]] = character_id
-        if manual:
-            db.apply_attribution(conn, chapter["id"], manual, source="manual")
 
     stamp, primary = _attribution_route(engine, settings)
     # ``partial`` and ``skipped`` are final too: unresolved lines already went through the
@@ -441,32 +492,25 @@ def _attribute_chapter(engine: sa.Engine, settings, chapter: dict, work: dict) -
         log.info("attribution %s: cached", chapter["id"])
         # A cached dialogue pass must never suppress the narrative-voice decision: the
         # two caches are separate, and old rows predate the voice layer entirely.
-        _attribute_narration(engine, settings, chapter, work, allow_llm=True,
-                             route_stamp=stamp)
-        return
+        return _attribute_narration(engine, settings, chapter, work, allow_llm=True,
+                                    route_stamp=stamp, handoff=handoff)
 
     if primary is None:
         if mode == "required":
             raise RuntimeError("chapter attribution required but no attribution route")
         log.warning("attribution %s: no route; using deterministic fallback", chapter["id"])
-        _attribute_narration(engine, settings, chapter, work, allow_llm=False,
-                             route_stamp=stamp)
-        return
+        return _attribute_narration(engine, settings, chapter, work, allow_llm=False,
+                                    route_stamp=stamp, handoff=handoff)
 
-    # Operator corrections are immutable, including ones saved before this feature.
-    protected = {row["id"] for row in segments
-                 if row.get("attribution_source") == "manual"
-                 or (row["kind"] == "dialogue" and row["text_hash"] in corrections)}
-
+    protected = _protected_dialogue(segments, corrections)
     routed = llm_registry.open_task(engine, settings, "attribution",
                                     guard=killswitch.guard(engine))
     if routed is None:
         if mode == "required":
             raise RuntimeError("chapter attribution required but the route is unavailable")
         log.warning("attribution %s: route unavailable; using fallback", chapter["id"])
-        _attribute_narration(engine, settings, chapter, work, allow_llm=True,
-                             route_stamp=stamp)
-        return
+        return _attribute_narration(engine, settings, chapter, work, allow_llm=True,
+                                    route_stamp=stamp, handoff=handoff)
 
     killswitch.ensure_allowed(engine)
     context_tokens, context_source = llm_context.resolve_context_window(
@@ -476,9 +520,18 @@ def _attribute_chapter(engine: sa.Engine, settings, chapter: dict, work: dict) -
     log.info("attribution %s: context %d tokens (%s)", chapter["id"],
              context_tokens, context_source)
 
+    # A fresh pass starts from the deterministic ingest baseline for non-manual dialogue
+    # rows. Invalidate the old pass first so a paused/failed call cannot leave a cache row
+    # claiming the reset rows are still the previous result.
+    with engine.begin() as conn:
+        db.delete_chapter_attribution(conn, chapter["id"])
+        db.set_dialogue_attribution_v7_applied(conn, chapter["id"], False)
+        db.reset_dialogue_attribution(conn, chapter["id"])
+
     try:
         outcome = attribution.attribute_chapter(
-            client=routed.client, context_tokens=context_tokens,
+            client=routed.client,
+            context_tokens=context_tokens,
             output_tokens=output_tokens, chapter=chapter, segments=segments,
             characters=scoped_cast,
             max_calls=int(getattr(settings, "attribution_max_windows", 40)),
@@ -496,10 +549,9 @@ def _attribute_chapter(engine: sa.Engine, settings, chapter: dict, work: dict) -
                 error=str(exc)[:400])
         if mode == "required":
             raise
-        _attribute_narration(engine, settings, chapter, work, allow_llm=True,
-                             client=routed.client, context_tokens=context_tokens,
-                             route_stamp=stamp)
-        return
+        return _attribute_narration(engine, settings, chapter, work, allow_llm=True,
+                                    client=routed.client, context_tokens=context_tokens,
+                                    route_stamp=stamp, handoff=handoff)
 
     with engine.begin() as conn:
         db.apply_attribution(conn, chapter["id"], outcome.assignments, source="llm")
@@ -517,9 +569,273 @@ def _attribute_chapter(engine: sa.Engine, settings, chapter: dict, work: dict) -
     # Resolve the chapter's narrative voice from context, then bind all non-dialogue
     # prose to it. This is authoritative over the per-line pass: a first-person chapter
     # must not leave most of its interior monologue on the base narrator.
-    _attribute_narration(engine, settings, chapter, work, allow_llm=True,
-                         client=routed.client, context_tokens=context_tokens,
-                         route_stamp=stamp)
+    return _attribute_narration(engine, settings, chapter, work, allow_llm=True,
+                                client=routed.client, context_tokens=context_tokens,
+                                route_stamp=stamp, handoff=handoff)
+
+
+def _v7_hashes(engine: sa.Engine, settings, chapter: dict,
+               characters: list[dict], pov_id: str | None,
+               pov_name: str | None) -> tuple[str, str, str, str]:
+    with engine.connect() as conn:
+        content_hash = db.dialogue_v7_content_hash(conn, chapter["id"])
+    cast_hash = db.dialogue_v7_cast_hash(characters)
+    context_hash = db.dialogue_v7_context_hash(
+        pov_character_id=pov_id, pov_name=pov_name,
+        title=chapter.get("title"), label=chapter.get("pov_label"))
+    return content_hash, cast_hash, context_hash, _v7_config_hash(settings)
+
+
+def _attribute_v7_active(engine: sa.Engine, settings, chapter: dict, work: dict, *,
+                         segments: list[dict], characters: list[dict],
+                         corrections: dict[str, str], mode: str,
+                         handoff=None) -> None:
+    """Run narration first (authoritative POV), then v7 dialogue attribution."""
+    stamp, primary = _attribution_route(engine, settings)
+    decision = _attribute_narration(engine, settings, chapter, work,
+                                    allow_llm=True, route_stamp=stamp,
+                                    handoff=handoff)
+    pov_id, pov_name = _decision_pov(decision, characters)
+    content_hash, cast_hash, context_hash, config_hash = _v7_hashes(
+        engine, settings, chapter, characters, pov_id, pov_name)
+    with engine.connect() as conn:
+        cached = db.get_dialogue_attribution_v7(conn, chapter["id"])
+
+    if _v7_cache_hit(cached, content_hash=content_hash, cast_hash=cast_hash,
+                     context_hash=context_hash, config_hash=config_hash,
+                     route_stamp=stamp, applied=True):
+        log.info("dialogue v7 %s: cached", chapter["id"])
+        return
+
+    if primary is None:
+        if mode == "required":
+            raise RuntimeError("chapter attribution required but no attribution route")
+        log.warning("dialogue v7 %s: no route; keeping existing rows", chapter["id"])
+        return
+
+    routed = llm_registry.open_task(engine, settings, "attribution",
+                                    guard=killswitch.guard(engine))
+    if routed is None:
+        if mode == "required":
+            raise RuntimeError("chapter attribution required but the route is unavailable")
+        log.warning("dialogue v7 %s: route unavailable; keeping existing rows",
+                    chapter["id"])
+        return
+
+    killswitch.ensure_allowed(engine)
+    context_tokens, context_source = llm_context.resolve_context_window(
+        routed.row, routed.client.provider, settings, routed.model,
+        guard=killswitch.guard(engine))
+    log.info("dialogue v7 %s: context %d tokens (%s)", chapter["id"],
+             context_tokens, context_source)
+
+    protected = _protected_dialogue(segments, corrections)
+    with engine.begin() as conn:
+        db.delete_dialogue_attribution_v7(conn, chapter["id"])
+        db.reset_dialogue_attribution(conn, chapter["id"])
+        db.delete_chapter_attribution(conn, chapter["id"])
+
+    try:
+        outcome = dialogue_v7.run_chapter(
+            client=wrap_client(routed.client, handoff), segments=segments,
+            characters=characters, chapter=chapter, protected=protected,
+            pov_name=pov_name, **_v7_options(settings))
+    except Paused:
+        raise
+    except Exception as exc:
+        log.warning("dialogue v7 %s failed: %s", chapter["id"], exc)
+        if mode == "required":
+            raise RuntimeError(f"chapter attribution failed: {exc}") from exc
+        return
+
+    with engine.begin() as conn:
+        if outcome.assignments:
+            db.apply_attribution(conn, chapter["id"], outcome.assignments,
+                                 source="llm")
+        db.replace_dialogue_attribution_proposals_v7(
+            conn, chapter["id"], outcome.proposals)
+        if outcome.status in V7_CACHEABLE_STATUSES:
+            db.save_dialogue_attribution_v7(
+                conn, chapter["id"], content_hash=content_hash,
+                cast_hash=cast_hash, context_hash=context_hash,
+                config_hash=config_hash,
+                prompt_version=dialogue_v7.PROMPT_VERSION,
+                route_stamp=stamp, status=outcome.status, applied=True,
+                provider_id=routed.provider_id, model=routed.model,
+                context_window=context_tokens,
+                groups_total=outcome.groups_total,
+                groups_answered=outcome.groups_answered,
+                batches=outcome.batches, error=outcome.error or None)
+            db.delete_chapter_attribution(conn, chapter["id"])
+
+    if outcome.status == "failed":
+        log.warning("dialogue v7 %s: failed (%s)", chapter["id"], outcome.error)
+        if mode == "required":
+            raise RuntimeError(f"chapter attribution failed: {outcome.error}")
+
+
+def _attribute_v7_shadow(engine: sa.Engine, settings, chapter: dict, work: dict, *,
+                         segments: list[dict], characters: list[dict],
+                         corrections: dict[str, str], decision: dict | None,
+                         handoff=None) -> None:
+    """Compute/store v7 proposals without touching live rows or the legacy cache."""
+    try:
+        _attribute_v7_shadow_inner(
+            engine, settings, chapter, work, segments=segments,
+            characters=characters, corrections=corrections,
+            decision=decision, handoff=handoff)
+    except Paused:
+        raise
+    except Exception as exc:
+        log.warning("dialogue v7 shadow %s failed; legacy result preserved: %s",
+                    chapter.get("id"), exc, exc_info=True)
+
+
+def _attribute_v7_shadow_inner(engine: sa.Engine, settings, chapter: dict, work: dict, *,
+                               segments: list[dict], characters: list[dict],
+                               corrections: dict[str, str],
+                               decision: dict | None, handoff=None) -> None:
+    stamp, primary = _attribution_route(engine, settings)
+    pov_id, pov_name = _decision_pov(decision, characters)
+    content_hash, cast_hash, context_hash, config_hash = _v7_hashes(
+        engine, settings, chapter, characters, pov_id, pov_name)
+    with engine.connect() as conn:
+        cached = db.get_dialogue_attribution_v7(conn, chapter["id"])
+    if _v7_cache_hit(cached, content_hash=content_hash, cast_hash=cast_hash,
+                     context_hash=context_hash, config_hash=config_hash,
+                     route_stamp=stamp, applied=False):
+        log.info("dialogue v7 shadow %s: cached", chapter["id"])
+        return
+    if primary is None:
+        log.info("dialogue v7 shadow %s: no route; skipping", chapter["id"])
+        return
+
+    routed = llm_registry.open_task(engine, settings, "attribution",
+                                    guard=killswitch.guard(engine))
+    if routed is None:
+        log.info("dialogue v7 shadow %s: route unavailable; skipping", chapter["id"])
+        return
+
+    killswitch.ensure_allowed(engine)
+    context_tokens, context_source = llm_context.resolve_context_window(
+        routed.row, routed.client.provider, settings, routed.model,
+        guard=killswitch.guard(engine))
+    log.info("dialogue v7 shadow %s: context %d tokens (%s)", chapter["id"],
+             context_tokens, context_source)
+    protected = _protected_dialogue(segments, corrections)
+    with engine.begin() as conn:
+        db.delete_dialogue_attribution_v7(conn, chapter["id"])
+    outcome = dialogue_v7.run_chapter(
+        client=wrap_client(routed.client, handoff), segments=segments,
+        characters=characters, chapter=chapter, protected=protected,
+        pov_name=pov_name, **_v7_options(settings))
+
+    with engine.begin() as conn:
+        db.replace_dialogue_attribution_proposals_v7(
+            conn, chapter["id"], outcome.proposals)
+        if outcome.status in V7_CACHEABLE_STATUSES:
+            db.save_dialogue_attribution_v7(
+                conn, chapter["id"], content_hash=content_hash,
+                cast_hash=cast_hash, context_hash=context_hash,
+                config_hash=config_hash,
+                prompt_version=dialogue_v7.PROMPT_VERSION,
+                route_stamp=stamp, status=outcome.status, applied=False,
+                provider_id=routed.provider_id, model=routed.model,
+                context_window=context_tokens,
+                groups_total=outcome.groups_total,
+                groups_answered=outcome.groups_answered,
+                batches=outcome.batches, error=outcome.error or None)
+    if outcome.status == "failed":
+        log.warning("dialogue v7 shadow %s: failed (%s)",
+                    chapter["id"], outcome.error)
+    else:
+        log.info("dialogue v7 shadow %s: status=%s groups=%d/%d batches=%d",
+                 chapter["id"], outcome.status, outcome.groups_answered,
+                 outcome.groups_total, outcome.batches)
+
+
+def _attribute_chapter(engine: sa.Engine, settings, chapter: dict, work: dict, *,
+                       handoff=None) -> None:
+    """Attribute dialogue and narration for one chapter, lazily, before rendering.
+
+    A complete cached pass is reused. Accepted LLM assignments are written in one
+    transaction; every line the model leaves unresolved keeps its deterministic ingest
+    guess (dialogue) or goes through the first-person fallback (narration).
+    """
+    own_handoff = handoff is None
+    if own_handoff:
+        handoff = MemoryHandoff(settings)
+    try:
+        _attribute_chapter_pass(engine, settings, chapter, work, handoff=handoff)
+    finally:
+        if own_handoff:
+            handoff.close()
+    if own_handoff and handoff.released_tts and not handoff.memory_verified:
+        raise RuntimeError(
+            "TTS memory handoff failed: worker memory unsafe after local Ollama "
+            "attribution")
+
+
+def _attribute_chapter_pass(engine: sa.Engine, settings, chapter: dict, work: dict, *,
+                            handoff=None) -> None:
+    mode = getattr(settings, "llm_attribution", "auto")
+    if mode == "off":
+        _attribute_narration(engine, settings, chapter, work, allow_llm=False,
+                             handoff=handoff)
+        return
+    if (settings.llm_provider or "").strip().lower() in {"none", "off"}:
+        if mode == "required":
+            raise RuntimeError("chapter attribution required but the LLM provider is disabled")
+        _attribute_narration(engine, settings, chapter, work, allow_llm=False,
+                             handoff=handoff)
+        return
+
+    with engine.connect() as conn:
+        segments = db.chapter_segments(conn, chapter["id"])
+        if not segments:
+            return
+        characters = db.list_characters(conn, work["id"])
+        corrections = {row["segment_text_hash"]: row["speaker_name"]
+                       for row in db.list_dialogue_corrections(conn, work["id"])}
+        content_hash = db.chapter_content_hash(conn, chapter["id"])
+        cast_digest = db.cast_hash(characters)
+        cached = db.get_chapter_attribution(conn, chapter["id"])
+
+    # Apply operator corrections before anything else: a correction made after ingest
+    # must win over both the stored guess and the LLM pass.
+    manual: dict[str, str] = {}
+    with engine.begin() as conn:
+        for segment in segments:
+            if segment["kind"] != "dialogue":
+                continue
+            name = corrections.get(segment["text_hash"])
+            if not name:
+                continue
+            character_id = _character_id_for(conn, work["id"], name)
+            if character_id:
+                manual[segment["id"]] = character_id
+        if manual:
+            db.apply_attribution(conn, chapter["id"], manual, source="manual")
+
+    engine_name = _dialogue_engine(settings, work)
+    if engine_name == "legacy":
+        _attribute_legacy(engine, settings, chapter, work, segments=segments,
+                          characters=characters, corrections=corrections,
+                          content_hash=content_hash, cast_digest=cast_digest,
+                          cached=cached, mode=mode, handoff=handoff)
+        return
+    if engine_name == "v7":
+        _attribute_v7_active(engine, settings, chapter, work, segments=segments,
+                             characters=characters, corrections=corrections,
+                             mode=mode, handoff=handoff)
+        return
+    decision = _attribute_legacy(
+        engine, settings, chapter, work, segments=segments, characters=characters,
+        corrections=corrections, content_hash=content_hash, cast_digest=cast_digest,
+        cached=cached, mode=mode, handoff=handoff)
+    _attribute_v7_shadow(engine, settings, chapter, work, segments=segments,
+                         characters=characters, corrections=corrections,
+                         decision=decision, handoff=handoff)
 
 
 def _has_speech(text: str) -> bool:
@@ -609,7 +925,19 @@ def handle(engine: sa.Engine, job: dict, settings) -> None:
             db.set_render_set_status(conn, render_set_id, "failed")
         raise
 
-    _attribute_chapter(engine, settings, chapter, work)
+    handoff = MemoryHandoff(settings)
+    try:
+        _attribute_chapter(engine, settings, chapter, work, handoff=handoff)
+    finally:
+        handoff.close()
+    if handoff.released_tts:
+        if not handoff.memory_verified:
+            raise RuntimeError(
+                "TTS memory handoff failed: worker memory unsafe after local Ollama "
+                "attribution")
+        # The cached TTS provider was closed to make room for the local model; rebuild
+        # it only after memory verification succeeded.
+        provider = get_provider(settings, engine)
     with engine.connect() as conn:
         segments = db.chapter_segments(conn, chapter["id"])
     if not segments:

@@ -1074,6 +1074,137 @@ def test_release_providers_unloads_cached_tts_models(settings) -> None:
     common.release_providers()
 
 
+def test_worker_releases_and_reacquires_tts_around_local_ollama_handoff(
+        engine, settings, tmp_path, monkeypatch) -> None:
+    """handle() reloads TTS only after the local Ollama model unloads and memory checks."""
+    from types import SimpleNamespace
+
+    import aab_llm.ollama as ollama_module
+    from services.worker.worker.jobs import common, memory_handoff
+    from services.worker.worker.jobs import tts as tts_job
+    from test_pipeline import render_chapter
+
+    chapter = _prepare_chapter(
+        engine, settings, tmp_path, "Chapter One\n\nHello world.\n\nAnother line.\n")
+    render_set_id = render_chapter(engine, settings, chapter)
+    with engine.connect() as conn:
+        job = conn.execute(
+            sa.select(db.jobs).where(db.jobs.c.kind == "tts.chapter")
+        ).mappings().one()
+
+    class CountingFake(FakeProvider):
+        def __init__(self) -> None:
+            self.synthesized = 0
+
+        def synthesize(self, lines, voice):
+            self.synthesized += len(lines)
+            return super().synthesize(lines, voice)
+
+    providers: list[CountingFake] = []
+
+    def fake_get_provider(*args, **kwargs):
+        provider = CountingFake()
+        providers.append(provider)
+        return provider
+
+    calls = {"release": 0, "unload": []}
+
+    def fake_release() -> int:
+        calls["release"] += 1
+        return 1
+
+    def fake_unload(base_url, model, timeout=120.0) -> bool:
+        calls["unload"].append((base_url, model, timeout))
+        return True
+
+    local_ollama = SimpleNamespace(id="ollama", base_url="http://127.0.0.1:11435",
+                                   model="qwen3.5:4b-UD-Q3_K_XL")
+
+    def fake_attribute(engine, settings, chapter, work, *, handoff=None):
+        assert handoff is not None
+        handoff.before_call(local_ollama)
+
+    monkeypatch.setattr(tts_job, "get_provider", fake_get_provider)
+    monkeypatch.setattr(tts_job, "_attribute_chapter", fake_attribute)
+    monkeypatch.setattr(common, "release_providers", fake_release)
+    monkeypatch.setattr(ollama_module, "unload_model", fake_unload)
+    monkeypatch.setattr(memory_handoff, "_read_worker_rss_bytes",
+                        lambda: 100 * 1024 * 1024)
+    monkeypatch.setattr(memory_handoff, "_read_available_bytes",
+                        lambda: 900 * 1024 * 1024)
+
+    tts_job.handle(engine, dict(job), settings)
+
+    assert len(providers) == 2
+    assert providers[0].synthesized == 0
+    assert providers[1].synthesized > 0
+    assert calls["release"] == 1
+    assert calls["unload"] == [("http://127.0.0.1:11435",
+                                "qwen3.5:4b-UD-Q3_K_XL", 120.0)]
+    with engine.connect() as conn:
+        render_set = db.get_render_set(conn, render_set_id)
+    assert render_set["status"] == "ready"
+
+
+def test_worker_refuses_tts_reload_when_handoff_memory_is_unsafe(
+        engine, settings, tmp_path, monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    import aab_llm.ollama as ollama_module
+    from services.worker.worker.jobs import common, memory_handoff
+    from services.worker.worker.jobs import tts as tts_job
+    from test_pipeline import render_chapter
+
+    chapter = _prepare_chapter(
+        engine, settings, tmp_path, "Chapter One\n\nHello world.\n\nAnother line.\n")
+    render_set_id = render_chapter(engine, settings, chapter)
+    with engine.connect() as conn:
+        job = conn.execute(
+            sa.select(db.jobs).where(db.jobs.c.kind == "tts.chapter")
+        ).mappings().one()
+
+    providers: list[FakeProvider] = []
+
+    def fake_get_provider(*args, **kwargs):
+        provider = FakeProvider()
+        providers.append(provider)
+        return provider
+
+    unloaded: list[tuple[str, str]] = []
+
+    def fake_unload(base_url, model, timeout=120.0) -> bool:
+        unloaded.append((base_url, model))
+        return True
+
+    local_ollama = SimpleNamespace(id="ollama", base_url="http://127.0.0.1:11435",
+                                   model="qwen3.5:4b-UD-Q3_K_XL")
+
+    def fake_attribute(engine, settings, chapter, work, *, handoff=None):
+        assert handoff is not None
+        handoff.before_call(local_ollama)
+
+    monkeypatch.setattr(tts_job, "get_provider", fake_get_provider)
+    monkeypatch.setattr(tts_job, "_attribute_chapter", fake_attribute)
+    monkeypatch.setattr(common, "release_providers", lambda: 1)
+    monkeypatch.setattr(ollama_module, "unload_model", fake_unload)
+    monkeypatch.setattr(memory_handoff, "_read_worker_rss_bytes",
+                        lambda: 2000 * 1024 * 1024)
+    monkeypatch.setattr(memory_handoff, "_read_available_bytes",
+                        lambda: 900 * 1024 * 1024)
+
+    with pytest.raises(RuntimeError, match="worker memory unsafe"):
+        tts_job.handle(engine, dict(job), settings)
+
+    assert len(providers) == 1
+    assert unloaded == [("http://127.0.0.1:11435", "qwen3.5:4b-UD-Q3_K_XL")]
+    with engine.connect() as conn:
+        renders = int(conn.execute(
+            sa.select(sa.func.count()).select_from(db.audio_renders)).scalar_one())
+        render_set = db.get_render_set(conn, render_set_id)
+    assert renders == 0
+    assert render_set["status"] != "ready"
+
+
 def test_idle_roll_down_releases_once_per_idle_period(settings, monkeypatch) -> None:
     """The 5-minute timer must unload once per idle period, not after every request."""
     import time
