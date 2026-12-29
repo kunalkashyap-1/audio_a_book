@@ -38,9 +38,11 @@ PARSER_VERSION = "ingest-0.3"
 
 log = logging.getLogger(__name__)
 _HEADING = re.compile(
-    rf"^\s{{0,3}}((?:{_HEADING_WORDS})\b[^\n]{{0,80}})\s*$",
+    rf"^\s{{0,3}}((?:{_HEADING_WORDS})\b[^\n]{{0,400}})\s*$",
     re.IGNORECASE,
 )
+# A standalone Roman numeral ("I.", "II", "[IV]") is a chapter heading in many books.
+_ROMAN_HEADING = re.compile(r"^\s{0,3}[\[('\u2018]?\s*([IVXLCDM]{1,7})\s*[\])'\u2019.:]?\s*$")
 # CJK headings are numbered rather than word-prefixed: 第1章 / 第三章 / 第一部 / 제3장.
 _CJK_HEADING = re.compile(
     r"^\s{0,3}(?:第?\s*[0-9０-９一二三四五六七八九十百千]+\s*[章部話话回节節]"
@@ -582,11 +584,23 @@ def is_heading(line: str) -> bool:
     stripped = line.strip()
     if _CJK_HEADING.match(stripped):
         return len(stripped) <= 70 and not stripped.endswith((".", "。"))
+    roman = _ROMAN_HEADING.match(stripped)
+    if roman and _ROMAN_VALID.match(roman.group(1)):
+        return True
     if _HEADING.match(stripped):
         # "Part of me gets the feeling she made me wait on purpose, like a" is prose,
         # not a heading: heading labels are short and do not end like a sentence.
+        # An all-caps chapter title is a label even when it is long ("CHAPTER I.
+        # TREATS OF THE PLACE WHERE OLIVER TWIST WAS BORN ...").
         words = stripped.split()
-        if len(stripped) > 70 or len(words) > 10:
+        all_caps = stripped.upper() == stripped and any(ch.isalpha() for ch in stripped)
+        # "CHAPTER VI: The Reverend Arthur Beebe, ..." is a real, very long heading.
+        # A numbered label may carry a long title; everything else stays short.
+        numbered_label = bool(re.match(
+            rf"^(?:{_HEADING_WORDS})\.?\s+[IVXLCDM0-9]{{1,7}}\b", stripped, re.I))
+        max_len = 400 if numbered_label else (160 if all_caps else 70)
+        max_words = 60 if numbered_label else (30 if all_caps else 10)
+        if len(stripped) > max_len or len(words) > max_words:
             return False
         first = words[0].strip(".,;:")
         # "letter had she entertained a hope" starts with a heading word but is a
@@ -595,6 +609,14 @@ def is_heading(line: str) -> bool:
                 len(words) > 1 and _NUMERAL.match(words[1].strip(".,;:"))):
             return False
         if not stripped.endswith((".", ",", ";", ":", "!", "?")):
+            return True
+        if numbered_label and (all_caps or stripped.endswith(("!", "?"))
+                               or re.match(rf"^(?:{_HEADING_WORDS})\.?\s+"
+                                           rf"[IVXLCDM0-9]{{1,7}}\s*[:.\-–—]",
+                                           stripped, re.I)):
+            # "CHAPTER XI. Who Stole the Tarts?" is a title, not a sentence; a long
+            # all-caps label may also end on a comma from a wrapped OCR line; and a
+            # numbered label followed by ": " or ". " introduces a title.
             return True
         # OCR keeps sentence punctuation on real labels ("CHAPTER IX,"): accept only
         # the keyword + numeral shape, never a sentence.
@@ -691,6 +713,7 @@ def _split_normalized(text: str) -> list[Chapter]:
         # POV label ("ONE WEEK AGO", "THE DIAMOND"), not a chapter of its own. Keep real
         # headings such as "PART TWO" / "CHAPTER I" (they carry a heading keyword).
         if (_ALL_CAPS.match(stripped) and not _HEADING.match(stripped)
+                and not _ROMAN_HEADING.match(stripped)
                 and marks and i - marks[-1][0] <= 5):
             continue
         marks.append((i, stripped))

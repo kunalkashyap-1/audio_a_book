@@ -122,6 +122,10 @@ def _toc_entries(lines: list[str], furniture: set[int],
                 break
             entries.add(i)
             continue
+        if _is_ordinal_heading(line):
+            # A bare "I" / "II" line is a chapter heading, not a table-of-contents
+            # entry (those carry a title or a page number).
+            break
         words = len(line.split())
         entry_like = (
             (words <= 14 and len(line) <= 100
@@ -150,6 +154,15 @@ def _paragraphs(lines: list[str], skip: set[int]) -> list[tuple[int, int]]:
     if start is not None:
         out.append((start, len(lines)))
     return out
+
+
+_ORDINAL = re.compile(r"^\s{0,3}[\[('\u2018]?\s*[IVXLCDM]{1,7}\s*[\])'\u2019.:]?\s*$")
+
+
+def _is_ordinal_heading(line: str) -> bool:
+    return bool(_ORDINAL.match(line)) and bool(
+        re.match(r"^M{0,4}(CM|CD|D?C{0,3})(XC|XL|L?X{0,3})(IX|IV|V?I{0,3})$",
+                 _ORDINAL.match(line).group(0).strip(" []()'.\u2018\u2019:")))
 
 
 def _is_front_label(line: str) -> bool:
@@ -229,6 +242,12 @@ def front_matter_end(lines: list[str], *, is_heading: _Heading,
     # immediately above it ("FIRST NIGHT"), but not a title-page line or front label.
     for first, last in _paragraphs(lines, furniture | toc):
         if _word_count(lines, furniture | toc, first, last) < MIN_PROSE_WORDS:
+            # A short opening paragraph right after "I" / "II" is still the body:
+            # the ordinal is a chapter marker, not part of the title page.
+            previous = _previous_content_line(lines, first, furniture)
+            if previous is not None and _is_ordinal_heading(lines[previous].strip()):
+                return _safe(previous, "ordinal heading before prose",
+                             lines, furniture, total)
             continue
         if _is_front_label(lines[first].strip()):
             continue
@@ -247,7 +266,10 @@ def front_matter_end(lines: list[str], *, is_heading: _Heading,
             # Keep a section heading such as "FIRST NIGHT" only when the line above it
             # is not another heading; otherwise the author name becomes a chapter.
             before = _previous_content_line(lines, previous, furniture)
-            if before is None or not is_heading(lines[before].strip()):
+            if (before is None or not is_heading(lines[before].strip())
+                    or _is_ordinal_heading(lines[previous].strip())):
+                # A standalone Roman numeral is a chapter marker, not part of the
+                # title-page block above it ("THE AWAKENING" / "I" / prose).
                 start = previous
         return _safe(start, "first prose", lines, furniture, total)
 

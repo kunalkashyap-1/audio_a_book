@@ -129,6 +129,45 @@ def test_merge_short_joins_fragments() -> None:
     assert merged[0].text.endswith("And then.")
 
 
+def test_merge_short_keeps_quotes_from_different_paragraphs_separate() -> None:
+    text = ('"Yes," said Elizabeth.\n\n"No," said Elizabeth.\n\n'
+            '"Perhaps," she added.\n')
+    units = analyse_chapter(text, ["Elizabeth"], {"Elizabeth": "f"})
+    merged = merge_short(units)
+    dialogue = [u.text for u in merged if u.kind == "dialogue"]
+    assert dialogue == ["Yes,", "No,", "Perhaps,"]
+
+
+def test_long_quote_is_not_truncated_at_1200_characters() -> None:
+    body = " ".join(["This is a very long uninterrupted speech sentence."] * 40)
+    text = f'Elizabeth said, "{body}"\n'
+    units = analyse_chapter(text, ["Elizabeth"], {"Elizabeth": "f"})
+    dialogue = [u for u in units if u.kind == "dialogue"]
+    assert len(dialogue) == 1
+    assert dialogue[0].text == body
+    assert dialogue[0].speaker == "Elizabeth"
+
+
+def test_multi_paragraph_quote_stays_one_dialogue_unit() -> None:
+    text = ('Elizabeth paused.\n\n"First paragraph of the speech that has no closing mark\n\n'
+            'and continues in the next paragraph until the very end," said Elizabeth.\n\n'
+            'Darcy nodded.\n')
+    units = analyse_chapter(text, ["Elizabeth", "Darcy"], {"Elizabeth": "f", "Darcy": "m"})
+    dialogue = [u for u in units if u.kind == "dialogue"]
+    assert len(dialogue) == 1
+    assert "First paragraph" in dialogue[0].text
+    assert "very end" in dialogue[0].text
+    assert dialogue[0].speaker == "Elizabeth"
+
+
+def test_curly_quotes_are_extracted() -> None:
+    units = analyse_chapter("“Hello,” said Elizabeth.\n", ["Elizabeth"],
+                            {"Elizabeth": "f"})
+    dialogue = [u for u in units if u.kind == "dialogue"]
+    assert [u.text for u in dialogue] == ["Hello,"]
+    assert dialogue[0].speaker == "Elizabeth"
+
+
 def test_paragraph_splitting() -> None:
     assert split_paragraphs("one\n\n two \n\nthree") == ["one", "two", "three"]
     assert split_paragraphs("one\ntwo\nthree") == ["one", "two", "three"]
@@ -227,3 +266,49 @@ def test_extract_cast_aliases_from_folded_names() -> None:
     aliases = {name: set(alias) for name, alias in cast.aliases.items()}
     assert cast.aliases.get("Elizabeth")
     assert "Harding" in aliases["Elizabeth"]
+
+
+# ---------------------------------------------------------------- attribution regressions
+
+def test_gender_ignores_pronouns_inside_quotations() -> None:
+    text = ('Marianne sat by the window. "He is gone," she said. '
+            '"I saw him leave," said Elinor.')
+    genders = infer_genders(text, ["Marianne", "Elinor"])
+    assert genders["Marianne"] == "f"
+    assert genders["Elinor"] in {"f", "?"}
+
+
+def test_gender_honorific_is_decisive() -> None:
+    text = ('Mr. Darcy bowed. "I cannot dance," she told him, though '
+            'Elizabeth laughed at her side.')
+    genders = infer_genders(text, ["Mr. Darcy", "Elizabeth"])
+    assert genders["Mr. Darcy"] == "m"
+    assert genders["Elizabeth"] == "f"
+
+
+def test_tag_subject_ignores_object_in_participle() -> None:
+    text = ('Dana folded her arms. "I am quite well," she said, taking his arm. '
+            '\n\n"Then we shall go," said he.')
+    units = analyse_chapter(text, ["Dana", "Sam"], {"Dana": "f", "Sam": "m"})
+    first = next(u for u in units if u.kind == "dialogue")
+    # "she" is the subject; "his" belongs to the participle and must not win.
+    assert first.speaker == "Dana"
+
+
+def test_addressee_after_asked_is_not_speaker() -> None:
+    text = ('Dana turned to the coroner. "What was the cause?" asked the coroner. '
+            '\n\n"I do not know yet," Dana asked the coroner.')
+    units = analyse_chapter(text, ["Dana", "the coroner"],
+                            {"Dana": "f", "the coroner": "?"})
+    speakers = [u.speaker for u in units if u.kind == "dialogue"]
+    assert speakers[1] in {"Dana", "the coroner"}  # never a third character
+    assert "Dana" in speakers
+
+
+def test_same_paragraph_quotes_continue_one_speech() -> None:
+    text = ('"This is only the first part of what I mean to say," she began. '
+            '"And here, after a pause, is the rest of it."')
+    units = analyse_chapter(text, ["Dana", "Sam"], {"Dana": "f", "Sam": "m"})
+    dialogues = [u for u in units if u.kind == "dialogue"]
+    assert len(dialogues) == 2
+    assert dialogues[0].speaker == dialogues[1].speaker

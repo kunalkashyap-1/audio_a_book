@@ -32,8 +32,14 @@ class LLMTruncated(LLMError):
 
 
 def _strip_fence(text: str) -> str:
-    """Remove ``` fences and leading/trailing prose markers some models add."""
-    text = text.strip()
+    """Remove reasoning tags and ``` fences some models put around JSON."""
+    text = (text or "").strip()
+    # Local reasoning models emit `` thinking...</think>`` (sometimes an empty block) in
+    # the content stream when the server does not split it out. It is not part of the
+    # JSON answer.
+    text = re.sub(r"<think(?:ing)?>.*?</think(?:ing)?>", "", text,
+                  flags=re.IGNORECASE | re.DOTALL).strip()
+    text = re.sub(r"</?think(?:ing)?>", "", text, flags=re.IGNORECASE).strip()
     text = re.sub(r"^```[a-zA-Z]*\s*", "", text)
     text = re.sub(r"\s*```$", "", text)
     return text.strip()
@@ -41,9 +47,21 @@ def _strip_fence(text: str) -> str:
 
 def parse_json_any(text: str) -> Any:
     """Parse the model's reply as JSON (bare object, or fenced block)."""
+    cleaned = _strip_fence(text)
     try:
-        return json.loads(_strip_fence(text))
+        return json.loads(cleaned)
     except json.JSONDecodeError as exc:
+        # Some servers prepend a short sentence ("Here is the JSON:") despite the
+        # instruction. Try the first JSON object/array rather than throwing away a
+        # usable answer.
+        start = min((pos for pos in (cleaned.find("{"), cleaned.find("["))
+                     if pos >= 0), default=-1)
+        if start > 0:
+            try:
+                value, _end = json.JSONDecoder().raw_decode(cleaned[start:])
+                return value
+            except json.JSONDecodeError:
+                pass
         raise LLMError(f"model did not return valid JSON: {exc}") from exc
 
 

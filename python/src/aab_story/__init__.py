@@ -61,6 +61,10 @@ class Unit:
     intensity: int = 1
     pace: str = "normal"
     gap_after_ms: int = 120
+    # Original paragraph index. ``merge_short`` must never join a dialogue line from one
+    # paragraph to a dialogue line from the next: two consecutive quoted paragraphs are
+    # separate speeches even when the same character happens to say both.
+    paragraph: int = 0
 
 
 @dataclass
@@ -258,6 +262,18 @@ FEMININE = re.compile(r"\b(she|her|hers|herself|woman|lady|girl|mother|sister|wi
                       r"daughter|queen|princess)\b", re.I)
 MASCULINE = re.compile(r"\b(he|him|his|himself|man|gentleman|boy|father|brother|husband|"
                        r"uncle|son|king|prince)\b", re.I)
+_TITLE_F = {"mrs", "miss", "ms", "lady", "madam", "madame", "mme", "queen", "princess",
+            "duchess", "countess", "mademoiselle", "dame"}
+_TITLE_M = {"mr", "sir", "lord", "master", "king", "prince", "duke", "count",
+            "monsieur", "don", "donn"}
+_ROLE_F = {"woman", "girl", "lady", "mother", "sister", "wife", "aunt", "daughter",
+           "queen", "princess", "maid", "nurse", "widow", "bride", "niece",
+           "grandmother", "actress", "mistress", "heroine", "housekeeper", "waitress",
+           "hostess", "landlady", "fiancee", "damsel", "spinster", "shepherdess"}
+_ROLE_M = {"man", "gentleman", "boy", "father", "brother", "husband", "uncle", "son",
+           "king", "prince", "lord", "duke", "count", "waiter", "nephew",
+           "grandfather", "actor", "fellow", "groom", "hero", "landlord", "butler",
+           "coachman", "footman", "host", "suitor", "guardian", "lad"}
 
 
 def infer_genders(text: str, names: list[str]) -> dict[str, str]:
@@ -265,20 +281,109 @@ def infer_genders(text: str, names: list[str]) -> dict[str, str]:
 
     Used only to break ties when a tag says "she said" and two characters are in scope.
     ``?`` means "no evidence", and a ``?`` character is never chosen by gender alone.
+
+    Pronouns inside quotations are ignored: they refer to the fictional world, not to
+    names in the surrounding narration. A pronoun is credited to the nearest preceding
+    name in its sentence, with subject pronouns weighted above possessives and objects.
     """
+    names = [n for n in names if n]
+    if not names:
+        return {}
+    ordered = sorted(set(names), key=len, reverse=True)
+    votes: dict[str, list[int]] = {name: [0, 0] for name in names}   # [m, f]
+
+    def vote(name: str, gender: str, weight: float) -> None:
+        if name in votes and weight:
+            votes[name][0 if gender == "m" else 1] += weight
+
+    # 1. Cues inside the candidate names themselves: titles and role nouns.
+    for name in names:
+        words = [w.lower().strip(".") for w in name.split()]
+        for w in words[:2]:
+            if w in _TITLE_F:
+                vote(name, "f", 6)
+            elif w in _TITLE_M:
+                vote(name, "m", 6)
+        for w in words:
+            if w in _ROLE_F:
+                vote(name, "f", 1.5)
+            elif w in _ROLE_M:
+                vote(name, "m", 1.5)
+
+    def unquoted(value: str) -> str:
+        out = []
+        depth = 0
+        for ch in value:
+            if ch == "“":
+                depth = 1
+                out.append(" ")
+            elif ch == "”":
+                depth = 0
+                out.append(" ")
+            elif ch == '"':
+                depth = 0 if depth else 1
+                out.append(" ")
+            else:
+                out.append(" " if depth else ch)
+        return "".join(out)
+
+    prose = unquoted(text)
+    # longest-name-first mention mask so "Mr. Darcy" is not also counted as "Darcy"
+    mentions: list[tuple[int, int, str]] = []
+    taken = [False] * len(prose)
+    for name in ordered:
+        for match in re.finditer(rf"(?<!\w){re.escape(name)}(?!\w)", prose):
+            if any(taken[match.start():match.end()]):
+                continue
+            for i in range(match.start(), match.end()):
+                taken[i] = True
+            mentions.append((match.start(), match.end(), name))
+    mentions.sort()
+    mention_starts = [m[0] for m in mentions]
+    import bisect
+    for match in re.finditer(r"\b(he|she|him|his|her|hers|himself|herself)\b",
+                             prose, re.I):
+        word = match.group(1).lower()
+        gender = "m" if word in {"he", "him", "his", "himself"} else "f"
+        idx = bisect.bisect_right(mention_starts, match.start()) - 1
+        if idx < 0:
+            continue
+        start, end, name = mentions[idx]
+        distance = match.start() - end
+        if distance > 240:
+            continue
+        # object after a speech verb is the addressee, not the speaker
+        before = prose[max(0, match.start() - 14):match.start()].lower()
+        if word in {"her", "him"} and re.search(
+                r"\b(?:said|asked|told|replied|answered|cried|exclaimed|whispered|"
+                r"shouted|murmured|muttered|remarked)\s*$", before):
+            continue
+        if word in {"he", "she"}:
+            weight = 1.0
+        elif word in {"his", "her", "hers"}:
+            weight = 0.6
+        else:
+            weight = 0.35
+        vote(name, gender, weight * (1.0 - distance / 400.0))
+
     out: dict[str, str] = {}
     for name in names:
-        feminine = masculine = 0
-        for match in re.finditer(rf"\b{re.escape(name)}\b", text):
-            window = text[match.end():match.end() + 160]
-            feminine += len(FEMININE.findall(window))
-            masculine += len(MASCULINE.findall(window))
-        if feminine > masculine:
-            out[name] = "f"
-        elif masculine > feminine:
+        masculine, feminine = votes[name]
+        if masculine > feminine:
             out[name] = "m"
+        elif feminine > masculine:
+            out[name] = "f"
         else:
             out[name] = "?"
+        # A gendered honorific is decisive: Mr. / Sir / Lord are male, Mrs. / Miss /
+        # Lady are female. Pronoun noise must not flip them.
+        for word in [w.lower().strip(".") for w in name.split()[:2]]:
+            if word in _TITLE_F:
+                out[name] = "f"
+                break
+            if word in _TITLE_M:
+                out[name] = "m"
+                break
     return out
 
 
@@ -310,37 +415,73 @@ class _Tracker:
         return [n for n in ranked if self.genders.get(n) == gender]
 
 
+_PRONOUN_SUBJECT = re.compile(
+    r"\b(he|she|they|i|we)\b\s+(?:\w+ly\s+)?(?:%s)\b" % SPEECH_VERBS, re.I)
+_INVERTED_SUBJECT = re.compile(
+    r"\b(?:%s)\s+(?:\w+ly\s+)?(he|she|they)\b" % SPEECH_VERBS, re.I)
+_ROLE_AFTER = re.compile(
+    r"\b(?:%s)\s+(?:\w+ly\s+)?(?:the|a|an|his|her|my|your)\s+"
+    r"(?:[a-z]+\s+){0,2}?([a-z]+)\b" % SPEECH_VERBS, re.I)
+_ROLE_BEFORE = re.compile(
+    r"\b(?:the|a|an)\s+(?:[a-z]+\s+){0,1}?([a-z]+)\s+(?:%s)\b" % SPEECH_VERBS, re.I)
+
+
+def _gender_from_tag(narration: str) -> str | None:
+    """Gender implied by the speech tag nearest the quote, not by any pronoun nearby."""
+    best: tuple[int, str] | None = None
+    for pattern in (_PRONOUN_SUBJECT, _INVERTED_SUBJECT):
+        for match in pattern.finditer(narration):
+            word = match.group(1).lower()
+            gender = "f" if word.startswith("she") else "m" if word in ("he",) else None
+            if gender and (best is None or match.start() < best[0]):
+                best = (match.start(), gender)
+    for pattern, role_group in ((_ROLE_AFTER, 1), (_ROLE_BEFORE, 1)):
+        for match in pattern.finditer(narration):
+            noun = match.group(role_group).lower()
+            gender = "f" if noun in _ROLE_F else "m" if noun in _ROLE_M else None
+            if gender and (best is None or match.start() < best[0]):
+                best = (match.start(), gender)
+    return best[1] if best else None
+
+
 def _speaker_for_quote(paragraph: str, quote: str, tracker: _Tracker) -> tuple[
         str | None, float, str]:
     start = paragraph.find(quote)
-    end = start + len(quote) if start >= 0 else len(paragraph)
-    window = paragraph[max(0, start - 90):min(len(paragraph), end + 110)]
+    if start < 0:
+        start, end = 0, len(paragraph)
+    else:
+        end = start + len(quote)
+    before = paragraph[max(0, start - 120):start]
+    after = paragraph[end:end + 140]
+    narration = f"{before} {after}"
 
     # 1. An explicit attribution tag, preferring the one nearest the quote.
     best: tuple[int, str] | None = None
-    for pattern in (TAG_BEFORE, TAG_AFTER):
-        for match in pattern.finditer(window):
-            name = _resolve(_clean_name(match.group(1)), tracker.known)
-            if not name:
-                continue
-            distance = abs(match.start() - max(0, start - 90))
-            if best is None or distance < best[0]:
-                best = (distance, name)
+    for segment, offset in ((before, len(before)), (after, 0)):
+        for pattern in (TAG_AFTER, TAG_BEFORE):
+            for match in pattern.finditer(segment):
+                name = _resolve(_clean_name(match.group(1)), tracker.known)
+                if not name:
+                    continue
+                distance = abs(match.start() - offset)
+                if best is None or distance < best[0]:
+                    best = (distance, name)
     if best:
         return best[1], 0.92, "quotative"
 
-    # 2. Exactly one character named in the paragraph.
-    mentioned = [n for n in tracker.known if re.search(rf"\b{re.escape(n)}\b", paragraph)]
+    # 2. Exactly one character named in the narration around the quote. Names inside
+    #    the quotation itself are content, not evidence about the speaker.
+    mentioned = [n for n in tracker.known
+                 if re.search(rf"\b{re.escape(n)}\b", narration)]
     if len(mentioned) == 1:
         return mentioned[0], 0.72, "single_mention"
 
-    # 3. A gendered pronoun in the tag: "she said", "he replied", "said the old woman".
-    gender = None
-    if FEMININE.search(window) and not MASCULINE.search(window):
-        gender = "f"
-    elif MASCULINE.search(window) and not FEMININE.search(window):
-        gender = "m"
-    candidates = tracker.by_gender(gender) if gender else []
+    # 3. A gendered subject in the tag: "she said", "said the old woman", "said he".
+    gender = _gender_from_tag(narration)
+    if gender:
+        candidates = tracker.by_gender(gender)
+    else:
+        candidates = []
     if len(candidates) == 1:
         return candidates[0], 0.78, "pronoun"
     if candidates:
@@ -359,41 +500,146 @@ def _speaker_for_quote(paragraph: str, quote: str, tracker: _Tracker) -> tuple[
     return None, 0.0, "unattributed"
 
 
+@dataclass(frozen=True)
+class _QuoteSpan:
+    start: int       # index of the opening quotation mark
+    end: int         # index just after the closing quotation mark
+    content: str     # text between the marks (not stripped)
+
+
+_QUOTE_OPEN = {'"': '"', "“": "”"}
+
+
+def _scan_quotes(paragraph: str) -> list[_QuoteSpan]:
+    """Return closed double-quoted spans in reading order.
+
+    Curly quotes pair with their matching closer; straight quotes toggle. The old regex
+    had a 1,200-character cap and could not see a quotation that continues across
+    paragraphs, so long monologues silently became narration. A missing closer is still
+    ignored here; ``_quote_paragraphs`` first joins an unbalanced paragraph with the
+    following paragraph(s) that close the quotation.
+    """
+    spans: list[_QuoteSpan] = []
+    open_char = ""
+    start = 0
+    content_start = 0
+    for index, char in enumerate(paragraph):
+        if not open_char:
+            if char in _QUOTE_OPEN:
+                open_char = char
+                start = index
+                content_start = index + 1
+            continue
+        if char == _QUOTE_OPEN[open_char]:
+            spans.append(_QuoteSpan(start, index + 1, paragraph[content_start:index]))
+            open_char = ""
+    return spans
+
+
+def _unclosed_quote(paragraph: str) -> bool:
+    """True when the paragraph ends inside an open double-quoted passage."""
+    open_char = ""
+    for char in paragraph:
+        if not open_char:
+            if char in _QUOTE_OPEN:
+                open_char = char
+        elif char == _QUOTE_OPEN[open_char]:
+            open_char = ""
+    return bool(open_char)
+
+
+def _quote_paragraphs(paragraphs: list[str]) -> list[tuple[int, str]]:
+    """Pair ``(paragraph_index, text)`` groups, joining multi-paragraph quotations.
+
+    A paragraph that ends inside a quotation is joined to the following paragraphs until
+    the quotation closes (bounded, so a stray inch mark cannot swallow a chapter). The
+    joined text keeps the ``\\n\\n`` break so the spoken words are unchanged.
+    """
+    groups: list[tuple[int, str]] = []
+    index = 0
+    while index < len(paragraphs):
+        paragraph = paragraphs[index]
+        if not _unclosed_quote(paragraph):
+            groups.append((index, paragraph))
+            index += 1
+            continue
+        joined = paragraph
+        end = index + 1
+        while end < len(paragraphs) and end - index <= 12 and len(joined) <= 12000:
+            joined = f"{joined}\n\n{paragraphs[end]}"
+            end += 1
+            if not _unclosed_quote(joined):
+                break
+        if not _unclosed_quote(joined):
+            groups.append((index, joined))
+            index = end
+        else:
+            # Never closed within the bound: keep the original paragraphs so a stray
+            # mark cannot turn the rest of the chapter into dialogue.
+            groups.append((index, paragraph))
+            index += 1
+    return groups
+
+
+def _tagged_names(text: str, known: list[str]) -> set[str]:
+    """Cast names in speech tags of ``text`` (used to break continuation runs)."""
+    found: set[str] = set()
+    for pattern in (TAG_AFTER, TAG_BEFORE):
+        for match in pattern.finditer(text):
+            name = _resolve(_clean_name(match.group(1)), known)
+            if name:
+                found.add(name)
+    return found
+
+
 def analyse_chapter(text: str, known: list[str],
                     genders: dict[str, str] | None = None) -> list[Unit]:
     units: list[Unit] = []
     tracker = _Tracker(known, genders or infer_genders(text, known))
+    # (paragraph index, speaker) of the previous dialogue unit. Two quote spans in
+    # one paragraph continue the same speech unless a speech tag names someone else.
+    last_dialogue: tuple[int, str | None] | None = None
 
-    for paragraph in split_paragraphs(text):
+    for paragraph_index, paragraph in _quote_paragraphs(split_paragraphs(text)):
         stripped = paragraph.strip()
         if not stripped:
             continue
         if len(stripped.split()) <= 6 and not stripped.endswith((".", "!", "?", "”", '"')):
             units.append(Unit(kind="heading", text=stripped, speaker=None,
-                              confidence=1.0, method="heading", gap_after_ms=600))
+                              confidence=1.0, method="heading", gap_after_ms=600,
+                              paragraph=paragraph_index))
             continue
 
-        quote_spans = list(QUOTE_RE.finditer(paragraph))
+        quote_spans = _scan_quotes(stripped)
         if not quote_spans:
             tracker.note(stripped)
             emotion, intensity, pace = _directive(stripped, "narration")
             units.append(Unit(
                 kind="narration", text=stripped, speaker=None, confidence=1.0,
                 method="narration", emotion=emotion, intensity=intensity, pace=pace,
+                paragraph=paragraph_index,
             ))
             continue
 
         cursor = 0
-        for match in quote_spans:
-            before = paragraph[cursor:match.start()].strip()
+        for span in quote_spans:
+            before = stripped[cursor:span.start].strip()
             if before:
                 tracker.note(before)
                 emotion, intensity, pace = _directive(before, "narration")
                 units.append(Unit(kind="narration", text=before, speaker=None,
                                   confidence=1.0, method="narration", emotion=emotion,
-                                  intensity=intensity, pace=pace))
-            quote = match.group(1).strip()
-            speaker, confidence, method = _speaker_for_quote(paragraph, quote, tracker)
+                                  intensity=intensity, pace=pace,
+                                  paragraph=paragraph_index))
+            quote = span.content.strip()
+            speaker = confidence = method = None
+            if (last_dialogue is not None and quote
+                    and last_dialogue[0] == paragraph_index and last_dialogue[1]):
+                named = _tagged_names(before, known)
+                if not named or named == {last_dialogue[1]}:
+                    speaker, confidence, method = last_dialogue[1], 0.9, "continuation"
+            if method is None:
+                speaker, confidence, method = _speaker_for_quote(stripped, quote, tracker)
             if speaker:
                 tracker.last = speaker
                 tracker.tick += 1
@@ -402,16 +648,22 @@ def analyse_chapter(text: str, known: list[str],
                 emotion, intensity, pace = _directive(quote, "dialogue")
                 units.append(Unit(kind="dialogue", text=quote, speaker=speaker,
                                   confidence=confidence, method=method, emotion=emotion,
-                                  intensity=intensity, pace=pace))
-            cursor = match.end()
+                                  intensity=intensity, pace=pace,
+                                  paragraph=paragraph_index))
+            if quote:
+                last_dialogue = (paragraph_index, speaker)
+            else:
+                last_dialogue = None
+            cursor = span.end
 
-        tail = paragraph[cursor:].strip()
+        tail = stripped[cursor:].strip()
         if tail:
             tracker.note(tail)
             emotion, intensity, pace = _directive(tail, "narration")
             units.append(Unit(kind="narration", text=tail, speaker=None,
                               confidence=1.0, method="narration", emotion=emotion,
-                              intensity=intensity, pace=pace))
+                              intensity=intensity, pace=pace,
+                              paragraph=paragraph_index))
 
     return [u for u in units if u.text.strip()]
 
@@ -425,13 +677,14 @@ def merge_short(units: list[Unit], min_chars: int = 40) -> list[Unit]:
     out: list[Unit] = []
     for unit in units:
         if (out and len(unit.text) < min_chars and out[-1].speaker == unit.speaker
-                and out[-1].kind == unit.kind):
+                and out[-1].kind == unit.kind and out[-1].paragraph == unit.paragraph):
             prev = out[-1]
             out[-1] = Unit(
                 kind=prev.kind, text=f"{prev.text} {unit.text}".strip(),
                 speaker=prev.speaker, confidence=min(prev.confidence, unit.confidence),
                 method=prev.method, emotion=prev.emotion, intensity=prev.intensity,
                 pace=prev.pace, gap_after_ms=unit.gap_after_ms,
+                paragraph=prev.paragraph,
             )
         else:
             out.append(unit)
@@ -498,7 +751,8 @@ def dialogue_certainty(unit: Unit) -> str:
         return "certain"
     if unit.method in ("quotative", "single_mention"):
         return "certain"
-    if unit.method in ("pronoun", "pronoun_ambiguous", "recency", "alternation"):
+    if unit.method in ("pronoun", "pronoun_ambiguous", "recency", "alternation",
+                       "continuation"):
         return "probable" if unit.confidence >= 0.5 else "uncertain"
     if unit.speaker is None:
         return "unattributed"

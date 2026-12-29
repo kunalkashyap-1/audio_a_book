@@ -107,6 +107,22 @@ def test_probe_reasoning_explicit_timeout_overrides_admin_cap(settings, monkeypa
     assert timeouts == [45, 45]  # baseline + the first winning knob
 
 
+def test_parse_json_any_strips_reasoning_blocks() -> None:
+    from aab_llm.provider import parse_json_any
+
+    assert parse_json_any(' pass</think>{"a": [[1, 0]]}') == {"a": [[1, 0]]}
+    assert parse_json_any('</think>\n{"ok": true}') == {"ok": True}
+    assert parse_json_any('Here is the JSON: {"ok": true}') == {"ok": True}
+
+
+def test_parse_json_any_still_rejects_garbage() -> None:
+    import pytest
+    from aab_llm.provider import LLMError, parse_json_any
+
+    with pytest.raises(LLMError):
+        parse_json_any("not json at all")
+
+
 def test_registry_passes_stored_reasoning_capability(settings):
     key = secretbox.encrypt("sk-probe", home=settings.home,
                             configured=settings.secrets_key)
