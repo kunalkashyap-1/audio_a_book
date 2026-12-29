@@ -751,10 +751,11 @@ def _fail(engine: sa.Engine, revision_id: str, work_id: str, exc: Exception) -> 
 def _segments(units: list[Unit], name_to_id: dict[str, str], max_chars: int,
               language: str) -> list[dict]:
     out: list[dict] = []
-    for unit in units:
+    for unit_index, unit in enumerate(units):
         chunks = split_for_tts(unit.text, max_chars)
         key = (unit.speaker or "").casefold()
         unattributed = unit.speaker is None or key not in name_to_id
+        deterministic_character_id = None if unattributed else name_to_id[key]
         for index, chunk in enumerate(chunks):
             out.append({
                 "kind": "heading" if unit.kind == "heading" else unit.kind,
@@ -762,7 +763,10 @@ def _segments(units: list[Unit], name_to_id: dict[str, str], max_chars: int,
                 "phon": speakable(chunk),
                 "language": detect_segment_language(chunk, language),
                 "speaker_kind": "unattributed" if unattributed else "character",
-                "character_id": None if unattributed else name_to_id[key],
+                "character_id": deterministic_character_id,
+                "fallback_character_id": deterministic_character_id,
+                "source_unit_ordinal": unit_index,
+                "paragraph_ordinal": unit.paragraph,
                 "gap_after_ms": unit.gap_after_ms if index == len(chunks) - 1 else 60,
                 "emotion": unit.emotion,
                 "intensity": unit.intensity,

@@ -22,7 +22,8 @@ from aab_core.minhash import signature_similarity
 from .models import (
     admin_audit, assets, audio_renders, blocks, bookmarks, budgets,
     chapter_attributions, chapter_narration_voices, chapter_summaries,
-    catalogue_connectors, chapters, characters, dialogue_corrections,
+    catalogue_connectors, chapters, characters, dialogue_attribution_proposals_v7,
+    dialogue_attributions_v7, dialogue_corrections,
     duplicate_candidates, editions, feature_flags, hidden_works, jobs, job_events,
     library_entries, llm_providers, llm_routes, metadata, narration_overrides, narration_segments,
     performance_directives,
@@ -83,21 +84,25 @@ def init_db(engine: sa.Engine) -> None:
 def _init_schema(engine: sa.Engine) -> None:
     metadata.create_all(engine)
     _migrate_voice_hash(engine)
-    _migrate_additive(engine)
+    added = _migrate_additive(engine)
+    _migrate_v7_segment_metadata(engine, added)
     _migrate_legacy_voice_state(engine)
     _migrate_attribution(engine)
 
 
-def _migrate_additive(engine: sa.Engine) -> None:
+def _migrate_additive(engine: sa.Engine) -> list[tuple[str, str]]:
     """``create_all`` never alters existing tables; add columns introduced after launch.
 
     Only plain columns — nullable or with a simple server default — are carried, which
     covers every schema change so far. Works identically on SQLite and PostgreSQL, so the
-    run-default database upgrades itself in place.
+    run-default database upgrades itself in place. Returns the ``(table, column)`` pairs
+    that were added so callers can backfill only newly introduced metadata without
+    rebaselining operator edits on every startup.
     """
     inspector = sa.inspect(engine)
     table_names = set(inspector.get_table_names())
     preparer = engine.dialect.identifier_preparer
+    added: list[tuple[str, str]] = []
     with engine.begin() as conn:
         for table in metadata.sorted_tables:
             if table.name not in table_names:
@@ -117,6 +122,35 @@ def _migrate_additive(engine: sa.Engine) -> None:
                 conn.execute(sa.text(
                     f"ALTER TABLE {preparer.quote(table.name)} ADD COLUMN "
                     + " ".join(parts)))
+                added.append((table.name, column.name))
+    return added
+
+
+def _migrate_v7_segment_metadata(engine: sa.Engine,
+                                 added: Sequence[tuple[str, str]]) -> None:
+    """Backfill grouping/baseline metadata only for columns added on this startup.
+
+    Existing rows did not have per-unit grouping or a preserved deterministic baseline, so
+    approximate them from the segment ordinal and current character. Running this on every
+    upgrade would overwrite a baseline after attribution, so it is keyed to newly added
+    columns only.
+    """
+    added_set = set(added)
+    if not any(table == "narration_segments" for table, _column in added_set):
+        return
+    with engine.begin() as conn:
+        if ("narration_segments", "source_unit_ordinal") in added_set:
+            conn.execute(sa.text(
+                "UPDATE narration_segments SET source_unit_ordinal = ordinal "
+                "WHERE source_unit_ordinal IS NULL"))
+        if ("narration_segments", "paragraph_ordinal") in added_set:
+            conn.execute(sa.text(
+                "UPDATE narration_segments SET paragraph_ordinal = ordinal "
+                "WHERE paragraph_ordinal IS NULL"))
+        if ("narration_segments", "fallback_character_id") in added_set:
+            conn.execute(sa.text(
+                "UPDATE narration_segments SET fallback_character_id = character_id "
+                "WHERE fallback_character_id IS NULL"))
 
 
 def _migrate_voice_hash(engine: sa.Engine) -> None:
@@ -673,6 +707,10 @@ def insert_segments(conn, revision_id: str, chapter_id: str,
             gap_after_ms=item.get("gap_after_ms", 120),
             attribution_state=item.get("attribution_state"),
             attribution_source=item.get("attribution_source"),
+            source_unit_ordinal=item.get("source_unit_ordinal", ordinal),
+            paragraph_ordinal=item.get("paragraph_ordinal", ordinal),
+            fallback_character_id=item.get("fallback_character_id",
+                                            item.get("character_id")),
         ))
         conn.execute(insert(performance_directives).values(
             segment_id=sid, emotion=item.get("emotion", "neutral"),
@@ -698,6 +736,10 @@ def delete_revision_content(conn, revision_id: str) -> None:
     conn.execute(delete(narration_segments).where(
         narration_segments.c.revision_id == revision_id))
     chapter_ids = select(chapters.c.id).where(chapters.c.revision_id == revision_id)
+    conn.execute(delete(dialogue_attribution_proposals_v7).where(
+        dialogue_attribution_proposals_v7.c.chapter_id.in_(chapter_ids)))
+    conn.execute(delete(dialogue_attributions_v7).where(
+        dialogue_attributions_v7.c.chapter_id.in_(chapter_ids)))
     conn.execute(delete(blocks).where(blocks.c.chapter_id.in_(chapter_ids)))
     conn.execute(delete(scenes).where(scenes.c.revision_id == revision_id))
     conn.execute(delete(chapter_summaries).where(
@@ -867,7 +909,11 @@ def save_chapter_attribution(conn, chapter_id: str, *, content_hash: str,
                              segments_total: int = 0,
                              segments_attributed: int = 0, windows: int = 0,
                              error: str | None = None) -> None:
-    """Replace the cache/diagnostics row for one chapter."""
+    """Replace the cache/diagnostics row for one chapter.
+
+    A freshly saved legacy pass replaces the live dialogue attribution, so any v7 cache
+    row for the chapter is marked unapplied. Its proposals stay available as diagnostics.
+    """
     conn.execute(delete(chapter_attributions).where(
         chapter_attributions.c.chapter_id == chapter_id))
     conn.execute(insert(chapter_attributions).values(
@@ -876,6 +922,181 @@ def save_chapter_attribution(conn, chapter_id: str, *, content_hash: str,
         provider_id=provider_id, model=model, context_window=context_window,
         segments_total=segments_total, segments_attributed=segments_attributed,
         windows=windows, error=error, updated_at=utcnow()))
+    conn.execute(update(dialogue_attributions_v7).where(
+        dialogue_attributions_v7.c.chapter_id == chapter_id).values(
+            applied=False, updated_at=utcnow()))
+
+
+def delete_chapter_attribution(conn, chapter_id: str) -> None:
+    conn.execute(delete(chapter_attributions).where(
+        chapter_attributions.c.chapter_id == chapter_id))
+
+
+# ---------------------------------------------------------------- v7 dialogue attribution
+
+def dialogue_v7_content_hash(conn, chapter_id: str) -> str:
+    """Stable hash of dialogue reconstruction inputs for the chapter.
+
+    Includes the ordered segment text and the grouping/baseline metadata v7 uses to
+    rebuild quote groups, so a change in paragraph/unit grouping or deterministic
+    fallback invalidates the v7 cache.
+    """
+    rows = conn.execute(
+        select(narration_segments.c.ordinal, narration_segments.c.kind,
+               narration_segments.c.text, narration_segments.c.source_unit_ordinal,
+               narration_segments.c.paragraph_ordinal,
+               narration_segments.c.fallback_character_id)
+        .where(narration_segments.c.chapter_id == chapter_id)
+        .order_by(narration_segments.c.ordinal)
+    ).all()
+    return sha256_hex("\n".join(
+        f"{ordinal}|{kind}|{text}|{unit}|{paragraph}|{fallback}"
+        for ordinal, kind, text, unit, paragraph, fallback in rows))
+
+
+def dialogue_v7_cast_hash(characters: Sequence[dict]) -> str:
+    """Hash of the complete production cast: names, aliases, gender and role."""
+    parts = []
+    for row in sorted(
+            characters,
+            key=lambda item: str(item.get("canonical_name") or item.get("name") or "").casefold()):
+        name = str(row.get("canonical_name") or row.get("name") or "").strip()
+        aliases = sorted({str(alias).strip() for alias in (row.get("aliases") or [])
+                          if str(alias).strip()}, key=str.casefold)
+        persona = row.get("persona")
+        if not isinstance(persona, Mapping):
+            persona = {}
+        gender = str(persona.get("gender_presentation") or "unknown").strip().casefold()
+        role = str(row.get("role") or persona.get("role") or "").strip().casefold()
+        parts.append(json.dumps(
+            {"name": name, "aliases": aliases, "gender": gender, "role": role},
+            sort_keys=True, ensure_ascii=False, separators=(",", ":")))
+    return sha256_hex("\n".join(parts))
+
+
+def dialogue_v7_context_hash(*, pov_character_id: str | None = None,
+                             pov_name: str | None = None,
+                             title: str | None = None,
+                             label: str | None = None) -> str:
+    """Hash of the authoritative chapter POV/context supplied to the v7 prompt."""
+    return sha256_hex(json.dumps({
+        "pov_character_id": pov_character_id,
+        "pov_name": pov_name,
+        "title": title,
+        "label": label,
+    }, sort_keys=True, ensure_ascii=False, separators=(",", ":")))
+
+
+def dialogue_v7_config_hash(config: Mapping[str, Any] | None = None,
+                            **overrides: Any) -> str:
+    """Hash of the v7 prompt/engine configuration and options."""
+    payload = dict(config or {})
+    payload.update(overrides)
+    return sha256_hex(json.dumps(payload, sort_keys=True, ensure_ascii=False,
+                                 separators=(",", ":"), default=str))
+
+
+def get_dialogue_attribution_v7(conn, chapter_id: str) -> dict | None:
+    row = conn.execute(select(dialogue_attributions_v7).where(
+        dialogue_attributions_v7.c.chapter_id == chapter_id)).mappings().first()
+    return dict(row) if row else None
+
+
+def save_dialogue_attribution_v7(conn, chapter_id: str, *, content_hash: str,
+                                 cast_hash: str, context_hash: str, config_hash: str,
+                                 prompt_version: str, route_stamp: str, status: str,
+                                 applied: bool = False,
+                                 provider_id: str | None = None,
+                                 model: str | None = None,
+                                 context_window: int | None = None,
+                                 groups_total: int = 0,
+                                 groups_answered: int = 0, batches: int = 0,
+                                 error: str | None = None) -> None:
+    """Replace the v7 cache/diagnostics row for one chapter."""
+    conn.execute(delete(dialogue_attributions_v7).where(
+        dialogue_attributions_v7.c.chapter_id == chapter_id))
+    conn.execute(insert(dialogue_attributions_v7).values(
+        chapter_id=chapter_id, content_hash=content_hash, cast_hash=cast_hash,
+        context_hash=context_hash, config_hash=config_hash,
+        prompt_version=prompt_version, route_stamp=route_stamp, status=status,
+        provider_id=provider_id, model=model, context_window=context_window,
+        groups_total=int(groups_total or 0),
+        groups_answered=int(groups_answered or 0),
+        batches=int(batches or 0), error=error, applied=bool(applied),
+        updated_at=utcnow()))
+
+
+def set_dialogue_attribution_v7_applied(conn, chapter_id: str,
+                                        applied: bool) -> None:
+    conn.execute(update(dialogue_attributions_v7).where(
+        dialogue_attributions_v7.c.chapter_id == chapter_id).values(
+            applied=bool(applied), updated_at=utcnow()))
+
+
+def delete_dialogue_attribution_v7(conn, chapter_id: str) -> None:
+    """Drop a stale v7 cache row before a fresh pass so failures cannot look cached."""
+    conn.execute(delete(dialogue_attributions_v7).where(
+        dialogue_attributions_v7.c.chapter_id == chapter_id))
+
+
+def list_dialogue_attribution_proposals_v7(conn, chapter_id: str) -> list[dict]:
+    rows = conn.execute(
+        select(dialogue_attribution_proposals_v7)
+        .where(dialogue_attribution_proposals_v7.c.chapter_id == chapter_id)
+        .order_by(dialogue_attribution_proposals_v7.c.quote_index)
+    ).mappings().all()
+    return [dict(row) for row in rows]
+
+
+def replace_dialogue_attribution_proposals_v7(conn, chapter_id: str,
+                                              proposals: Sequence[dict]) -> None:
+    """Atomically replace the per-quote diagnostics for one chapter."""
+    conn.execute(delete(dialogue_attribution_proposals_v7).where(
+        dialogue_attribution_proposals_v7.c.chapter_id == chapter_id))
+    now = utcnow()
+    for index, item in enumerate(proposals):
+        conn.execute(insert(dialogue_attribution_proposals_v7).values(
+            id=new_id("dp"),
+            chapter_id=chapter_id,
+            quote_index=int(item.get("quote_index", index)),
+            source_unit_ordinal=item.get("source_unit_ordinal"),
+            paragraph_ordinal=item.get("paragraph_ordinal"),
+            segment_ids=list(item.get("segment_ids") or []),
+            text=str(item.get("text") or ""),
+            proposed_name=item.get("proposed_name"),
+            proposed_character_id=item.get("proposed_character_id"),
+            fallback_character_id=item.get("fallback_character_id"),
+            status=str(item.get("status") or "unresolved"),
+            forced_reason=item.get("forced_reason"),
+            cue=item.get("cue"),
+            options=item.get("options"),
+            raw_answer=item.get("raw_answer"),
+            updated_at=now))
+
+
+def reset_dialogue_attribution(conn, chapter_id: str) -> int:
+    """Reset non-manual dialogue rows to their deterministic ingest baseline.
+
+    Operator corrections (``attribution_source='manual'``) are never touched. Used before
+    a fresh legacy or active-v7 pass so unresolved groups do not keep a stale LLM pick.
+    """
+    fallback = narration_segments.c.fallback_character_id
+    result = conn.execute(
+        update(narration_segments)
+        .where(narration_segments.c.chapter_id == chapter_id,
+               narration_segments.c.kind == "dialogue",
+               sa.or_(narration_segments.c.attribution_source != "manual",
+                      narration_segments.c.attribution_source.is_(None)))
+        .values(
+            character_id=fallback,
+            speaker_kind=sa.case((fallback.is_(None), "unattributed"),
+                                 else_="character"),
+            attribution_state=sa.case((fallback.is_(None), "unattributed"),
+                                      else_="uncertain"),
+            attribution_source=sa.case((fallback.is_(None), "none"),
+                                       else_="heuristic"),
+        ))
+    return int(result.rowcount or 0)
 
 
 def get_chapter_narration_voice(conn, chapter_id: str) -> dict | None:
@@ -1666,6 +1887,10 @@ def delete_work(conn, work_id: str) -> dict:
         remove(narration_segments, narration_segments.c.id.in_(segment_ids))
     if chapter_ids:
         remove(chapter_attributions, chapter_attributions.c.chapter_id.in_(chapter_ids))
+        remove(dialogue_attribution_proposals_v7,
+               dialogue_attribution_proposals_v7.c.chapter_id.in_(chapter_ids))
+        remove(dialogue_attributions_v7,
+               dialogue_attributions_v7.c.chapter_id.in_(chapter_ids))
         remove(chapter_narration_voices, chapter_narration_voices.c.chapter_id.in_(chapter_ids))
         remove(chapter_summaries, chapter_summaries.c.chapter_id.in_(chapter_ids))
         remove(scenes, scenes.c.chapter_id.in_(chapter_ids))

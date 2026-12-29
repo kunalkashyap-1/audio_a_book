@@ -182,6 +182,13 @@ narration_segments = sa.Table(
     # deterministic ingest rules, or nothing. Lets a re-run override guesses without
     # touching operator corrections.
     sa.Column("attribution_source", sa.String(20), nullable=True),
+    # Stable grouping metadata for dialogue reconstruction: every chunk split from one
+    # source unit shares ``source_unit_ordinal`` and ``paragraph_ordinal``. The
+    # deterministic ingest guess is kept separately so an attribution pass can reset
+    # non-manual rows to their baseline without losing it.
+    sa.Column("source_unit_ordinal", sa.Integer, nullable=True),
+    sa.Column("paragraph_ordinal", sa.Integer, nullable=True),
+    sa.Column("fallback_character_id", sa.String(40), nullable=True),
     sa.UniqueConstraint("chapter_id", "ordinal", name="uq_segment_ordinal"),
 )
 
@@ -203,6 +210,55 @@ chapter_attributions = sa.Table(
     sa.Column("windows", sa.Integer, nullable=False, server_default="0"),
     sa.Column("error", sa.Text),
     sa.Column("updated_at", sa.DateTime, nullable=False),
+)
+
+# v7 dialogue-attribution cache. Kept next to (not inside) the legacy cache so shadow
+# runs can keep the live legacy result and its cache intact. ``applied`` says whether
+# the live dialogue rows currently carry this v7 pass; active cache hits require True,
+# shadow cache hits require False.
+dialogue_attributions_v7 = sa.Table(
+    "dialogue_attributions_v7", metadata,
+    sa.Column("chapter_id", sa.String(40), sa.ForeignKey("chapters.id"), primary_key=True),
+    sa.Column("content_hash", sa.String(64), nullable=False),
+    sa.Column("cast_hash", sa.String(64), nullable=False),
+    sa.Column("context_hash", sa.String(64), nullable=False),
+    sa.Column("config_hash", sa.String(64), nullable=False),
+    sa.Column("prompt_version", sa.String(40), nullable=False),
+    sa.Column("route_stamp", sa.String(80), nullable=False),
+    sa.Column("provider_id", sa.String(40)),
+    sa.Column("model", sa.String(200)),
+    sa.Column("context_window", sa.Integer),
+    sa.Column("status", sa.String(20), nullable=False),
+    sa.Column("groups_total", sa.Integer, nullable=False, server_default="0"),
+    sa.Column("groups_answered", sa.Integer, nullable=False, server_default="0"),
+    sa.Column("batches", sa.Integer, nullable=False, server_default="0"),
+    sa.Column("error", sa.Text),
+    sa.Column("applied", sa.Boolean, nullable=False, server_default=sa.false()),
+    sa.Column("updated_at", sa.DateTime, nullable=False),
+)
+
+# Per-quote/group diagnostics for the v7 pass, including protected groups that were
+# deliberately excluded from the prompt. One row per quote group, replaced atomically.
+dialogue_attribution_proposals_v7 = sa.Table(
+    "dialogue_attribution_proposals_v7", metadata,
+    sa.Column("id", sa.String(40), primary_key=True),
+    sa.Column("chapter_id", sa.String(40), sa.ForeignKey("chapters.id"), nullable=False),
+    sa.Column("quote_index", sa.Integer, nullable=False),
+    sa.Column("source_unit_ordinal", sa.Integer),
+    sa.Column("paragraph_ordinal", sa.Integer),
+    sa.Column("segment_ids", sa.JSON, nullable=False, server_default="[]"),
+    sa.Column("text", sa.Text, nullable=False, server_default=""),
+    sa.Column("proposed_name", sa.String(200)),
+    sa.Column("proposed_character_id", sa.String(40)),
+    sa.Column("fallback_character_id", sa.String(40)),
+    sa.Column("status", sa.String(20), nullable=False),
+    sa.Column("forced_reason", sa.String(40)),
+    sa.Column("cue", sa.JSON),
+    sa.Column("options", sa.JSON),
+    sa.Column("raw_answer", sa.Text),
+    sa.Column("updated_at", sa.DateTime, nullable=False),
+    sa.UniqueConstraint("chapter_id", "quote_index",
+                        name="uq_dialogue_v7_proposal"),
 )
 
 # The resolved narrative voice of one chapter. Kept separate from the dialogue-attribution

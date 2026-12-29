@@ -50,6 +50,59 @@ class ChatClient:
         return self.provider.chat(self._as_messages(messages), timeout=timeout,
                                   options=options)
 
+    @staticmethod
+    def _structured_generic_options(options: dict | None) -> dict:
+        """Only wire-safe options for non-Ollama providers on the structured fallback."""
+        allowed = {"temperature", "max_tokens", "num_predict", "seed"}
+        return {key: value for key, value in (options or {}).items()
+                if key in allowed and value is not None}
+
+    def chat_structured(self, messages: list[dict] | str, *,
+                        schema: dict | None = None,
+                        format: str | None = "schema",
+                        timeout: float | None = None,
+                        options: dict | None = None,
+                        think: bool | None = None) -> Any:
+        """Ask for JSON using structured output when the provider supports it.
+
+        Providers with a ``chat_structured`` method (Ollama) receive schema/format/think
+        options. Everything else falls back to the ordinary ``chat`` path with only
+        generic options: OpenAI-compatible routers must never receive ``response_format``
+        or Ollama-only fields such as ``num_ctx``/``num_thread``/``think``. The reply is
+        parsed tolerantly by ``parse_json_any``.
+        """
+        assert self.provider is not None, "ChatClient requires an available provider"
+        if self._guard is not None:
+            self._guard()
+        messages = self._as_messages(messages)
+        structured = getattr(self.provider, "chat_structured", None)
+        if callable(structured):
+            import inspect
+            kwargs: dict[str, Any] = {
+                "schema": schema, "format": format, "timeout": timeout,
+                "options": options, "think": think,
+            }
+            try:
+                params = inspect.signature(structured).parameters
+                accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD
+                                     for p in params.values())
+                if not accepts_kwargs:
+                    kwargs = {key: value for key, value in kwargs.items()
+                              if key in params}
+            except (TypeError, ValueError):
+                pass
+            try:
+                text = structured(messages, **kwargs)
+            except LLMAuthError:
+                raise
+        else:
+            text = self.provider.chat(
+                messages, timeout=timeout,
+                options=self._structured_generic_options(options))
+        if isinstance(text, (dict, list)):
+            return text
+        return parse_json_any(text)
+
     def chat_json(self, messages: list[dict], retries: int = 2, timeout: float | None = None,
                   options: dict | None = None, token_growth: bool = True) -> Any:
         """Parse a JSON reply, retrying transient failures.

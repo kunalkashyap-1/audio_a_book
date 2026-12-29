@@ -338,6 +338,29 @@ class Settings:
     # shadow computes and logs it without writing (for review); required fails the render;
     # off keeps the base voice.
     llm_pov_attribution: str = "auto"         # AAB_LLM_POV_ATTRIBUTION: auto | shadow | required | off
+    # Dialogue attribution engine: legacy (default, unchanged), v7-shadow (compute/store
+    # v7 proposals while keeping the legacy live result) or v7 (apply only dialogue rows).
+    dialogue_attribution_engine: str = "legacy"  # AAB_DIALOGUE_ATTRIBUTION_ENGINE
+    # Optional comma-separated work-id allowlist for v7. Empty enables every work; works
+    # not listed always use legacy attribution.
+    dialogue_attribution_v7_work_ids: str = ""   # AAB_DIALOGUE_ATTRIBUTION_V7_WORK_IDS
+    # Pi-fit v7 request/prompt options (see V7_PI_FIT_REPORT).
+    dialogue_v7_batch: int = 12               # AAB_DIALOGUE_V7_BATCH
+    dialogue_v7_margin: int = 220             # AAB_DIALOGUE_V7_MARGIN
+    dialogue_v7_max_span: int = 4000          # AAB_DIALOGUE_V7_MAX_SPAN
+    dialogue_v7_num_ctx: int = 2048           # AAB_DIALOGUE_V7_NUM_CTX
+    dialogue_v7_num_thread: int = 4           # AAB_DIALOGUE_V7_NUM_THREAD
+    dialogue_v7_think: bool = False           # AAB_DIALOGUE_V7_THINK
+    dialogue_v7_temperature: float = 0.0      # AAB_DIALOGUE_V7_TEMPERATURE
+    dialogue_v7_seed: int = 42                # AAB_DIALOGUE_V7_SEED
+    dialogue_v7_format: str = "schema"        # AAB_DIALOGUE_V7_FORMAT: schema | json | prompt
+    dialogue_v7_max_calls: int = 40           # AAB_DIALOGUE_V7_MAX_CALLS
+    # Release cached TTS models around local-Ollama narration/v7 calls and verify memory
+    # before reloading them (only for the AAB service; normal Ollama use is untouched).
+    llm_memory_handoff: bool = True           # AAB_LLM_MEMORY_HANDOFF
+    llm_handoff_min_available_mb: int = 400   # AAB_LLM_HANDOFF_MIN_AVAILABLE_MB
+    llm_handoff_max_worker_rss_mb: int = 1024  # AAB_LLM_HANDOFF_MAX_WORKER_RSS_MB
+    llm_handoff_unload_timeout: float = 120.0  # AAB_LLM_HANDOFF_UNLOAD_TIMEOUT
     # Last-resort input budget when a provider declares no context window and the model
     # registry has no hint. Kept conservative so an unknown local model is not overfilled.
     attribution_context_tokens: int = 4096    # AAB_ATTRIBUTION_CONTEXT_TOKENS
@@ -430,6 +453,31 @@ class Settings:
                                         ("auto", "required", "off")),
             llm_pov_attribution=_choice_env("AAB_LLM_POV_ATTRIBUTION", "auto",
                                             ("auto", "shadow", "required", "off")),
+            dialogue_attribution_engine=_choice_env(
+                "AAB_DIALOGUE_ATTRIBUTION_ENGINE", "legacy",
+                ("legacy", "v7-shadow", "v7")),
+            dialogue_attribution_v7_work_ids=os.environ.get(
+                "AAB_DIALOGUE_ATTRIBUTION_V7_WORK_IDS", ""),
+            dialogue_v7_batch=_int_env("AAB_DIALOGUE_V7_BATCH", 12),
+            dialogue_v7_margin=_int_env("AAB_DIALOGUE_V7_MARGIN", 220),
+            dialogue_v7_max_span=_int_env("AAB_DIALOGUE_V7_MAX_SPAN", 4000),
+            dialogue_v7_num_ctx=_int_env("AAB_DIALOGUE_V7_NUM_CTX", 2048),
+            dialogue_v7_num_thread=_int_env("AAB_DIALOGUE_V7_NUM_THREAD", 4),
+            dialogue_v7_think=os.environ.get(
+                "AAB_DIALOGUE_V7_THINK", "").lower() in {"1", "true", "yes", "on"},
+            dialogue_v7_temperature=_float_env("AAB_DIALOGUE_V7_TEMPERATURE", 0.0),
+            dialogue_v7_seed=_int_env("AAB_DIALOGUE_V7_SEED", 42),
+            dialogue_v7_format=_choice_env(
+                "AAB_DIALOGUE_V7_FORMAT", "schema", ("schema", "json", "prompt")),
+            dialogue_v7_max_calls=_int_env("AAB_DIALOGUE_V7_MAX_CALLS", 40),
+            llm_memory_handoff=os.environ.get(
+                "AAB_LLM_MEMORY_HANDOFF", "1").lower() not in {"0", "false", "no", "off"},
+            llm_handoff_min_available_mb=_int_env(
+                "AAB_LLM_HANDOFF_MIN_AVAILABLE_MB", 400),
+            llm_handoff_max_worker_rss_mb=_int_env(
+                "AAB_LLM_HANDOFF_MAX_WORKER_RSS_MB", 1024),
+            llm_handoff_unload_timeout=_float_env(
+                "AAB_LLM_HANDOFF_UNLOAD_TIMEOUT", 120.0),
             attribution_context_tokens=_int_env("AAB_ATTRIBUTION_CONTEXT_TOKENS", 4096),
             attribution_max_windows=_int_env("AAB_ATTRIBUTION_MAX_WINDOWS", 40),
             llm_allow_private_urls=os.environ.get(
