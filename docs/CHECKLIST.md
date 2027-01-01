@@ -195,6 +195,14 @@ Gate:
 - [x] Deterministic attribution retained; uncertainty states recorded; no auto-merge
       (corrections are human-reviewed by design). Attribution-F1 measurement deferred
       to the Phase 4 QC set (Phase 0 gates remain outstanding).
+- [x] Dialogue attribution v7 side-by-side engine (`dialogue_v7.py`, env-selected
+      `legacy|v7-shadow|v7`, dialogue-only application, deterministic forced lines,
+      chapter cache, manual-correction overlay, stale-cache reset, per-line fallback);
+      service-scoped Ollama memory handoff and dedicated Pi `aab-ollama.service`
+      (`test_dialogue_v7.py`, `test_tts.py`). Validated on a 4 GB Pi 5 with active `v7`:
+      fresh ingest, chapter renders, cached manual-correction rebuild and generation-2
+      master passed; held-out accuracy 84.63% vs Q4 87.56% (still below the 95% target).
+      State, measurements and rollback: [runbooks/pi-v7-production.md](runbooks/pi-v7-production.md).
 
 ## Phase 5 — Mastering, player, export
 
@@ -308,7 +316,9 @@ it blocks the $0 launch.
 - [ ] Kokoro on a mid-range Android (GPU delegate): RTF, APK/asset size, battery
 - [ ] End-to-end book cost on 3 titles including 20% retry/QC overhead
 - [ ] Attribution F1 against a 200-segment hand-labelled set across 3 novels, for DeepSeek
-      V4.1 Flash, Gemini 3.5 Flash-Lite and Qwen3.8-Flash
+      V4.1 Flash, Gemini 3.5 Flash-Lite and Qwen3.8-Flash. (The Pi-fit v7 candidate has a
+      frozen 410-line held-out score of 84.63% vs Q4 87.56%, below the 95% target; broader
+      benchmark coverage remains open.)
 - [ ] Alias recall and character precision on the same set
 - [ ] Failure taxonomy for the rule-based attributor (invented speaker, missed attribution,
       merged characters), which shapes the correction UI

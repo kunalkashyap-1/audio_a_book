@@ -103,6 +103,12 @@ config. The browser keeps calling the Vercel domain on purpose — `/api/*` and
 `/media/*` are forwarded to `AAB_API_URL` server-side, which keeps the refresh cookie
 first-party and avoids CORS. A missing or malformed value fails the build.
 
+**The separately hosted frontend does not need a redeploy for v7.** Dialogue attribution
+v7 is backend-only (API, worker, DB schema and the Pi Ollama unit); no web/mobile files
+change and there is no v7 admin UI, toggle or proposals view. The existing UI can render
+and re-render chapters; manual speaker corrections use the admin API and then a
+**Re-render chapter** action.
+
 ## 5. Memory tuning
 
 - zram swap (recommended over the pen drive):
@@ -112,20 +118,32 @@ first-party and avoids CORS. A missing or malformed value fails the build.
   `sudo systemctl set-default multi-user.target`.
 - Check throttling under load: `vcgencmd get_throttled` (`0x0` is healthy) and
   `vcgencmd measure_temp`.
-- Dialogue attribution v7 is opt-in via `AAB_DIALOGUE_ATTRIBUTION_ENGINE=legacy|v7-shadow|v7`
-  (default `legacy`), optionally scoped with `AAB_DIALOGUE_ATTRIBUTION_V7_WORK_IDS`.
-  `v7-shadow` keeps legacy live output and stores v7 proposals/logs for manual review.
-  The local Pi-fit candidate uses `num_ctx=2048`, `num_thread=4`, schema output,
+- Dialogue attribution v7 is controlled by
+  `AAB_DIALOGUE_ATTRIBUTION_ENGINE=legacy|v7-shadow|v7` (template default `legacy`),
+  optionally scoped with `AAB_DIALOGUE_ATTRIBUTION_V7_WORK_IDS` (empty = all works).
+  `v7-shadow` keeps legacy live output and stores v7 proposals/logs for manual review;
+  `v7` applies dialogue rows only and leaves narration POV authoritative. The deployed
+  4 GB Pi 5 currently runs **active `v7` for all works** with `AAB_LLM_MEMORY_HANDOFF=1`
+  and `AAB_LLM_ATTRIBUTION=auto`; `deploy/aab.env.example` keeps `legacy` as the safe
+  template default. See the
+  [Pi v7 production runbook](../docs/runbooks/pi-v7-production.md) for the full current
+  state, test evidence and rollback switches.
+  The local Pi-fit model uses `num_ctx=2048`, `num_thread=4`, schema output,
   `think=0`, `temperature=0`, `seed=42`, batch 12, margin 220, max span 4000.
   Memory handoff (`AAB_LLM_MEMORY_HANDOFF=1`) releases TTS before a local Ollama
   attribution call, unloads the model afterwards, verifies worker RSS/available RAM,
   and only then reloads TTS. The default thresholds are 1024 MB worker RSS / 400 MB
-  `MemAvailable`; tune them only after measuring the Pi.
+  `MemAvailable`.
+  Measured on the actual 4 GB Pi 5: a two-chapter fresh ingest took 83.9 s, a chapter v7
+  pass took 203.7–275.0 s (prompt ~6.3 tok/s, generation 0.47–0.74 tok/s; render jobs
+  395.7–493.8 s including TTS), and a cached manual-correction rebuild completed in
+  150.4 s without an Ollama call. `LLAMA_ARG_REPACK=0` keeps the loaded model at
+  ~2.63 GB; during load `MemAvailable` dipped to ~350–600 MB with zram swap pressure,
+  then recovered to ~2.1 GB after handoff unloaded the model. The Pi kernel lacks the
+  memory cgroup controller, so the unit's `MemoryHigh`/`MemoryMax` are **not enforced**.
   Evaluation caveat: on the frozen held-out set v7 scored 84.63% vs Q4 87.56% (still
-  below the 95% target). Measured on a 4 GB Pi 5 with this model, a chapter v7 pass takes
-  roughly 3.5-4.5 minutes including model load (prompt ~6.3 tok/s, generation ~0.5-0.7
-  tok/s), and the 5-minute keep-alive is unloaded by handoff after each call. Validate on
-  the actual board before enabling `v7` broadly.
+  below the 95% target). The Pi rollout is active for validation; use the work allowlist
+  or `AAB_DIALOGUE_ATTRIBUTION_ENGINE=legacy` to scope or roll back.
 
 ## 6. Admin visibility
 
@@ -143,9 +161,10 @@ Until the Pi is wired to git, push this working tree to it with:
 ./deploy/sync-to-pi.sh --no-restart
 ```
 
-The mirror excludes local state (`venv`, `node_modules`, `.next`, caches,
-`var/`, the database, `.env`) so test data and secrets never travel. Dependency
-changes still need one command on the Pi:
+The current Pi backend was deployed this way from a clean commit (rsync copy, not a git
+pull); the separately hosted frontend was not touched. The mirror excludes local state
+(`venv`, `node_modules`, `.next`, caches, `var/`, the database, `.env`) so test data and
+secrets never travel. Dependency changes still need one command on the Pi:
 `~/open_audio_book/venv/bin/pip install -e ~/open_audio_book/python`.
 
 For a manual (non-systemd) run, `scripts/start-backend.sh start|stop|status|logs`

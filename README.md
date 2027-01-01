@@ -18,6 +18,11 @@ Kokoro-82M on CPU instead of serverless GPUs. See
 - **Real speech, local**: Kokoro-82M int8 ONNX on CPU, with persona-matched presets per character,
   a neutral base voice, and lazy per-chapter speaker attribution. A two-chapter sample book
   produced 36 s and 17 s masters (AAC 64 kbps mono, 24 kHz).
+- **4 GB Pi 5 backend with v7 dialogue attribution**: deployed on the Pi with a dedicated
+  local Ollama (`qwen3.5:4b-UD-Q3_K_XL`, port 11435) and service-scoped memory handoff.
+  Fresh ingest, active-v7 chapter renders, cached manual-correction rebuild and generation-2
+  mastering all passed on hardware; held-out accuracy remains 84.63% vs Q4 87.56% (below the
+  95% target). See [Pi v7 production](docs/runbooks/pi-v7-production.md).
 - **Cross-book cache reuse**: a second identical book rendered `14 unique, 14 cached,
   0 to render` in 0.9 s, against 12.1 s for the first render.
 - **Idempotency**: two consumers asking for the same chapter produce no additional audio
@@ -423,6 +428,7 @@ routes are open):
 | Kill switch | `GET/PUT /kill-switch` — `normal`, `cache_only`, `hard_stop` |
 | Series | `GET /series`, `PUT /works/{id}/series`, `POST /series/{id}/characters/{source}/merge` |
 | Language models | `GET /llm/config` (providers, routes, shared access, account providers), provider create/update/delete/probe/models, `PUT /llm/routes/{task}`, `POST /llm/routes/{task}/probe`, `PUT /llm/shared-access`, `POST /llm/users/{id}/probe` |
+| Dialogue corrections | `POST /chapters/{id}/corrections` (manual speaker overlay), `GET /dialogue-corrections` (audited; no web UI yet) |
 | Quotas | `GET /quota` (global shared-model limits + per-account rolling usage), `PUT /quota` |
 | Providers | `GET /providers` — read-only local registry |
 
@@ -511,7 +517,10 @@ working through the proxy. Runbook: [docs/runbooks/edge-tls.md](docs/runbooks/ed
 
 ### Native systemd hosting (one machine)
 
-Units for API, worker and the backup timer: [docs/runbooks/native-systemd.md](docs/runbooks/native-systemd.md).
+Units for API, worker, dedicated Ollama and the backup timer:
+[docs/runbooks/native-systemd.md](docs/runbooks/native-systemd.md). The deployed Raspberry Pi
+layout and v7 production state are in [deploy/README.md](deploy/README.md) and
+[docs/runbooks/pi-v7-production.md](docs/runbooks/pi-v7-production.md).
 
 ## Docker (full stack)
 
@@ -634,6 +643,42 @@ override a low-confidence guess but never a manual correction, and a correction 
 ingest is applied at the next render. Existing books pick up the new attribution on their next
 render; old audio remains playable and there is no bulk backfill.
 
+### Dialogue attribution v7 (Pi-fit candidate)
+
+A side-by-side dialogue-only engine lives behind
+`AAB_DIALOGUE_ATTRIBUTION_ENGINE=legacy|v7-shadow|v7` (default `legacy`). The legacy
+attributor remains the default and the rollback path. `v7-shadow` computes and stores v7
+proposals/cache while keeping legacy live output, cache and `applied=false` proposals;
+`v7` applies only dialogue rows, marks proposals `applied=true`, resets non-manual dialogue
+rows to the fallback baseline and clears the legacy cache. Optional work scoping uses
+`AAB_DIALOGUE_ATTRIBUTION_V7_WORK_IDS` (empty = all works). Active v7 resolves narration POV
+first so that name is authoritative, keeps deterministic/forced attribution where the text
+proves a speaker, and asks the small model only for ambiguous dialogue in bounded batches of
+12 (schema output, `think=false`, `temperature=0`, `seed=42`, `num_ctx=2048`,
+`num_thread=4`, margin 220, max span 4000). Per-chapter cache keys cover content, cast,
+context, config and prompt version; manual corrections are never overridden, and a fresh
+pass deletes stale v7 cache rows. `AAB_LLM_ATTRIBUTION=auto|required|off` keeps its existing
+meaning.
+
+The deployed 4 GB Pi 5 currently runs **active `v7` with all works allowed** against the
+dedicated `aab-ollama.service` on `127.0.0.1:11435` (`LLAMA_ARG_CTX_CHECKPOINTS=0`,
+`LLAMA_ARG_CACHE_RAM=0`, `LLAMA_ARG_REPACK=0`; model `qwen3.5:4b-UD-Q3_K_XL`) with
+`AAB_LLM_MEMORY_HANDOFF=1`. The worker releases TTS before a local Ollama call, unloads the
+model afterwards, verifies worker RSS / `MemAvailable` and only then reloads TTS. Measured on
+the Pi: a chapter v7 pass took 203.7–275.0 s (prompt ~6.3 tok/s, generation 0.47–0.74 tok/s);
+render jobs took 395.7–493.8 s including TTS; the loaded model is ~2.63 GB; cached rebuild
+after a manual correction took 150.4 s with no Ollama call. The Pi kernel lacks the memory
+cgroup controller, so the unit's `MemoryHigh`/`MemoryMax` are not enforced.
+
+The engine is backend-only: no frontend changes or redeploy are required, and there is no
+v7 toggle/status/proposals UI. Existing chapter re-render (`rebuild: true`) triggers the
+active path; manual speaker corrections are created through
+`POST /api/v1/admin/chapters/{id}/corrections` and applied by a chapter re-render. Held-out
+accuracy is **84.63%** (347/410) vs **87.56%** (359/410) for Q4_K_M — **2.93 pp lower and
+below the 95% target** — so rollout is for validation and rollback is a config change. Full
+state, measurements, findings and rollback are in
+[docs/runbooks/pi-v7-production.md](docs/runbooks/pi-v7-production.md).
+
 ### Admin-managed LLM providers
 
 The LLM endpoints are configured at runtime in **Admin → Language models**, not in the
@@ -735,6 +780,14 @@ Validated against the real book: OCR of pages 1–5 returns the full chapter lis
 | `AAB_LLM_ATTRIBUTION` | `auto` | Chapter attribution: `auto` uses the `attribution` route and falls back to the deterministic rules, `required` fails the render instead, `off` skips the LLM pass entirely |
 | `AAB_ATTRIBUTION_CONTEXT_TOKENS` | `4096` | Last-resort input context when the provider exposes no window and the model registry has no hint |
 | `AAB_ATTRIBUTION_MAX_WINDOWS` | `40` | Hard cap on model calls/windows per chapter, so a bad chapter cannot loop |
+| `AAB_DIALOGUE_ATTRIBUTION_ENGINE` | `legacy` | Dialogue attribution engine: `legacy`, `v7-shadow` (compute/store v7 proposals, keep legacy live output) or `v7` (apply dialogue rows only; Pi production currently uses `v7`) |
+| `AAB_DIALOGUE_ATTRIBUTION_V7_WORK_IDS` | empty | Comma-separated work-id allowlist for v7; empty enables all works |
+| `AAB_DIALOGUE_V7_BATCH` / `AAB_DIALOGUE_V7_MARGIN` / `AAB_DIALOGUE_V7_MAX_SPAN` | `12` / `220` / `4000` | v7 batch size, prompt context margin and max chapter span |
+| `AAB_DIALOGUE_V7_NUM_CTX` / `AAB_DIALOGUE_V7_NUM_THREAD` | `2048` / `4` | v7 Ollama request context and CPU threads |
+| `AAB_DIALOGUE_V7_THINK` / `AAB_DIALOGUE_V7_TEMPERATURE` / `AAB_DIALOGUE_V7_SEED` | `0` / `0` / `42` | v7 model request determinism settings |
+| `AAB_DIALOGUE_V7_FORMAT` / `AAB_DIALOGUE_V7_MAX_CALLS` | `schema` / `40` | v7 output mode (`schema`, `json`, `prompt`) and hard call cap per chapter |
+| `AAB_LLM_MEMORY_HANDOFF` | `1` | Release idle TTS before a local Ollama call, unload the model afterwards, verify memory and reload TTS |
+| `AAB_LLM_HANDOFF_MIN_AVAILABLE_MB` / `AAB_LLM_HANDOFF_MAX_WORKER_RSS_MB` / `AAB_LLM_HANDOFF_UNLOAD_TIMEOUT` | `400` / `1024` / `120` | Handoff safety thresholds and Ollama unload timeout (seconds) |
 | `AAB_PERSONA_VOICES` | `on` | Choose Kokoro presets from verified voice persona (gender cue, accent, style) instead of alphabetical rotation |
 | `AAB_ADMIN_TOKEN` | empty | Shared token for write endpoints; empty means open |
 | `AAB_JWT_SECRET` | empty | Enables local accounts when set (use ≥ 32 bytes); empty = single-operator; no default key is shipped |
@@ -868,5 +921,6 @@ opt-in, and the adapter boundary already exists.
 | [`docs/specs/07-infrastructure-and-cost.md`](docs/specs/07-infrastructure-and-cost.md) | The $0 profile, and what each paid step buys |
 | [`docs/specs/09-project-structure.md`](docs/specs/09-project-structure.md) | Repository shape and boundary rules |
 | [`docs/specs/10-directory-map-and-flows.md`](docs/specs/10-directory-map-and-flows.md) | Directory map and flowcharts for every runtime path |
+| [`docs/runbooks/pi-v7-production.md`](docs/runbooks/pi-v7-production.md) | Current Pi 5 production state, v7 configuration, measured results, limitations and rollback |
 | [`docs/CHECKLIST.md`](docs/CHECKLIST.md) | What is done, measured, and still open |
 | [`docs/licences/register.md`](docs/licences/register.md) | Approved, restricted and blocked dependencies |

@@ -47,6 +47,7 @@ scheduler is alive, since it writes heartbeats.
 |---|---|
 | All TTS candidates down | Set `cache_only`. Playback continues; new chapters show "narration paused". Post a status notice. |
 | All LLM candidates down | Ingestion and TTS continue. Attribution falls back to rules-only with lower confidence. Do not fail the book. |
+| Pi local Ollama (`:11435`) down or too slow | Set `AAB_DIALOGUE_ATTRIBUTION_ENGINE=legacy` (or `AAB_LLM_ATTRIBUTION=off`) in the Pi `.env` and restart `aab-worker`; cached audio keeps playing. The dedicated `aab-ollama` service is separate from manual Ollama on `:11434`. |
 | Only the managed fallback remains | Check the cost impact first: 10% of traffic on Chirp 3 HD costs more than the entire infrastructure. Prefer `cache_only` over an accidental 10× bill. |
 
 ## 5. Communicate
