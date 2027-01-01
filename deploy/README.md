@@ -82,8 +82,10 @@ They start automatically on boot (`enable`). The API listens on `127.0.0.1:8000`
 expose it with a Cloudflare Tunnel / Tailscale Funnel, then point the web app at it.
 
 The dedicated `aab-ollama.service` listens on `127.0.0.1:11435` with
-`LLAMA_ARG_CTX_CHECKPOINTS=0` and `LLAMA_ARG_CACHE_RAM=0`; a normal/manual Ollama on
-`127.0.0.1:11434` is not modified. Pull the fit model into the AAB model directory
+`LLAMA_ARG_CTX_CHECKPOINTS=0`, `LLAMA_ARG_CACHE_RAM=0` and `LLAMA_ARG_REPACK=0`; the
+last flag keeps the loaded model to ~2.63 GB (merged ~2.31 GiB CPU buffer) on a 4 GB Pi 5
+at the cost of slower generation. A normal/manual Ollama on `127.0.0.1:11434` is not
+modified. Pull the fit model into the AAB model directory
 (`OLLAMA_MODELS=/home/cr1pto/aab-data/ollama-models` in the unit):
 `OLLAMA_HOST=127.0.0.1:11435 OLLAMA_MODELS=/home/cr1pto/aab-data/ollama-models ollama pull qwen3.5:4b-UD-Q3_K_XL`.
 
@@ -120,8 +122,10 @@ first-party and avoids CORS. A missing or malformed value fails the build.
   and only then reloads TTS. The default thresholds are 1024 MB worker RSS / 400 MB
   `MemAvailable`; tune them only after measuring the Pi.
   Evaluation caveat: on the frozen held-out set v7 scored 84.63% vs Q4 87.56% (still
-  below the 95% target), and the timing numbers are x86 proxies rather than real Pi 5
-  4 GB measurements. Validate on the actual board before enabling `v7` broadly.
+  below the 95% target). Measured on a 4 GB Pi 5 with this model, a chapter v7 pass takes
+  roughly 3.5-4.5 minutes including model load (prompt ~6.3 tok/s, generation ~0.5-0.7
+  tok/s), and the 5-minute keep-alive is unloaded by handoff after each call. Validate on
+  the actual board before enabling `v7` broadly.
 
 ## 6. Admin visibility
 

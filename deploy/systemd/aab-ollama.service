@@ -5,9 +5,12 @@
 # worker releases TTS providers / unloads this model around attribution calls without
 # touching a user's normal Ollama instances.
 #
-# The two LLAMA_ARG flags disable llama.cpp context checkpoints and host cache RAM so a
-# small-context (num_ctx=2048) Q3_K_XL model fits beside the worker on 4 GB. Paths match
-# the other units; edit User/Group/paths for a dedicated system account.
+# The LLAMA_ARG flags disable llama.cpp context checkpoints and host cache RAM, and stop
+# the loader repacking quantized weights, so a small-context (num_ctx=2048) Q3_K_XL model
+# fits beside the worker on 4 GB (measured on a 4 GB Pi 5: ~3.15 GB -> ~2.63 GB model,
+# with a single merged ~2.3 GiB CPU buffer). Repacking off costs some generation speed but
+# avoids zram thrashing. Paths match the other units; edit User/Group/paths for a dedicated
+# system account.
 [Unit]
 Description=AAB dedicated low-memory Ollama (localhost:11435)
 Documentation=https://github.com/open-audio-book
@@ -25,6 +28,7 @@ Environment=OLLAMA_NUM_PARALLEL=1
 Environment=OLLAMA_VULKAN=false
 Environment=LLAMA_ARG_CTX_CHECKPOINTS=0
 Environment=LLAMA_ARG_CACHE_RAM=0
+Environment=LLAMA_ARG_REPACK=0
 Environment=OLLAMA_KEEP_ALIVE=5m
 Environment=PYTHONUNBUFFERED=1
 ExecStart=/usr/local/bin/ollama serve
